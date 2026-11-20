@@ -42,6 +42,7 @@
 #include "pet_p4_wifi_bsp.h"
 #include "pet_p4_http_bsp.h"
 #include "pet_p4_voice_ptt.h"
+#include "pet_p4_sd.h"
 #include "pet_p4_tcp_bsp.h"
 
 #include "pet_p4_storage_policy.h"
@@ -1808,6 +1809,15 @@ static esp_err_t init_storage(void) {
   return esp_vfs_spiffs_register(&conf);
 }
 
+/* Mount the optional TF card off the boot path: a missing or slow card must
+ * never delay the LCD, audio or the first protocol hello. */
+static void sd_boot_task(void *arg) {
+  (void) arg;
+  vTaskDelay(pdMS_TO_TICKS(1500));
+  pet_p4_sd_init();
+  vTaskDelete(NULL);
+}
+
 static esp_err_t init_usb(void) {
   if (usb_serial_jtag_is_driver_installed()) return ESP_OK;
   usb_serial_jtag_driver_config_t config = {
@@ -1959,7 +1969,9 @@ void app_main(void) {
     ESP_LOGE(TAG, "SPIFFS mount failed; preserving storage for explicit recovery: %s",
              esp_err_to_name(storage_err));
   }
-  esp_err_t diagnostics_err = pet_p4_diagnostics_init();
+  if (xTaskCreate(sd_boot_task, "pet_sd", 4096, NULL, 2, NULL) != pdPASS) {
+    ESP_LOGW(TAG, "TF card mount task unavailable; flash appearance slots stay active");
+  }  esp_err_t diagnostics_err = pet_p4_diagnostics_init();
   if (diagnostics_err != ESP_OK) {
     ESP_LOGW(TAG, "diagnostics persistence unavailable; continuing without boot history: %s",
              esp_err_to_name(diagnostics_err));
