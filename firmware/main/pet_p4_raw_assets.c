@@ -180,6 +180,17 @@ static bool s_tf_last_ok;
 static char s_tf_last_error[64];
 static SemaphoreHandle_t g_tf_mux;
 
+/* Staged image writer for the PC gallery transfer. Kept separate from g_tf so
+ * a transfer never changes the source that is currently being rendered. */
+static FILE *g_tf_writer;
+static char g_tf_write_final[96];
+static char g_tf_write_tmp[96];
+static char g_tf_write_pack[PET_P4_RAW_PACK_ID_BYTES + 1U];
+static uint32_t g_tf_write_total;
+static uint32_t g_tf_write_received;
+static uint32_t g_tf_write_next_index;
+static unsigned long long g_tf_write_checksum;
+
 static bool tf_lock(void) {
   if (!g_tf_mux) {
     g_tf_mux = xSemaphoreCreateMutex();
@@ -927,6 +938,117 @@ bool pet_p4_raw_assets_export_to_tf(int from_slot, const char *pack_id,
   }
   tf_record(true, NULL);
   return true;
+}
+
+/* Write a PC-built raw image straight to the card. The staging name is 8.3
+ * (8 hex chars + .TMP) because this build has FATFS long filenames disabled. */
+bool pet_p4_raw_assets_tf_write_begin(const char *pack_id, uint32_t bytes,
+                                      char *error, size_t error_size) {
+  char name[16];
+  if (g_tf_writer) pet_p4_raw_assets_tf_write_abort();
+  if (!pet_p4_sd_mounted()) {
+    set_error(error, error_size, "TF card is not mounted");
+    tf_record(false, "TF card is not mounted");
+    return false;
+  }
+  if (!pack_id_is_valid(pack_id) || bytes <= PET_P4_RAW_HEADER_BYTES) {
+    set_error(error, error_size, "TF write request is invalid");
+    tf_record(false, "TF write request is invalid");
+    return false;
+  }
+  mkdir(PET_P4_TF_DIR, 0777);
+  mkdir(PET_P4_TF_APP_DIR, 0777);
+  tf_path_for(pack_id, name, sizeof(name));
+  snprintf(g_tf_write_final, sizeof(g_tf_write_final), "%s/%s", PET_P4_TF_APP_DIR, name);
+  memcpy(g_tf_write_tmp, g_tf_write_final, sizeof(g_tf_write_tmp));
+  memcpy(g_tf_write_tmp + strlen(g_tf_write_tmp) - 3U, ".TMP", 4U);
+  FILE *file = fopen(g_tf_write_tmp, "wb");
+  if (!file) {
+    set_error(error, error_size, "cannot create the TF image");
+    tf_record(false, "cannot create the TF image");
+    return false;
+  }
+  memcpy(g_tf_write_pack, pack_id, PET_P4_RAW_PACK_ID_BYTES);
+  g_tf_write_pack[PET_P4_RAW_PACK_ID_BYTES] = '\0';
+  g_tf_write_total = bytes;
+  g_tf_write_received = 0;
+  g_tf_write_next_index = 0;
+  g_tf_write_checksum = 0xcbf29ce484222325ULL;
+  g_tf_writer = file;
+  tf_record(true, NULL);
+  return true;
+}
+
+bool pet_p4_raw_assets_tf_write_chunk(uint32_t index, const unsigned char *data,
+                                      size_t len, char *error, size_t error_size) {
+  if (!g_tf_writer || !data || !len || index != g_tf_write_next_index
+      || (uint64_t) g_tf_write_received + len > (uint64_t) g_tf_write_total) {
+    set_error(error, error_size, "TF write chunk is out of sequence");
+    tf_record(false, "TF write chunk is out of sequence");
+    return false;
+  }
+  if (fwrite(data, 1, len, g_tf_writer) != len) {
+    set_error(error, error_size, "TF write failed");
+    tf_record(false, "TF write failed");
+    return false;
+  }
+  g_tf_write_checksum = fnv1a64_update(g_tf_write_checksum, data, len);
+  g_tf_write_received += (uint32_t) len;
+  g_tf_write_next_index += 1U;
+  tf_record(true, NULL);
+  return true;
+}
+
+bool pet_p4_raw_assets_tf_write_commit(uint32_t bytes,
+                                       unsigned long long checksum,
+                                       char *error, size_t error_size) {
+  if (!g_tf_writer || bytes != g_tf_write_total
+      || g_tf_write_received != g_tf_write_total
+      || (checksum && checksum != g_tf_write_checksum)) {
+    pet_p4_raw_assets_tf_write_abort();
+    set_error(error, error_size, "TF image checksum or size mismatch");
+    return false;
+  }
+  if (fclose(g_tf_writer) != 0) {
+    g_tf_writer = NULL;
+    unlink(g_tf_write_tmp);
+    set_error(error, error_size, "TF write failed");
+    tf_record(false, "TF write failed");
+    return false;
+  }
+  g_tf_writer = NULL;
+  /* Replacing a file that is currently mapped would keep the old FD alive. */
+  if (g_tf_active && strcmp(g_tf_pack, g_tf_write_pack) == 0) {
+    pet_p4_raw_assets_close_tf();
+  }
+  if (rename(g_tf_write_tmp, g_tf_write_final) != 0) {
+    unlink(g_tf_write_tmp);
+    set_error(error, error_size, "TF image publish failed");
+    tf_record(false, "TF image publish failed");
+    return false;
+  }
+  g_tf_write_pack[0] = '\0';
+  g_tf_write_total = 0;
+  g_tf_write_received = 0;
+  g_tf_write_next_index = 0;
+  tf_record(true, NULL);
+  return true;
+}
+
+void pet_p4_raw_assets_tf_write_abort(void) {
+  if (!g_tf_writer) return;
+  fclose(g_tf_writer);
+  g_tf_writer = NULL;
+  unlink(g_tf_write_tmp);
+  g_tf_write_pack[0] = '\0';
+  g_tf_write_total = 0;
+  g_tf_write_received = 0;
+  g_tf_write_next_index = 0;
+  tf_record(false, "TF write aborted");
+}
+
+bool pet_p4_raw_assets_tf_write_active(void) {
+  return g_tf_writer != NULL;
 }
 
 bool pet_p4_raw_assets_tf_last_ok(void) {

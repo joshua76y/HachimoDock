@@ -2851,6 +2851,32 @@ def test_realtime_speaker_uses_full_scale_and_reports_readback():
 
 assert "dsh_interrupt" in (ROOT / "main/pet_p4_input.c").read_text()
 
+
+def test_p4_gallery_writes_direct_raw_images_to_tf_without_flash_slots():
+    protocol = read("main/pet_p4_protocol.c")
+    raw = read("main/pet_p4_raw_assets.c")
+    docs = read("protocol.md")
+    rust_command = read("../pc/src-tauri/src/lib.rs")
+    pack = read("../pc/src-tauri/src/usb_serial/appearance_transaction.rs")
+    gallery = read("../pc/src/AppearanceGallery.jsx")
+
+    for action in ("write-begin", "write-chunk", "write-commit", "write-abort"):
+        assert action in protocol and action in docs
+    assert "tf-write-chunk" in protocol
+    assert "pet_p4_raw_assets_tf_write_begin" in raw
+    assert "pet_p4_raw_assets_tf_write_commit" in raw
+    assert ".TMP" in raw and "rename(g_tf_write_tmp, g_tf_write_final)" in raw
+    assert "usb_sync_appearance_to_tf" in rust_command
+    assert "build_p4_raw_image" in pack
+    assert 'invoke("usb_sync_appearance_to_tf"' in gallery
+
+    # The gallery path must not fall back to a flash slot or the slot-copy helper.
+    handler = gallery[gallery.index("const handleSaveAppearanceToTf"):
+                      gallery.index("const requestAppearanceDelete")]
+    assert "usb_sync_appearance\"" not in handler
+    assert "appearance-tf" not in handler
+
+
 if __name__ == "__main__":
     # Match pytest discovery after every contract has been defined; a renamed
     # test must not leave this standalone CI entry point with a stale list.

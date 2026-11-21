@@ -4,6 +4,7 @@
  *          compact source chooser and direct MP4-upload creation, cached local/Codex scans,
  *          cached initial render, unobstructed previews, gallery-only creation/import/detail management actions,
  *          and device-aware custom-appearance deletion with device-only or PC-and-device scope,
+ *          a per-card action that streams a local appearance straight to the device TF card,
  *          Codex/community import flows, a first-visit quick-start modal
  *          that stays reopenable from the page help action, and per-card 人设与声音
  *          (persona + Doubao voice) editing that is mandatory right after any creation flow;
@@ -110,6 +111,7 @@ export default function AppearanceGallery({ binding, onEnterWizard, onOpenDetail
     deviceConnected,
     applyDesktopPet,
     refreshAppearances,
+    usb,
   } = useDeviceContext();
   const { push } = useToast();
   const onboarding = usePageOnboarding(ONBOARDING_PAGE_IDS.APPEARANCE_GALLERY);
@@ -117,6 +119,7 @@ export default function AppearanceGallery({ binding, onEnterWizard, onOpenDetail
   const [items, setItems] = useState(() => getCachedAppearances() || null);
   const [error, setError] = useState("");
   const [refreshing, setRefreshing] = useState(false);
+  const [tfBusyId, setTfBusyId] = useState("");
 
   // ── Codex import modal ──
   const [codexModalOpen, setCodexModalOpen] = useState(false);
@@ -310,6 +313,35 @@ export default function AppearanceGallery({ binding, onEnterWizard, onOpenDetail
   );
 
   const activeAppearanceId = currentDisplay.appearance?.id || "";
+
+  // Write a local gallery appearance directly to the card in the same raw
+  // image format used by the flash slots. Neither slot nor current playback
+  // is touched; Agent switching later picks the card copy by pack id.
+  const handleSaveAppearanceToTf = useCallback(async (row) => {
+    if (!row || row.type === "builtin" || tfBusyId) return;
+    if (!usb?.connected) {
+      push({ tone: "error", title: "需要连接设备", message: "请先通过 USB 连接设备后再写入 TF 卡。" });
+      return;
+    }
+    setTfBusyId(row.id);
+    try {
+      const result = await invoke("usb_sync_appearance_to_tf", {
+        appearanceId: row.id,
+        boardDeviceId: usb.boardDeviceId || "",
+      });
+      const shortPack = String(result?.packId || "").slice(0, 8).toUpperCase();
+      push({
+        tone: "success",
+        title: `已写入 TF 卡 · ${row.name}`,
+        message: `${shortPack ? `${shortPack} · ` : ""}${Number(result?.bytes || 0).toLocaleString()} bytes。切换 Agent 时设备会优先从卡读取，无需再从电脑传输。`,
+      });
+    } catch (error) {
+      console.error(error);
+      push({ tone: "error", title: "写入 TF 卡失败", message: error?.message || String(error) });
+    } finally {
+      setTfBusyId("");
+    }
+  }, [push, tfBusyId, usb?.boardDeviceId, usb?.connected]);
 
   const requestAppearanceDelete = useCallback((row) => {
     if (!row || row.type === "builtin") return;
@@ -514,6 +546,8 @@ export default function AppearanceGallery({ binding, onEnterWizard, onOpenDetail
               onOpenDetail={onOpenDetail}
               onRequestDelete={requestAppearanceDelete}
               onOpenPersona={openPersonaEditor}
+              onSaveToTf={handleSaveAppearanceToTf}
+              tfBusy={tfBusyId === row.id}
             />
           ))}
         </div>
@@ -1437,6 +1471,8 @@ function AppearanceCard({
   onOpenDetail,
   onRequestDelete,
   onOpenPersona,
+  onSaveToTf,
+  tfBusy,
 }) {
   const [previewActive, setPreviewActive] = useState(false);
   const okCount = row.families?.filter?.((f) => f.ok).length || 0;
@@ -1508,6 +1544,19 @@ function AppearanceCard({
           >
             <Mic size={14} /> 人设与声音
           </button>
+          {!isBuiltin && (
+            <button
+              type="button"
+              className="btn-ghost btn-sm"
+              aria-label={`存到 TF 卡 ${row.name}`}
+              title="把这个本地形象按设备 raw 格式直接写入 TF 卡，不覆盖 Flash 两个槽"
+              onClick={() => onSaveToTf?.(row)}
+              disabled={tfBusy}
+            >
+              {tfBusy ? <Loader size={14} className="spin" /> : <Download size={14} />}
+              {tfBusy ? "写入中…" : "存到 TF 卡"}
+            </button>
+          )}
           {!isBuiltin && (
             <button
               type="button"

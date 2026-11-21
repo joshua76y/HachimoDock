@@ -325,3 +325,98 @@ pub(super) fn p4_pack_id_from_assets(assets: &[AppearanceAssetEntry]) -> Result<
         .map(str::to_string)
         .ok_or_else(|| "P4 pack manifest does not contain packId".to_string())
 }
+
+/// A complete P4 raw image: 4 KiB header + frame table + H.264 data.
+/// This is byte-for-byte the layout the firmware writes into a flash slot,
+/// reused here so gallery assets can be staged directly onto the TF card.
+#[derive(Debug, Clone)]
+pub struct P4RawImage {
+    pub pack_id: String,
+    pub bytes: Vec<u8>,
+    pub checksum: String,
+}
+
+pub(super) fn build_p4_raw_image(
+    assets: &[AppearanceAssetEntry],
+) -> Result<P4RawImage, String> {
+    const HEADER_BYTES: u32 = 4096;
+    const ENTRY_OFFSET: usize = 88;
+    const ENTRY_BYTES: usize = 24;
+    const MAX_FILES: usize = 32;
+
+    let pack_id = p4_pack_id_from_assets(assets)?;
+    if pack_id.len() != 64
+        || !pack_id.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        return Err("P4 pack manifest has an invalid packId".to_string());
+    }
+    let mut videos: Vec<&AppearanceAssetEntry> = assets
+        .iter()
+        .filter(|asset| {
+            asset.device_path.ends_with(".h264") || asset.device_path.ends_with(".mjpg")
+        })
+        .collect();
+    videos.sort_by(|left, right| left.device_path.cmp(&right.device_path));
+    if videos.is_empty() {
+        return Err("P4 pack has no video frames to write to the TF card".to_string());
+    }
+    if videos.len() > MAX_FILES {
+        return Err(format!(
+            "P4 pack has {} video files; the raw format allows {MAX_FILES}",
+            videos.len()
+        ));
+    }
+
+    let mut body: Vec<u8> = Vec::new();
+    let mut entries: Vec<(u64, u32, u32, u64)> = Vec::with_capacity(videos.len());
+    let mut cursor = HEADER_BYTES;
+    for asset in videos {
+        let bytes = std::fs::read(&asset.source_path).map_err(|error| {
+            format!(
+                "read P4 raw asset failed {}: {error}",
+                asset.source_path.display()
+            )
+        })?;
+        if bytes.is_empty() || bytes.len() > u32::MAX as usize {
+            return Err(format!(
+                "P4 raw asset has an unsupported size: {}",
+                asset.source_path.display()
+            ));
+        }
+        while cursor % 4 != 0 {
+            body.push(0);
+            cursor += 1;
+        }
+        let offset = cursor;
+        let checksum = u64::from_str_radix(&asset_checksum_hex(&bytes), 16)
+            .map_err(|error| format!("P4 raw asset checksum error: {error}"))?;
+        let path_hash = fnv1a64_update(FNV1A64_OFFSET, asset.device_path.as_bytes());
+        body.extend_from_slice(&bytes);
+        cursor = cursor
+            .checked_add(bytes.len() as u32)
+            .ok_or_else(|| "P4 raw image is too large".to_string())?;
+        entries.push((path_hash, offset, bytes.len() as u32, checksum));
+    }
+
+    let mut image = vec![0xff_u8; HEADER_BYTES as usize];
+    image[..8].copy_from_slice(b"P4RAW01\0");
+    image[8..12].copy_from_slice(&1u32.to_le_bytes());
+    image[12..16].copy_from_slice(&(entries.len() as u32).to_le_bytes());
+    image[16..20].copy_from_slice(&cursor.to_le_bytes());
+    image[20..24].copy_from_slice(&0u32.to_le_bytes());
+    image[24..88].copy_from_slice(pack_id.as_bytes());
+    for (index, (path_hash, offset, size, checksum)) in entries.iter().enumerate() {
+        let base = ENTRY_OFFSET + index * ENTRY_BYTES;
+        image[base..base + 8].copy_from_slice(&path_hash.to_le_bytes());
+        image[base + 8..base + 12].copy_from_slice(&offset.to_le_bytes());
+        image[base + 12..base + 16].copy_from_slice(&size.to_le_bytes());
+        image[base + 16..base + 24].copy_from_slice(&checksum.to_le_bytes());
+    }
+    image.extend_from_slice(&body);
+    let checksum = asset_checksum_hex(&image);
+    Ok(P4RawImage {
+        pack_id,
+        bytes: image,
+        checksum,
+    })
+}

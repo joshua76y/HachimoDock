@@ -105,13 +105,14 @@ mod bubble_pixels;
 pub(crate) use bubble_pixels::BubbleFrame;
 
 use appearance_transaction::{
-    asset_checksum_hex, build_asset_file_commit_payload, compute_p4_pack_id,
+    asset_checksum_hex, build_asset_file_commit_payload, build_p4_raw_image, compute_p4_pack_id,
     digest_appearance_assets, p4_pack_id_from_assets, p4_raw_transfer_fallback_slot, p4_builtin_slot,
     parse_p4_appearance_slot_state,
     plan_appearance_sync_from_digests,
     AppearanceAssetDigest, AppearanceAssetEntry, AppearanceFullSyncMode,
     AppearanceSyncPlan, AssetRemoteStat, P4AppearanceSlotState, P4CachedPackActivation,
 };
+pub use appearance_transaction::P4RawImage;
 #[cfg(test)]
 use appearance_transaction::{
     P4AppearanceSlot, P4_BUILTIN_APPEARANCE_SLOT, P4_RAW_APPEARANCE_SLOT,
@@ -5185,6 +5186,27 @@ impl UsbSerialManager {
         )
     }
 
+    /// Correlated ACK for the direct gallery-to-TF staged write protocol.
+    /// Reuses the asset ACK waiter so the same serial/native routes work.
+    pub fn appearance_tf_send_and_wait(
+        &self,
+        topic: &str,
+        payload: &serde_json::Value,
+        transfer_id: &str,
+        phase: &str,
+        timeout: Duration,
+    ) -> Result<serde_json::Value, String> {
+        self.send_asset_command_and_wait_timeout(
+            topic,
+            payload,
+            transfer_id,
+            phase,
+            None,
+            None,
+            timeout,
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn send_asset_command_and_wait_timeout(
         &self,
@@ -6893,6 +6915,13 @@ pub fn inspect_prepared_p4_appearance(
 ) -> Result<PreparedP4Appearance, String> {
     load_p4_pack_from_profile_root(&p4_ready_profile_root(appearance_dir))
         .map(|(_, prepared)| prepared)
+}
+
+/// Build the exact flash-slot raw image for a local gallery appearance so it
+/// can be written straight to the TF card without disturbing either slot.
+pub fn p4_raw_image_for_appearance(appearance_dir: &Path) -> Result<P4RawImage, String> {
+    let assets = load_prepared_p4_appearance_pack(appearance_dir)?;
+    build_p4_raw_image(&assets)
 }
 
 pub fn prepared_p4_requires_system_cues(appearance_dir: &Path) -> Result<bool, String> {

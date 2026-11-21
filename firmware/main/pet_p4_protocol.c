@@ -4178,8 +4178,67 @@ bool pet_p4_handle_line_with_reply(
      * /status (tf.active / tf.packId) and the rendered frame. */
     char error[96] = {0};
     const char *action = json_string(payload, "action");
+    const char *id = json_string(payload, "transferId");
     bool ok = false;
-    if (strcmp(action, "copy") == 0) {
+    if (!action) {
+      snprintf(error, sizeof(error), "unknown action");
+      send_protocol_ack_if_requested(send_line, ctx, topic, payload);
+      return true;
+    }
+    if (strcmp(action, "write-begin") == 0) {
+      /* PC-built raw image: the same 4 KiB header/frame-table/data layout used
+       * in flash, streamed to the card without touching either flash slot. */
+      uint64_t bytes = json_u64(payload, "bytes", 0);
+      if (id && bytes > 4096U && bytes <= UINT32_MAX) {
+        ok = pet_p4_raw_assets_tf_write_begin(json_string(payload, "packId"),
+                                              (uint32_t) bytes, error, sizeof(error));
+      } else {
+        snprintf(error, sizeof(error), "invalid TF write request");
+      }
+      send_asset_ack_indexed(send_line, ctx, id ? id : "", "tf-write-begin",
+                             NULL, NULL, ok, error);
+    } else if (action && strcmp(action, "write-chunk") == 0) {
+      static unsigned char decoded[4096];
+      size_t decoded_len = 0;
+      const char *data = json_string(payload, "data");
+      const char *index = json_string(payload, "index");
+      char *end = NULL;
+      unsigned long chunk_index = data && index ? strtoul(index, &end, 10) : 0;
+      bool valid = data && index && end && *end == '\0'
+        && mbedtls_base64_decode(decoded, sizeof(decoded), &decoded_len,
+                                  (const unsigned char *) data, strlen(data)) == 0
+        && decoded_len > 0;
+      if (valid) {
+        ok = pet_p4_raw_assets_tf_write_chunk((uint32_t) chunk_index, decoded,
+                                              decoded_len, error, sizeof(error));
+      } else {
+        snprintf(error, sizeof(error), "invalid TF write chunk");
+      }
+      /* One chunk is in flight at a time; omitting index keeps the existing
+       * asset ACK waiter's exact-match rule valid for this staged write. */
+      send_asset_ack_indexed(send_line, ctx, id ? id : "", "tf-write-chunk",
+                             NULL, NULL, ok, error);
+      state->last_update_ms += 1;
+      return true;
+    } else if (action && strcmp(action, "write-commit") == 0) {
+      uint64_t bytes = json_u64(payload, "bytes", 0);
+      const char *checksum_text = json_string(payload, "checksum");
+      unsigned long long checksum = strtoull(checksum_text && checksum_text[0] ? checksum_text : "0", NULL, 16);
+      if (id && bytes > 4096U && bytes <= UINT32_MAX) {
+        ok = pet_p4_raw_assets_tf_write_commit((uint32_t) bytes, checksum,
+                                               error, sizeof(error));
+      } else {
+        pet_p4_raw_assets_tf_write_abort();
+        snprintf(error, sizeof(error), "invalid TF write commit");
+      }
+      send_asset_ack_indexed(send_line, ctx, id ? id : "", "tf-write-commit",
+                             NULL, NULL, ok, error);
+    } else if (action && strcmp(action, "write-abort") == 0) {
+      pet_p4_raw_assets_tf_write_abort();
+      ok = true;
+      send_asset_ack_indexed(send_line, ctx, id ? id : "", "tf-write-abort",
+                             NULL, NULL, true, NULL);
+    } else if (action && strcmp(action, "copy") == 0) {
       const cJSON *from_item = cJSON_GetObjectItemCaseSensitive(payload, "from");
       int from = (from_item && cJSON_IsNumber(from_item))
         ? from_item->valueint : PET_P4_RAW_APPEARANCE_SLOT;

@@ -26,6 +26,18 @@ bool pet_p4_raw_assets_tf_active(void);
 bool pet_p4_raw_assets_tf_pack_id(char *out, size_t out_size);
 bool pet_p4_raw_assets_export_to_tf(int from_slot, const char *pack_id,
                                     char *error, size_t error_size);
+/* Direct TF image writer used by the PC gallery transfer. The PC sends a fully
+ * formed raw image (same 4 KiB header + frame table + data layout as flash);
+ * the device stages it in a short-name .TMP file and renames it on commit. */
+bool pet_p4_raw_assets_tf_write_begin(const char *pack_id, uint32_t bytes,
+                                      char *error, size_t error_size);
+bool pet_p4_raw_assets_tf_write_chunk(uint32_t index, const unsigned char *data,
+                                      size_t len, char *error, size_t error_size);
+bool pet_p4_raw_assets_tf_write_commit(uint32_t bytes,
+                                       unsigned long long checksum,
+                                       char *error, size_t error_size);
+void pet_p4_raw_assets_tf_write_abort(void);
+bool pet_p4_raw_assets_tf_write_active(void);
 /* Outcome of the last open/export call, for /status diagnostics. */
 bool pet_p4_raw_assets_tf_last_ok(void);
 /* JSON body listing card images; returns the count or -1 when unmounted. */

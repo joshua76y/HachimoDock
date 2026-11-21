@@ -171,6 +171,7 @@ mod voice_wifi;
 mod volcengine_asr;
 
 use serde::{Deserialize, Serialize};
+use base64::Engine;
 use std::cmp::Ordering as VersionOrdering;
 use std::collections::{HashMap, HashSet};
 use std::env;
@@ -4623,6 +4624,120 @@ async fn usb_appearance_tf(
     })
     .await
     .map_err(|error| error.to_string())?
+}
+
+/// Gallery → TF card: build the local appearance's flash-format raw image and
+/// stream it straight to the card. Flash slots and the current playback source
+/// are never touched; the next Agent switch picks the card copy by pack id.
+#[tauri::command]
+async fn usb_sync_appearance_to_tf(
+    app_handle: tauri::AppHandle,
+    appearance_id: String,
+    board_device_id: Option<String>,
+    usb_manager: tauri::State<'_, usb_serial::UsbSerialManager>,
+) -> Result<serde_json::Value, String> {
+    let status = usb_manager.status();
+    if !status.connected && !usb_serial::p4_native_usb_available() {
+        return Err("请先通过 USB 连接设备后再写入 TF 卡。".to_string());
+    }
+    let requested = board_device_id.unwrap_or_default().trim().to_string();
+    let _expected_board_device_id = resolve_appearance_sync_board_device_id(
+        status.connected,
+        &status.board_device_id,
+        &requested,
+    )?;
+    let app_local_data_dir = app_handle
+        .path()
+        .app_local_data_dir()
+        .map_err(|error| format!("无法解析 AppLocalData 目录: {error}"))?;
+    let appearance_id = validate_appearance_id(&appearance_id)?.to_string();
+    let dir = app_local_data_dir
+        .join("custom-appearances")
+        .join(&appearance_id);
+
+    usb_manager.begin_appearance_sync()?;
+    let manager = usb_manager.inner().clone();
+    let emitter = app_handle.clone();
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        usb_serial::prepare_p4_appearance(&dir, &app_local_data_dir)?;
+        let image = usb_serial::p4_raw_image_for_appearance(&dir)?;
+        let total = image.bytes.len();
+        if total > u32::MAX as usize {
+            return Err("形象镜像超过 4 GiB，无法写入 TF 卡。".to_string());
+        }
+        let transfer_id = format!(
+            "p4-tfw-{}-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis(),
+            uuid::Uuid::new_v4().simple()
+        );
+        let ack_timeout = std::time::Duration::from_secs(30);
+        manager.appearance_tf_send_and_wait(
+            "control/appearance-tf",
+            &serde_json::json!({
+                "action": "write-begin",
+                "transferId": transfer_id,
+                "packId": image.pack_id,
+                "bytes": total,
+            }),
+            &transfer_id,
+            "tf-write-begin",
+            ack_timeout,
+        )?;
+        let chunk_size = 1536usize;
+        let mut sent = 0usize;
+        for (index, chunk) in image.bytes.chunks(chunk_size).enumerate() {
+            let encoded = base64::engine::general_purpose::STANDARD.encode(chunk);
+            manager.appearance_tf_send_and_wait(
+                "control/appearance-tf",
+                &serde_json::json!({
+                    "action": "write-chunk",
+                    "transferId": transfer_id,
+                    "index": index.to_string(),
+                    "data": encoded,
+                }),
+                &transfer_id,
+                "tf-write-chunk",
+                ack_timeout,
+            )?;
+            sent += chunk.len();
+            if index % 16 == 0 || sent == total {
+                let _ = emitter.emit(
+                    "usb-sync-progress",
+                    serde_json::json!({
+                        "stage": "tf-write",
+                        "currentFile": 1,
+                        "totalFiles": 1,
+                        "bytesSent": sent,
+                        "bytesTotal": total,
+                    }),
+                );
+            }
+        }
+        manager.appearance_tf_send_and_wait(
+            "control/appearance-tf",
+            &serde_json::json!({
+                "action": "write-commit",
+                "transferId": transfer_id,
+                "bytes": total,
+                "checksum": image.checksum,
+            }),
+            &transfer_id,
+            "tf-write-commit",
+            ack_timeout,
+        )?;
+        Ok(serde_json::json!({
+            "ok": true,
+            "packId": image.pack_id,
+            "bytes": total,
+            "checksum": image.checksum,
+        }))
+    })
+    .await;
+    usb_manager.finish_appearance_sync();
+    result.map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
@@ -12591,6 +12706,7 @@ pub fn run() {
             request_codex_accessibility_permission,
             set_p4_session_binding,
             usb_appearance_tf,
+            usb_sync_appearance_to_tf,
             dispatch_remote_cli_binding,
             load_bridge_profile,
             save_bridge_profile,

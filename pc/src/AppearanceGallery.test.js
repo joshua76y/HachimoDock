@@ -3,8 +3,8 @@
  * [Output] Static Node test coverage for gallery-only creation/import/detail management,
  *          the source chooser behind 新建自定义形象, direct uploaded-video appearances,
  *          filled card preview media, full Codex import previews, unobstructed gallery cards,
- *          first-visit onboarding, and removal of desktop-pet assignment
- *          controls from the gallery, plus device-aware custom-appearance deletion.
+ *          first-visit onboarding, removal of desktop-pet assignment controls,
+ *          device-aware custom-appearance deletion, and direct local-to-TF-card writes.
  * [Pos] test node in pc/src
  * [Sync] If this file changes, update `pc/src/.folder.md`.
  */
@@ -266,4 +266,20 @@ test("generation task card remains visible through terminal state until it is ac
   assert.match(gallery, /onDismiss=\{\(\) => acknowledgeGenerationTask\(task\.completionEpoch\)\}/);
   assert.match(gallery, /task\?\.status === "completed"/);
   assert.match(gallery, /task\?\.status === "failed"/);
+});
+
+test("gallery cards write local appearances straight to the TF card", () => {
+  const gallery = readSource("AppearanceGallery.jsx");
+
+  assert.match(gallery, /invoke\("usb_sync_appearance_to_tf", \{/);
+  assert.match(gallery, /appearanceId: row\.id/);
+  assert.match(gallery, /存到 TF 卡/);
+  assert.match(gallery, /onSaveToTf=\{handleSaveAppearanceToTf\}/);
+  assert.match(gallery, /onSaveToTf\?\.\(row\)/);
+  // The TF path must not reuse the flash-slot sync or slot copy commands.
+  const tfHandler = gallery.slice(
+    gallery.indexOf("const handleSaveAppearanceToTf"),
+    gallery.indexOf("const requestAppearanceDelete"),
+  );
+  assert.doesNotMatch(tfHandler, /usb_sync_appearance"|appearance-tf.*copy/);
 });

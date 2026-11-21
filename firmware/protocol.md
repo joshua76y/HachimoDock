@@ -969,6 +969,15 @@ PC to board:
   so a desktop or shell can inspect the card without a protocol receiver. File names must be 8.3 (long names are
   disabled); the full pack id is re-verified from the image header before
   playback.
+- Direct gallery-to-card transfer uses the same control topic with an explicit
+  staged write: `{"action":"write-begin","transferId":"…","packId":"…","bytes":N}`
+  opens `<first 8 pack-id hex>.TMP`; `{"action":"write-chunk","transferId":"…","index":"0","data":"<base64>"}`
+  appends one chunk (ACK on `asset/ack` with phase `tf-write-chunk`);
+  `{"action":"write-commit","transferId":"…","bytes":N,"checksum":"<fnv1a64 hex>"}`
+  verifies size/checksum and atomically renames the staging file to `.RAW`;
+  `{"action":"write-abort","transferId":"…"}` removes the staging file. The PC
+  sends the identical 4 KiB header + frame table + H.264 data image used by the
+  flash slots, so the two flash partitions are never erased or overwritten.
 - `voice/draft`: opens or closes the on-device push-to-talk confirmation
   window. `{"active":true,"text":"…","agentId":"…"}` pins the recognized
   sentence in the bubble body so later `state/*` pushes cannot replace it,
