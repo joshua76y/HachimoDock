@@ -7,11 +7,13 @@
 
 #include "pet_p4_raw_assets.h"
 
+#include <dirent.h>
 #include <errno.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <unistd.h>
 
 #include "esp_partition.h"
@@ -931,6 +933,80 @@ bool pet_p4_raw_assets_tf_last_ok(void) {
   return s_tf_last_ok;
 }
 
+/* Enumerate the images actually present on the card, verifying each header so
+ * a half-written or foreign file is not advertised as playable. */
+int pet_p4_raw_assets_tf_list(char *out, size_t out_size) {
+  if (!out || out_size < 8) return -1;
+  out[0] = '\0';
+  if (!pet_p4_sd_mounted()) return -1;
+  DIR *dir = opendir(PET_P4_TF_APP_DIR);
+  if (!dir) {
+    snprintf(out, out_size, "{\"items\":[],\"error\":\"card directory missing\"}");
+    return 0;
+  }
+  int count = 0;
+  size_t used = 0;
+  used += (size_t) snprintf(out + used, out_size - used, "{\"items\":[");
+  struct dirent *entry;
+  while ((entry = readdir(dir)) != NULL && count < 24) {
+    const char *name = entry->d_name;
+    size_t name_len = strlen(name);
+    if (name_len < 4 || strcasecmp(name + name_len - 4, ".RAW") != 0) continue;
+    char path[96];
+    snprintf(path, sizeof(path), "%s/%s", PET_P4_TF_APP_DIR, name);
+    FILE *file = fopen(path, "rb");
+    if (!file) continue;
+    static unsigned char header[PET_P4_RAW_HEADER_BYTES];  /* keep 4 KiB off the caller stack */
+    if (fread(header, 1, sizeof(header), file) != sizeof(header)
+        || memcmp(header, PET_P4_RAW_MAGIC, sizeof(PET_P4_RAW_MAGIC)) != 0) {
+      fclose(file);
+      continue;
+    }
+    fseek(file, 0, SEEK_END);
+    long bytes = ftell(file);
+    fclose(file);
+    char pack[PET_P4_RAW_PACK_ID_BYTES + 1U];
+    memcpy(pack, header + 24U, PET_P4_RAW_PACK_ID_BYTES);
+    pack[PET_P4_RAW_PACK_ID_BYTES] = '\0';
+    if (!pack_id_is_valid(pack)) continue;
+    if (used + 120 >= out_size) break;
+    used += (size_t) snprintf(out + used, out_size - used, "%s{\"packId\":\"%s\",\"bytes\":%ld}",
+                              count ? "," : "", pack, bytes);
+    count += 1;
+  }
+  closedir(dir);
+  snprintf(out + used, out_size - used, "],\"count\":%d}", count);
+  return count;
+}
+
 const char *pet_p4_raw_assets_tf_last_error(void) {
   return s_tf_last_error;
+}
+
+bool pet_p4_raw_assets_tf_remove(const char *pack_id, char *error, size_t error_size) {
+  if (!pet_p4_sd_mounted()) {
+    set_error(error, error_size, "TF card is not mounted");
+    tf_record(false, "TF card is not mounted");
+    return false;
+  }
+  if (!pack_id_is_valid(pack_id)) {
+    set_error(error, error_size, "pack id is invalid");
+    tf_record(false, "pack id is invalid");
+    return false;
+  }
+  char name[16];
+  char path[96];
+  tf_path_for(pack_id, name, sizeof(name));
+  snprintf(path, sizeof(path), "%s/%s", PET_P4_TF_APP_DIR, name);
+  char active[PET_P4_RAW_PACK_ID_BYTES + 1U] = {0};
+  if (pet_p4_raw_assets_tf_pack_id(active, sizeof(active)) && strcmp(active, pack_id) == 0) {
+    pet_p4_raw_assets_close_tf();
+  }
+  if (unlink(path) != 0) {
+    set_error(error, error_size, "TF image not removed");
+    tf_record(false, "TF image not removed");
+    return false;
+  }
+  tf_record(true, NULL);
+  return true;
 }

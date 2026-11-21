@@ -17,6 +17,7 @@ import {
   Loader,
   Upload,
   UploadCloud,
+  Download,
   ImageUp,
   X,
 } from "lucide-react";
@@ -139,6 +140,8 @@ export default function AppearanceDetail({ appearanceId, boardDeviceId = "", onB
   const singleSubmitting = useRef(false);
   useExitProtection(singleStateStatus === "generating" ? "形象动作仍在生成" : singleStateStatus === "syncing" ? "形象资源仍在同步" : stateVideoState === "saving" ? "形象视频仍在保存" : "");
   const [singleStateMessage, setSingleStateMessage] = useState("");
+  const [tfBusy, setTfBusy] = useState(false);
+  const [tfMessage, setTfMessage] = useState("");
   const [singleStateProgress, setSingleStateProgress] = useState(null);
   const [singleStateDialogOpen, setSingleStateDialogOpen] = useState(false);
   const [singleStateStep, setSingleStateStep] = useState(0);
@@ -545,6 +548,21 @@ export default function AppearanceDetail({ appearanceId, boardDeviceId = "", onB
     removeBg,
   ]);
 
+  // 把设备当前显示的闪存槽形象镜像写入 TF 卡；之后切换 Agent 时设备可直接从卡播放，
+  // 不必每次经 USB/Wi-Fi 重传。写入由固件完成并以完整 pack-id 校验。
+  const handleSaveCurrentAppearanceToTf = useCallback(async () => {
+    setTfBusy(true);
+    setTfMessage("正在通知设备把当前形象写入 TF 卡…");
+    try {
+      await invoke("usb_appearance_tf", { action: "copy", fromSlot: 1 });
+      setTfMessage("已下发写入指令。卡写入约需数十秒，完成后设备会自动切到卡上播放。");
+    } catch (error) {
+      setTfMessage(error?.message || String(error));
+    } finally {
+      setTfBusy(false);
+    }
+  }, []);
+
   const handleSyncSingleStateToDevice = useCallback(async () => {
     if (!record || singleStateStatus === "syncing") return;
     if (!hasTauriRuntime()) {
@@ -861,7 +879,18 @@ export default function AppearanceDetail({ appearanceId, boardDeviceId = "", onB
                       替换到板端
                     </button>
                   )}
+                  <button
+                    className="btn-secondary"
+                    type="button"
+                    onClick={handleSaveCurrentAppearanceToTf}
+                    disabled={tfBusy}
+                    title="把设备当前显示的形象镜像写入 TF 卡，之后切换形象无需再从电脑传输"
+                  >
+                    {tfBusy ? <Loader size={14} className="spin" /> : <Download size={14} />}
+                    存到 TF 卡
+                  </button>
                 </div>
+                {tfMessage && <div className="muted small">{tfMessage}</div>}
                 {isBuiltin && (
                   <div className="muted small">
                     内置形象不能直接替换状态视频，请先创建自定义形象后再编辑。

@@ -4185,6 +4185,21 @@ bool pet_p4_handle_line_with_reply(
     } else if (strcmp(action, "flash") == 0) {
       pet_p4_raw_assets_close_tf();
       ok = true;
+    } else if (strcmp(action, "list") == 0) {
+      char listing[1536];
+      int count = pet_p4_raw_assets_tf_list(listing, sizeof(listing));
+      ok = count >= 0;
+      if (send_line) {
+        char line[1664];
+        snprintf(line, sizeof(line), "{\"topic\":\"appearance/tf-list\",\"payload\":%s}",
+                 count >= 0 ? listing : "{\"items\":[],\"count\":0}");
+        send_line(line, ctx);
+      }
+      state->last_update_ms += 1;
+      send_protocol_ack_if_requested(send_line, ctx, topic, payload);
+      return true;
+    } else if (strcmp(action, "remove") == 0) {
+      ok = pet_p4_raw_assets_tf_remove(json_string(payload, "packId"), error, sizeof(error));
     } else {
       snprintf(error, sizeof(error), "unknown action");
     }

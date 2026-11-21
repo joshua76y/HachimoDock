@@ -4590,6 +4590,41 @@ fn reset_p4_session_binding_after_send(
     Ok(changed)
 }
 
+/// 形象来源：把设备 flash 槽里的形象镜像写到 TF 卡，或切回卡/闪存播放。
+/// 设备侧会校验镜像头并以完整 pack-id 绑定，写卡后可直接断电播放。
+#[tauri::command]
+async fn usb_appearance_tf(
+    action: String,
+    pack_id: Option<String>,
+    from_slot: Option<u32>,
+    usb_manager: tauri::State<'_, usb_serial::UsbSerialManager>,
+) -> Result<serde_json::Value, String> {
+    let manager = usb_manager.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let status = manager.status();
+        if !status.connected {
+            return Err("需要 USB 连接设备后才能操作 TF 卡形象。".to_string());
+        }
+        let action = action.trim().to_ascii_lowercase();
+        if !matches!(action.as_str(), "copy" | "use" | "flash" | "list" | "remove") {
+            return Err("未知的 TF 形象操作。".to_string());
+        }
+        let mut payload = serde_json::json!({ "action": action });
+        if let Some(pack_id) = pack_id.filter(|value| !value.is_empty()) {
+            payload["packId"] = serde_json::json!(pack_id);
+        }
+        if let Some(slot) = from_slot {
+            payload["from"] = serde_json::json!(slot);
+        }
+        manager
+            .send("control/appearance-tf", &payload)
+            .map_err(|error| format!("下发 TF 形象操作失败: {error}"))?;
+        Ok(serde_json::json!({ "ok": true, "action": action }))
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
 #[tauri::command]
 async fn dispatch_remote_cli_binding(
     input: DispatchRemoteCliBindingInput,
@@ -12555,6 +12590,7 @@ pub fn run() {
             dsh_pair_session,
             request_codex_accessibility_permission,
             set_p4_session_binding,
+            usb_appearance_tf,
             dispatch_remote_cli_binding,
             load_bridge_profile,
             save_bridge_profile,

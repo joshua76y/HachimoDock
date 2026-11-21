@@ -957,7 +957,11 @@ PC to board:
   card and the flash partition is left untouched, so closing the source
   restores it exactly. `/status` reports `tf{active,packId,lastOk,lastError}`
   plus the card's `sd{…readKbps,writeKbps,bus,freqKHz,rawKbps}` so a transfer
-  can be verified without the desktop. File names must be 8.3 (long names are
+  can be verified without the desktop. `{"action":"list"}` replies on
+  `appearance/tf-list`, and `{"action":"remove","packId":"…"}` deletes a card
+  image (closing it first when it is the active source). `GET /tf` returns the
+  same listing over HTTP as `{"ok":true,"items":[{"packId","bytes"}],"count":N}`
+  so a desktop or shell can inspect the card without a protocol receiver. File names must be 8.3 (long names are
   disabled); the full pack id is re-verified from the image header before
   playback.
 - `voice/draft`: opens or closes the on-device push-to-talk confirmation

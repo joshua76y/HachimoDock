@@ -28,6 +28,9 @@ bool pet_p4_raw_assets_export_to_tf(int from_slot, const char *pack_id,
                                     char *error, size_t error_size);
 /* Outcome of the last open/export call, for /status diagnostics. */
 bool pet_p4_raw_assets_tf_last_ok(void);
+/* JSON body listing card images; returns the count or -1 when unmounted. */
+int pet_p4_raw_assets_tf_list(char *out, size_t out_size);
+bool pet_p4_raw_assets_tf_remove(const char *pack_id, char *error, size_t error_size);
 const char *pet_p4_raw_assets_tf_last_error(void);
 
 /* TF-backed slot 1: play the same raw image from /sdcard instead of flash.
@@ -40,6 +43,9 @@ bool pet_p4_raw_assets_export_to_tf(int from_slot, const char *pack_id,
                                     char *error, size_t error_size);
 /* Outcome of the last open/export call, for /status diagnostics. */
 bool pet_p4_raw_assets_tf_last_ok(void);
+/* JSON body listing card images; returns the count or -1 when unmounted. */
+int pet_p4_raw_assets_tf_list(char *out, size_t out_size);
+bool pet_p4_raw_assets_tf_remove(const char *pack_id, char *error, size_t error_size);
 const char *pet_p4_raw_assets_tf_last_error(void);
 
 bool pet_p4_raw_assets_available(void);

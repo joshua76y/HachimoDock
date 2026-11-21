@@ -57,6 +57,23 @@ static esp_err_t health_get(httpd_req_t *req) {
   return json_reply(req, NULL, "{\"ok\":true,\"service\":\"hachimo-p4\"}");
 }
 
+/* GET /tf —— 直接返回 TF 卡上的形象镜像列表（pack-id + 字节数）。
+ * 供桌面端和调试使用，避免依赖串口协议行的接收端。 */
+static esp_err_t tf_list_get(httpd_req_t *req) {
+  static char listing[1536];
+  int count = pet_p4_raw_assets_tf_list(listing, sizeof(listing));
+  if (count < 0) {
+    return json_reply(req, NULL,
+      "{\"ok\":false,\"error\":\"tf_not_mounted\",\"items\":[],\"count\":0}");
+  }
+  /* Static: 1.6 KiB on the HTTP task stack overflowed next to the 4 KiB
+   * header read below. Handlers are single-threaded, so reuse is safe. */
+  static char body[1664];
+  snprintf(body, sizeof(body), "{\"ok\":true,%s",
+           listing[0] == '{' ? listing + 1 : "\"items\":[],\"count\":0}");
+  return json_reply(req, NULL, body);
+}
+
 static esp_err_t status_get(httpd_req_t *req) {
   char ip[32] = {0};
   bool connected = pet_p4_wifi_is_connected();
@@ -300,6 +317,7 @@ esp_err_t pet_p4_http_init(pet_p4_http_submit_fn submit) {
   static const httpd_uri_t uris[] = {
     {.uri = "/health", .method = HTTP_GET,    .handler = health_get,      .user_ctx = NULL},
     {.uri = "/status", .method = HTTP_GET,    .handler = status_get,      .user_ctx = NULL},
+    {.uri = "/tf",     .method = HTTP_GET,    .handler = tf_list_get,     .user_ctx = NULL},
     {.uri = "/shot",   .method = HTTP_GET,    .handler = shot_get,        .user_ctx = NULL},
     {.uri = "/state",  .method = HTTP_POST,   .handler = state_post,      .user_ctx = NULL},
     {.uri = "/line",   .method = HTTP_POST,   .handler = state_post,      .user_ctx = NULL},
