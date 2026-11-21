@@ -1763,8 +1763,20 @@ static void handle_asset_activate(
   unlocked = true;
   next = calloc(1, sizeof(*next));
   if (!next) {error = "appearance activation workspace unavailable"; goto relock;}
+  /* 命中顺序：flash 槽位优先，其次 TF 卡，两者都没有才让桌面端重传。
+   * 先关闭已有的卡源，保证同 pack 在 flash 里时不会被卡的旧句柄顶掉。 */
+  if (pet_p4_raw_assets_tf_active()) pet_p4_raw_assets_close_tf();
+  bool prepared = prepare_asset_activation(slot, expected, next);
+  if (!prepared && slot == PET_P4_RAW_APPEARANCE_SLOT) {
+    char tf_error[64] = {0};
+    if (pet_p4_raw_assets_open_tf(expected, tf_error, sizeof(tf_error))) {
+      memset(next, 0, sizeof(*next));
+      prepared = prepare_asset_activation(slot, expected, next);
+      if (!prepared) pet_p4_raw_assets_close_tf();
+    }
+  }
   if (!pet_resources_device_current(lease)
-      || !prepare_asset_activation(slot, expected, next)) {
+      || !prepared) {
     error = "appearance pack is not present in requested slot or failed verification"; goto relock;
   }
   /* Reacquire before granting the only persistent write. Payload and physical

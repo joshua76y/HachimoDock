@@ -948,6 +948,11 @@ PC to board:
 - `control/remote-cli-binding` with `targetSource`: immediately changes that
   follow target. The desktop also includes `followedSource` in replayed active
   state so the correct badge is restored after a board or transport reconnect.
+- `asset/activate` resolution order: the requested flash slot is checked first,
+  then (only for the custom slot) an image on the TF card with the same pack id
+  is opened and played, and only when both are absent does activation fail so
+  the desktop retransfers. Switching appearance therefore costs no USB traffic
+  once the image is on the card.
 - `control/appearance-tf`: moves appearance playback between the flash slot and
   the microSD card. `{"action":"copy","from":0|1}` copies that flash slot's raw
   image to `/sdcard/hachimo/APPEAR/<first 8 pack-id hex>.RAW` and immediately
