@@ -4160,6 +4160,47 @@ bool pet_p4_handle_line_with_reply(
   } else if (strcmp(topic, "control/remote-cli-binding") == 0) {
     handle_remote_cli_binding(state, payload);
     send_protocol_ack_if_requested(send_line, ctx, topic, payload);
+  } else if (strcmp(topic, "control/appearance-tf") == 0) {
+    /* M1 verification surface: copy a flash slot image onto the card, play the
+     * card copy as slot 1, or fall back to flash. Result is observable through
+     * /status (tf.active / tf.packId) and the rendered frame. */
+    char error[96] = {0};
+    const char *action = json_string(payload, "action");
+    bool ok = false;
+    if (strcmp(action, "copy") == 0) {
+      const cJSON *from_item = cJSON_GetObjectItemCaseSensitive(payload, "from");
+      int from = (from_item && cJSON_IsNumber(from_item))
+        ? from_item->valueint : PET_P4_RAW_APPEARANCE_SLOT;
+      char pack[65] = {0};
+      if (pet_p4_raw_assets_committed_pack_id_for_slot(from, pack, sizeof(pack))) {
+        /* Copy then immediately play the card copy: this is the M1 proof that a
+         * TF-backed appearance renders without any desktop transfer. */
+        ok = pet_p4_raw_assets_export_to_tf(from, pack, error, sizeof(error))
+          && pet_p4_raw_assets_open_tf(pack, error, sizeof(error));
+      } else {
+        snprintf(error, sizeof(error), "slot has no image");
+      }
+    } else if (strcmp(action, "use") == 0) {
+      ok = pet_p4_raw_assets_open_tf(json_string(payload, "packId"), error, sizeof(error));
+    } else if (strcmp(action, "flash") == 0) {
+      pet_p4_raw_assets_close_tf();
+      ok = true;
+    } else {
+      snprintf(error, sizeof(error), "unknown action");
+    }
+    state->last_update_ms += 1;
+    send_protocol_ack_if_requested(send_line, ctx, topic, payload);
+    if (send_line) {
+      char line[256];
+      char pack[65] = {0};
+      pet_p4_raw_assets_tf_pack_id(pack, sizeof(pack));
+      snprintf(line, sizeof(line),
+               "{\"topic\":\"appearance/tf\",\"payload\":{\"ok\":%s,\"action\":\"%s\","
+               "\"active\":%s,\"packId\":\"%s\",\"error\":\"%s\"}}",
+               ok ? "true" : "false", action,
+               pet_p4_raw_assets_tf_active() ? "true" : "false", pack, error);
+      send_line(line, ctx);
+    }
   } else if (strncmp(topic, "state/", 6) == 0) {
     handle_state_topic(state, topic, payload);
     send_protocol_ack_if_requested(send_line, ctx, topic, payload);

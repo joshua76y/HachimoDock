@@ -18,6 +18,30 @@ extern "C" {
 #define PET_P4_BUILTIN_APPEARANCE_SLOT 0
 #define PET_P4_RAW_APPEARANCE_SLOT 1
 
+/* TF-backed slot 1: play the same raw image from /sdcard instead of flash.
+ * Closing the source restores the flash partition untouched. */
+bool pet_p4_raw_assets_open_tf(const char *pack_id, char *error, size_t error_size);
+void pet_p4_raw_assets_close_tf(void);
+bool pet_p4_raw_assets_tf_active(void);
+bool pet_p4_raw_assets_tf_pack_id(char *out, size_t out_size);
+bool pet_p4_raw_assets_export_to_tf(int from_slot, const char *pack_id,
+                                    char *error, size_t error_size);
+/* Outcome of the last open/export call, for /status diagnostics. */
+bool pet_p4_raw_assets_tf_last_ok(void);
+const char *pet_p4_raw_assets_tf_last_error(void);
+
+/* TF-backed slot 1: play the same raw image from /sdcard instead of flash.
+ * Closing the source restores the flash partition untouched. */
+bool pet_p4_raw_assets_open_tf(const char *pack_id, char *error, size_t error_size);
+void pet_p4_raw_assets_close_tf(void);
+bool pet_p4_raw_assets_tf_active(void);
+bool pet_p4_raw_assets_tf_pack_id(char *out, size_t out_size);
+bool pet_p4_raw_assets_export_to_tf(int from_slot, const char *pack_id,
+                                    char *error, size_t error_size);
+/* Outcome of the last open/export call, for /status diagnostics. */
+bool pet_p4_raw_assets_tf_last_ok(void);
+const char *pet_p4_raw_assets_tf_last_error(void);
+
 bool pet_p4_raw_assets_available(void);
 unsigned long long pet_p4_raw_assets_capacity_bytes(void);
 bool pet_p4_raw_assets_slot_available(int slot);

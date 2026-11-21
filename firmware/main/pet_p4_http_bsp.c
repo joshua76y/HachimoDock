@@ -37,6 +37,7 @@
 #include "pet_p4_panel_chrome.h"
 #include "pet_p4_voice_ptt.h"
 #include "pet_p4_sd.h"
+#include "pet_p4_raw_assets.h"
 
 static const char *TAG = "pet-p4-http";
 
@@ -65,7 +66,10 @@ static esp_err_t status_get(httpd_req_t *req) {
   esp_chip_info_t chip;
   esp_chip_info(&chip);
 
-  char body[1536];
+  char body[1792];
+  char tf_pack[65];
+  tf_pack[0] = '\0';
+  pet_p4_raw_assets_tf_pack_id(tf_pack, sizeof(tf_pack));
   int key_levels[6] = {0};
   pet_p4_input_gpio_levels(key_levels);
   pet_p4_input_joystick_snapshot_t joy;
@@ -85,7 +89,8 @@ static esp_err_t status_get(httpd_req_t *req) {
     "\"now\":%lld,\"transport\":\"wifi-http-route-b\","
     "\"voiceDraft\":%s,"
     "\"sd\":{\"ready\":%s,\"mounted\":%s,\"capacity\":%llu,\"free\":%llu,"
-    "\"readKbps\":%u,\"writeKbps\":%u,\"bus\":%d,\"freqKHz\":%u,\"rawKbps\":%u,\"point\":\"%s\",\"err\":\"%s\"}}",
+    "\"readKbps\":%u,\"writeKbps\":%u,\"bus\":%d,\"freqKHz\":%u,\"rawKbps\":%u,\"point\":\"%s\",\"err\":\"%s\"},"
+    "\"tf\":{\"active\":%s,\"packId\":\"%s\",\"lastOk\":%s,\"lastError\":\"%s\"}}",
     PET_P4_WIFI_HOSTNAME,
     app ? app->version : "unknown",
     chip.revision / 100, chip.revision % 100, chip.cores,
@@ -111,7 +116,11 @@ static esp_err_t status_get(httpd_req_t *req) {
     (unsigned) pet_p4_sd_real_freq_khz(),
     (unsigned) pet_p4_sd_raw_read_kbps(),
     pet_p4_sd_mount_point(),
-    pet_p4_sd_error());
+    pet_p4_sd_error(),
+    pet_p4_raw_assets_tf_active() ? "true" : "false",
+    tf_pack,
+    pet_p4_raw_assets_tf_last_ok() ? "true" : "false",
+    pet_p4_raw_assets_tf_last_error());
   if (n >= sizeof(body)) n = sizeof(body) - 1;
   return json_reply(req, NULL, body);
 }

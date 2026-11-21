@@ -948,6 +948,18 @@ PC to board:
 - `control/remote-cli-binding` with `targetSource`: immediately changes that
   follow target. The desktop also includes `followedSource` in replayed active
   state so the correct badge is restored after a board or transport reconnect.
+- `control/appearance-tf`: moves appearance playback between the flash slot and
+  the microSD card. `{"action":"copy","from":0|1}` copies that flash slot's raw
+  image to `/sdcard/hachimo/APPEAR/<first 8 pack-id hex>.RAW` and immediately
+  plays the card copy; `{"action":"use","packId":"…"}` plays an image already on
+  the card; `{"action":"flash"}` returns to the flash slot. While a card image
+  is open, slot 1 reads the same 4 KiB header + appended stream layout from the
+  card and the flash partition is left untouched, so closing the source
+  restores it exactly. `/status` reports `tf{active,packId,lastOk,lastError}`
+  plus the card's `sd{…readKbps,writeKbps,bus,freqKHz,rawKbps}` so a transfer
+  can be verified without the desktop. File names must be 8.3 (long names are
+  disabled); the full pack id is re-verified from the image header before
+  playback.
 - `voice/draft`: opens or closes the on-device push-to-talk confirmation
   window. `{"active":true,"text":"…","agentId":"…"}` pins the recognized
   sentence in the bubble body so later `state/*` pushes cannot replace it,

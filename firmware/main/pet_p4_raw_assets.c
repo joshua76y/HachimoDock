@@ -12,10 +12,15 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "esp_partition.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
+#include "sys/stat.h"
+
+#include "pet_p4_sd.h"
 
 #define PET_P4_RAW_SLOT_COUNT 2
 #define PET_P4_RAW_HEADER_BYTES 4096U
@@ -153,6 +158,74 @@ static const esp_partition_t *raw_partition_for_slot(int slot) {
 
 static const esp_partition_t *raw_partition(void) {
   return raw_partition_for_slot(PET_P4_RAW_APPEARANCE_SLOT);
+}
+
+/* ---- TF-backed slot 1 ---------------------------------------------------
+ * When a card image is open, slot 1 reads the same 4 KiB header + appended
+ * stream layout from /sdcard instead of the flash partition. Nothing else in
+ * the pipeline changes: locate/stat/read keep their signatures, and closing
+ * the source restores the flash partition byte-for-byte. */
+#define PET_P4_TF_DIR "/sdcard/hachimo"
+#define PET_P4_TF_APP_DIR "/sdcard/hachimo/APPEAR"
+#define PET_P4_TF_NAME_BYTES 8U   /* 8.3 FAT: pack id truncated to 8 hex */
+#define PET_P4_TF_IO_CHUNK 32768U
+
+static FILE *g_tf;
+static char g_tf_pack[PET_P4_RAW_PACK_ID_BYTES + 1U];
+static size_t g_tf_size;
+static bool g_tf_active;
+static bool s_tf_last_ok;
+static char s_tf_last_error[64];
+static SemaphoreHandle_t g_tf_mux;
+
+static bool tf_lock(void) {
+  if (!g_tf_mux) {
+    g_tf_mux = xSemaphoreCreateMutex();
+    if (!g_tf_mux) return false;
+  }
+  return xSemaphoreTake(g_tf_mux, portMAX_DELAY) == pdTRUE;
+}
+
+static void tf_record(bool ok, const char *message) {
+  s_tf_last_ok = ok;
+  snprintf(s_tf_last_error, sizeof(s_tf_last_error), "%s", ok ? "" : (message ? message : "failed"));
+}
+
+static void tf_unlock(void) {
+  if (g_tf_mux) xSemaphoreGive(g_tf_mux);
+}
+
+static bool tf_slot_active(int slot) {
+  return slot == PET_P4_RAW_APPEARANCE_SLOT && g_tf_active && g_tf;
+}
+
+static uint64_t source_size(int slot) {
+  if (tf_slot_active(slot)) return (uint64_t) g_tf_size;
+  const esp_partition_t *partition = raw_partition_for_slot(slot);
+  return partition ? (uint64_t) partition->size : 0;
+}
+
+static bool source_read(int slot, uint32_t offset, void *out, size_t len) {
+  if (!out || len == 0) return false;
+  if (tf_slot_active(slot)) {
+    if (!tf_lock()) return false;
+    bool ok = g_tf && (uint64_t) offset + len <= (uint64_t) g_tf_size
+      && fseek(g_tf, (long) offset, SEEK_SET) == 0
+      && fread(out, 1, len, g_tf) == len;
+    tf_unlock();
+    return ok;
+  }
+  const esp_partition_t *partition = raw_partition_for_slot(slot);
+  return partition && esp_partition_read(partition, offset, out, len) == ESP_OK;
+}
+
+static void tf_path_for(const char *pack_id, char *out, size_t out_size) {
+  unsigned i = 0;
+  for (; i < PET_P4_TF_NAME_BYTES && i < out_size; i += 1) {
+    char ch = pack_id[i];
+    out[i] = (ch >= 'a' && ch <= 'f') ? (char) (ch - 'a' + 'A') : ch;
+  }
+  snprintf(out + i, out_size - i, ".RAW");
 }
 
 static uint32_t align_up(uint32_t value, uint32_t alignment) {
@@ -541,7 +614,7 @@ static bool load_cache(int slot) {
   if (!cache) goto complete;
   cache->attempted = true;
   header = (unsigned char *) (cache + 1);
-  if (esp_partition_read(partition, 0, header, PET_P4_RAW_HEADER_BYTES) != ESP_OK
+  if (source_read(slot, 0, header, PET_P4_RAW_HEADER_BYTES) == false
       || memcmp(header, PET_P4_RAW_MAGIC, sizeof(PET_P4_RAW_MAGIC)) != 0
       || get_u32(header + 8U) != PET_P4_RAW_HEADER_VERSION) {
     goto complete;
@@ -551,7 +624,7 @@ static bool load_cache(int slot) {
   memcpy(cache->pack_id, header + 24U, PET_P4_RAW_PACK_ID_BYTES);
   cache->pack_id[PET_P4_RAW_PACK_ID_BYTES] = '\0';
   if (count == 0 || count > PET_P4_RAW_MAX_FILES
-      || data_end < PET_P4_RAW_HEADER_BYTES || data_end > partition->size
+      || data_end < PET_P4_RAW_HEADER_BYTES || data_end > source_size(slot)
       || !pack_id_is_valid(cache->pack_id)) {
     goto complete;
   }
@@ -628,14 +701,13 @@ bool pet_p4_raw_assets_read_all_from_slot(
   unsigned char *out,
   size_t expected_size
 ) {
-  const esp_partition_t *partition = raw_partition_for_slot(slot);
   uint32_t offset;
   if (slot < 0 || slot >= PET_P4_RAW_SLOT_COUNT
-      || !partition || !logical_path || !out || expected_size == 0
+      || !logical_path || !out || expected_size == 0
       || !pet_p4_raw_assets_locate(slot, logical_path, expected_size, &offset)) {
     return false;
   }
-  return esp_partition_read(partition, offset, out, expected_size) == ESP_OK;
+  return source_read(slot, offset, out, expected_size);
 }
 
 bool pet_p4_raw_assets_stat_for_slot(int slot,const char *pack,const char *path,
@@ -673,8 +745,192 @@ bool pet_p4_raw_assets_locate(int slot,const char *logical_path,size_t expected_
 }
 
 bool pet_p4_raw_assets_read_range(int slot,uint32_t base,size_t total,size_t offset,unsigned char *out,size_t len){
-  const esp_partition_t *partition=raw_partition_for_slot(slot);
-  if(!partition||!out||!len||len>16384U||base<PET_P4_RAW_HEADER_BYTES
-     ||offset>total||len>total-offset||base>partition->size||total>partition->size-base)return false;
-  return esp_partition_read(partition,(size_t)base+offset,out,len)==ESP_OK;
+  const uint64_t limit=source_size(slot);
+  if(!limit||!out||!len||len>16384U||base<PET_P4_RAW_HEADER_BYTES
+     ||offset>total||len>total-offset||base>limit||total>limit-base)return false;
+  return source_read(slot,(uint32_t)((uint64_t)base+offset),out,len);
+}
+
+/* ---- TF source control -------------------------------------------------- */
+
+bool pet_p4_raw_assets_tf_active(void) {
+  return g_tf_active;
+}
+
+bool pet_p4_raw_assets_tf_pack_id(char *out, size_t out_size) {
+  if (!g_tf_active || !out || out_size < sizeof(g_tf_pack)) return false;
+  memcpy(out, g_tf_pack, sizeof(g_tf_pack));
+  return true;
+}
+
+void pet_p4_raw_assets_close_tf(void) {
+  if (!tf_lock()) return;
+  if (g_tf) fclose(g_tf);
+  g_tf = NULL;
+  g_tf_size = 0;
+  g_tf_active = false;
+  memset(g_tf_pack, 0, sizeof(g_tf_pack));
+  tf_unlock();
+  portENTER_CRITICAL(&g_raw_cache_mux);
+  invalidate_cache_locked(PET_P4_RAW_APPEARANCE_SLOT);
+  portEXIT_CRITICAL(&g_raw_cache_mux);
+}
+
+/* Open <pack id first 8 hex>.RAW as slot 1. The 4 KiB header is re-verified
+ * against the file system state, so a stale or truncated copy on the card is
+ * rejected instead of being streamed as garbage. */
+bool pet_p4_raw_assets_open_tf(const char *pack_id, char *error, size_t error_size) {
+  if (!pet_p4_sd_mounted()) {
+    set_error(error, error_size, "TF card is not mounted");
+    return false;
+  }
+  if (!pack_id_is_valid(pack_id)) {
+    set_error(error, error_size, "pack id is invalid");
+    return false;
+  }
+  char name[16];
+  char path[96];
+  tf_path_for(pack_id, name, sizeof(name));
+  snprintf(path, sizeof(path), "%s/%s", PET_P4_TF_APP_DIR, name);
+
+  FILE *file = fopen(path, "rb");
+  if (!file) {
+    set_error(error, error_size, "appearance is not on the TF card");
+    return false;
+  }
+  if (fseek(file, 0, SEEK_END) != 0) {
+    fclose(file);
+    set_error(error, error_size, "TF seek failed");
+    return false;
+  }
+  long size = ftell(file);
+  if (size < (long) PET_P4_RAW_HEADER_BYTES) {
+    fclose(file);
+    set_error(error, error_size, "TF image is too small");
+    return false;
+  }
+  unsigned char header[PET_P4_RAW_HEADER_BYTES];
+  rewind(file);
+  if (fread(header, 1, sizeof(header), file) != sizeof(header)
+      || memcmp(header, PET_P4_RAW_MAGIC, sizeof(PET_P4_RAW_MAGIC)) != 0
+      || get_u32(header + 8U) != PET_P4_RAW_HEADER_VERSION) {
+    fclose(file);
+    set_error(error, error_size, "TF image header is invalid");
+    return false;
+  }
+  char header_pack[PET_P4_RAW_PACK_ID_BYTES + 1U];
+  memcpy(header_pack, header + 24U, PET_P4_RAW_PACK_ID_BYTES);
+  header_pack[PET_P4_RAW_PACK_ID_BYTES] = '\0';
+  uint32_t data_end = get_u32(header + 16U);
+  if (strcmp(header_pack, pack_id) != 0 || data_end < PET_P4_RAW_HEADER_BYTES
+      || data_end > (uint32_t) size) {
+    fclose(file);
+    set_error(error, error_size, "TF image does not match the pack id");
+    return false;
+  }
+
+  if (!tf_lock()) {
+    fclose(file);
+    set_error(error, error_size, "TF lock unavailable");
+    return false;
+  }
+  if (g_tf) fclose(g_tf);
+  g_tf = file;
+  g_tf_size = (size_t) size;
+  memcpy(g_tf_pack, header_pack, sizeof(g_tf_pack));
+  g_tf_active = true;
+  tf_unlock();
+
+  portENTER_CRITICAL(&g_raw_cache_mux);
+  invalidate_cache_locked(PET_P4_RAW_APPEARANCE_SLOT);
+  portEXIT_CRITICAL(&g_raw_cache_mux);
+  tf_record(true, NULL);
+  return true;
+}
+
+/* Copy a flash slot image onto the card so it can later be played without any
+ * desktop transfer. Used by control/appearance-tf copy and by PC M2 later. */
+bool pet_p4_raw_assets_export_to_tf(int from_slot, const char *pack_id,
+                                    char *error, size_t error_size) {
+  if (!pet_p4_sd_mounted()) {
+    set_error(error, error_size, "TF card is not mounted");
+    tf_record(false, "TF card is not mounted");
+    return false;
+  }
+  if (from_slot < 0 || from_slot >= PET_P4_RAW_SLOT_COUNT || !pack_id_is_valid(pack_id)) {
+    set_error(error, error_size, "export source is invalid");
+    tf_record(false, "export source is invalid");
+    return false;
+  }
+  const esp_partition_t *partition = raw_partition_for_slot(from_slot);
+  if (!partition) {
+    set_error(error, error_size, "flash appearance slot is unavailable");
+    tf_record(false, "flash appearance slot is unavailable");
+    return false;
+  }
+  if (!load_cache(from_slot)) {
+    set_error(error, error_size, "flash appearance slot is empty");
+    tf_record(false, "flash appearance slot is empty");
+    return false;
+  }
+  unsigned char header[PET_P4_RAW_HEADER_BYTES];
+  if (esp_partition_read(partition, 0, header, sizeof(header)) != ESP_OK) {
+    set_error(error, error_size, "flash header read failed");
+    tf_record(false, "flash header read failed");
+    return false;
+  }
+  char stored_pack[PET_P4_RAW_PACK_ID_BYTES + 1U];
+  memcpy(stored_pack, header + 24U, PET_P4_RAW_PACK_ID_BYTES);
+  stored_pack[PET_P4_RAW_PACK_ID_BYTES] = '\0';
+  uint32_t data_end = get_u32(header + 16U);
+  if (strcmp(stored_pack, pack_id) != 0 || data_end < PET_P4_RAW_HEADER_BYTES
+      || data_end > (uint32_t) partition->size) {
+    set_error(error, error_size, "flash slot does not hold this pack id");
+    tf_record(false, "flash slot does not hold this pack id");
+    return false;
+  }
+
+  mkdir(PET_P4_TF_DIR, 0777);
+  mkdir(PET_P4_TF_APP_DIR, 0777);
+  char name[16];
+  char path[96];
+  tf_path_for(pack_id, name, sizeof(name));
+  snprintf(path, sizeof(path), "%s/%s", PET_P4_TF_APP_DIR, name);
+
+  FILE *file = fopen(path, "wb");
+  if (!file) {
+    set_error(error, error_size, "cannot create the TF image");
+    tf_record(false, "cannot create the TF image");
+    return false;
+  }
+  static unsigned char chunk[PET_P4_TF_IO_CHUNK];
+  uint32_t done = 0;
+  bool ok = true;
+  while (done < data_end) {
+    size_t want = data_end - done;
+    if (want > sizeof(chunk)) want = sizeof(chunk);
+    if (esp_partition_read(partition, done, chunk, want) != ESP_OK
+        || fwrite(chunk, 1, want, file) != want) {
+      ok = false;
+      break;
+    }
+    done += (uint32_t) want;
+  }
+  if (fclose(file) != 0) ok = false;
+  if (!ok) {
+    unlink(path);
+    set_error(error, error_size, "TF write failed");
+    tf_record(false, "TF write failed");
+    return false;
+  }
+  tf_record(true, NULL);
+  return true;
+}
+
+bool pet_p4_raw_assets_tf_last_ok(void) {
+  return s_tf_last_ok;
+}
+
+const char *pet_p4_raw_assets_tf_last_error(void) {
+  return s_tf_last_error;
 }
