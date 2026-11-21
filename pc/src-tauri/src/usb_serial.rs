@@ -1590,6 +1590,40 @@ where
                 on_progress(0, total_files, 0, total_bytes);
                 return Ok((0, 0, true));
             }
+            // 两槽都没有这个 pack：先让设备按 pack-id 试一次 TF 卡（设备侧
+            // 命中则直接以卡为源播放）。命中就零传输，没命中才走原有传输。
+            let tf_transfer_id = format!(
+                "p4-tf-{}",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis()
+            );
+            transport.send_json_value(&serde_json::json!({
+                "topic": "asset/activate",
+                "payload": {
+                    "transferId": tf_transfer_id,
+                    "slot": 1,
+                    "packId": pack_id,
+                }
+            }))?;
+            if transport
+                .wait_asset_ack_timeout(
+                    &tf_transfer_id,
+                    "activate",
+                    None,
+                    cancel_requested,
+                    ASSET_STAT_TIMEOUT,
+                )
+                .is_ok()
+            {
+                eprintln!(
+                    "[usb-p4-native-ota] activated pack_id={} from TF card without transfer",
+                    pack_id
+                );
+                on_progress(0, total_files, 0, total_bytes);
+                return Ok((0, 0, true));
+            }
         }
         Err(error) => {
             eprintln!(
