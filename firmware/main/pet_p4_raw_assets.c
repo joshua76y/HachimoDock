@@ -960,11 +960,15 @@ bool pet_p4_raw_assets_tf_write_begin(const char *pack_id, uint32_t bytes,
   mkdir(PET_P4_TF_APP_DIR, 0777);
   tf_path_for(pack_id, name, sizeof(name));
   snprintf(g_tf_write_final, sizeof(g_tf_write_final), "%s/%s", PET_P4_TF_APP_DIR, name);
-  memcpy(g_tf_write_tmp, g_tf_write_final, sizeof(g_tf_write_tmp));
-  memcpy(g_tf_write_tmp + strlen(g_tf_write_tmp) - 3U, ".TMP", 4U);
+  /* Copy as a C string, not the whole fixed buffer: strlen() below must see
+   * the path terminator, otherwise the .TMP rename writes past the name. */
+  snprintf(g_tf_write_tmp, sizeof(g_tf_write_tmp), "%s", g_tf_write_final);
+  /* .RAW is four bytes including the dot; replacing only three leaves a
+   * double dot (01234567..TMP), which FATFS rejects with EINVAL. */
+  memcpy(g_tf_write_tmp + strlen(g_tf_write_tmp) - 4U, ".TMP", 4U);
   FILE *file = fopen(g_tf_write_tmp, "wb");
   if (!file) {
-    set_error(error, error_size, "cannot create the TF image");
+    snprintf(error, error_size, "cannot create TF image errno=%d path=%s", errno, g_tf_write_tmp);
     tf_record(false, "cannot create the TF image");
     return false;
   }
