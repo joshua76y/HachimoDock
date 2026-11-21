@@ -43,6 +43,11 @@ uint32_t pet_p4_sd_write_kbps(void);
 const char *pet_p4_sd_mount_point(void);
 /* Last mount failure reason (esp_err_to_name), empty when mounted or untried. */
 const char *pet_p4_sd_error(void);
+/* Negotiated bus width (1/4/8) and real clock in kHz, 0 when not mounted. */
+int pet_p4_sd_bus_width(void);
+uint32_t pet_p4_sd_real_freq_khz(void);
+/* Raw 16 KiB sector reads bypassing FATFS, KiB/s. */
+uint32_t pet_p4_sd_raw_read_kbps(void);
 /* False only when init has not run yet; a missing card stays "ready". */
 bool pet_p4_sd_ready(void);
 

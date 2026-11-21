@@ -85,7 +85,7 @@ static esp_err_t status_get(httpd_req_t *req) {
     "\"now\":%lld,\"transport\":\"wifi-http-route-b\","
     "\"voiceDraft\":%s,"
     "\"sd\":{\"ready\":%s,\"mounted\":%s,\"capacity\":%llu,\"free\":%llu,"
-    "\"readKbps\":%u,\"writeKbps\":%u,\"point\":\"%s\",\"err\":\"%s\"}}",
+    "\"readKbps\":%u,\"writeKbps\":%u,\"bus\":%d,\"freqKHz\":%u,\"rawKbps\":%u,\"point\":\"%s\",\"err\":\"%s\"}}",
     PET_P4_WIFI_HOSTNAME,
     app ? app->version : "unknown",
     chip.revision / 100, chip.revision % 100, chip.cores,
@@ -107,6 +107,9 @@ static esp_err_t status_get(httpd_req_t *req) {
     (unsigned long long) pet_p4_sd_free_bytes(),
     (unsigned) pet_p4_sd_read_kbps(),
     (unsigned) pet_p4_sd_write_kbps(),
+    pet_p4_sd_bus_width(),
+    (unsigned) pet_p4_sd_real_freq_khz(),
+    (unsigned) pet_p4_sd_raw_read_kbps(),
     pet_p4_sd_mount_point(),
     pet_p4_sd_error());
   if (n >= sizeof(body)) n = sizeof(body) - 1;
