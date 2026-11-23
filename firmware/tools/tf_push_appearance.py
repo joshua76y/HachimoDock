@@ -129,10 +129,9 @@ class Device:
                 d = self.s.recv(65536)
             if d:
                 self.buf += d.replace(b"\x00", b"")
-                continue
             # A short/empty read on UART is a read timeout, not a close; only
             # TCP EOF actually means the link died.
-            if not USE_UART:
+            if not d and not USE_UART:
                 raise EOFError("device closed connection")
             while b"\n" in self.buf:
                 line, self.buf = self.buf.split(b"\n", 1)

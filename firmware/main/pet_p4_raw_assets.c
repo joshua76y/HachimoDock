@@ -1036,13 +1036,17 @@ bool pet_p4_raw_assets_tf_write_commit(uint32_t bytes,
     free(data);
     return false;
   }
-  /* One sequential full-block write, same IO pattern as export_to_tf. */
+  /* SDMMC DMA cannot source from PSRAM: stage every block through internal
+   * RAM exactly like export_to_tf does. Writing the PSRAM pointer directly
+   * crashes the board (white screen reboot) mid-commit. */
+  static unsigned char block[PET_P4_TF_IO_CHUNK];  /* internal RAM */
   uint32_t done = 0;
   bool ok = true;
   while (done < bytes) {
     size_t want = bytes - done;
     if (want > PET_P4_TF_IO_CHUNK) want = PET_P4_TF_IO_CHUNK;
-    if (fwrite(data + done, 1, want, file) != want) {
+    memcpy(block, data + done, want);
+    if (fwrite(block, 1, want, file) != want) {
       ok = false;
       break;
     }
