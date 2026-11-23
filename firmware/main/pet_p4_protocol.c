@@ -1775,15 +1775,20 @@ static void handle_asset_activate(
       /* The card copy is not the pack the SPIFFS manifest/ready-marker last
        * described. A desktop-written card image carries its manifest as
        * <pack8>.MAN on the card: publish it so the activation checks pass
-       * (same files the wire transfer would have written). */
-      char card_manifest[PET_P4_TF_MANIFEST_MAX];
+       * (same files the wire transfer would have written). The buffer is
+       * static because the protocol task stack cannot hold 12 KiB — a stack
+       * copy here overflows and reboots the board mid-activation. */
+      static EXT_RAM_BSS_ATTR char card_manifest[PET_P4_TF_MANIFEST_MAX];
       char manifest_path[PET_P4_FS_PATH_MAX];
       char marker_path[PET_P4_FS_PATH_MAX];
-      if (pet_p4_raw_assets_tf_manifest_read(expected, card_manifest, sizeof(card_manifest))
+      bool have_manifest = pet_p4_raw_assets_tf_manifest_read(expected, card_manifest, sizeof(card_manifest));
+      ESP_LOGI("pet-p4-proto", "TF activate: open ok, manifest read=%d", have_manifest);
+      bool published = false;
+      if (have_manifest
           && p4_asset_manifest_path_for_candidate(slot, manifest_path, sizeof(manifest_path))
           && p4_asset_ready_marker_path(slot, marker_path, sizeof(marker_path))) {
         FILE *out = fopen(manifest_path, "wb");
-        bool published = false;
+        published = false;
         if (out) {
           size_t len = strlen(card_manifest);
           published = fwrite(card_manifest, 1, len, out) == len;
@@ -1797,11 +1802,21 @@ static void handle_asset_activate(
             if (fclose(out) != 0) published = false;
           }
         }
+        ESP_LOGI("pet-p4-proto", "TF activate: manifest publish=%d", published);
         if (!published) pet_p4_raw_assets_close_tf();
+      } else {
+        pet_p4_raw_assets_close_tf();
       }
       memset(next, 0, sizeof(*next));
       prepared = prepare_asset_activation(slot, expected, next);
-      if (!prepared) pet_p4_raw_assets_close_tf();
+      ESP_LOGI("pet-p4-proto", "TF activate: retry prepare=%d", prepared);
+      if (!prepared) {
+        char actual_pack[PET_P4_PACK_ID_MAX];
+        bool ready = read_ready_slot_pack_id(slot, actual_pack, sizeof(actual_pack));
+        snprintf(error, sizeof(error), "TF card activation failed: published=%d ready=%d slot_pack=%.12s",
+                 published, ready, ready ? actual_pack : "");
+        pet_p4_raw_assets_close_tf();
+      }
     }
   }
   if (!pet_resources_device_current(lease)

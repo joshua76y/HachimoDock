@@ -197,7 +197,9 @@ static uint32_t g_tf_write_total;
 static uint32_t g_tf_write_received;
 static uint32_t g_tf_write_next_index;
 static unsigned long long g_tf_write_checksum;
-static char g_tf_write_manifest[PET_P4_TF_MANIFEST_MAX];
+/* 12 KiB staging buffers live in external RAM: internal static memory is
+ * budgeted to 384 KiB and the protocol stack cannot spare it. */
+static EXT_RAM_BSS_ATTR char g_tf_write_manifest[PET_P4_TF_MANIFEST_MAX];
 
 static bool tf_lock(void) {
   if (!g_tf_mux) {

@@ -3,7 +3,7 @@
   "purpose": "Unchanged upstream license/notice texts, not first-party relicensing",
   "selection": "Cargo normal dependency graph excluding build/dev, with direct proc-macro grants labeled separately; npm production-declaration superset (not a claim all packages enter frontend bundle). Original alternative grants are retained; recipients retain upstream rights.",
   "lockfiles": {
-    "pc/package-lock.json": "7c8ece79cca2e12f80f36a63775f7a133aecb8e68605b2f0c64d3af729c9a7d9",
+    "pc/package-lock.json": "5b843bc24a58d7025476bcc33b5b1c8efa659dc40b1b118fec36c3a745c6f384",
     "pc/src-tauri/Cargo.lock": "fe38dc097ed0d93160b6dc1f5ed6511b20634a0ad54c1921519a5adcb081bedb",
     "pc/src-tauri/bridge/packages/clawd-backend-service/package-lock.json": "ac690b1de03c3f9606dd10eee99cea6c9118713fa20c43cff7afa1906b42d894"
   },

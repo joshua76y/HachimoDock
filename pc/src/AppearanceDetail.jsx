@@ -548,20 +548,31 @@ export default function AppearanceDetail({ appearanceId, boardDeviceId = "", onB
     removeBg,
   ]);
 
-  // 把设备当前显示的闪存槽形象镜像写入 TF 卡；之后切换 Agent 时设备可直接从卡播放，
-  // 不必每次经 USB/Wi-Fi 重传。写入由固件完成并以完整 pack-id 校验。
+  // 把这个本地形象按设备 raw 格式直写 TF 卡（与画廊同一命令：写卡的同时把
+  // manifest 副本落到卡上，切换 Agent 时设备才能登记并直接从卡播放）。
+  // 旧的 copy-from-slot 导出缺 manifest，永远无法命中激活，已废弃。
   const handleSaveCurrentAppearanceToTf = useCallback(async () => {
+    if (!record?.id) {
+      setTfMessage("请先保存这个本地形象，再写入 TF 卡。");
+      return;
+    }
     setTfBusy(true);
-    setTfMessage("正在通知设备把当前形象写入 TF 卡…");
+    setTfMessage("正在把形象直写 TF 卡（含 manifest），约 1-3 分钟…");
     try {
-      await invoke("usb_appearance_tf", { action: "copy", fromSlot: 1 });
-      setTfMessage("已下发写入指令。卡写入约需数十秒，完成后设备会自动切到卡上播放。");
+      const result = await invoke("usb_sync_appearance_to_tf", {
+        appearanceId: record.id,
+        boardDeviceId: "",
+      });
+      const shortPack = String(result?.packId || "").slice(0, 8).toUpperCase();
+      setTfMessage(
+        `已写入 TF 卡${shortPack ? `（${shortPack}）` : ""}。切换 Agent 时设备会直接从卡播放。`,
+      );
     } catch (error) {
       setTfMessage(error?.message || String(error));
     } finally {
       setTfBusy(false);
     }
-  }, []);
+  }, [record?.id]);
 
   const handleSyncSingleStateToDevice = useCallback(async () => {
     if (!record || singleStateStatus === "syncing") return;

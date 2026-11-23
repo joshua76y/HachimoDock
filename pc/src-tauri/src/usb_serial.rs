@@ -241,6 +241,9 @@ const APPEARANCE_ASSET_CHUNK_DELAY_MARGIN_MS: u64 = 25;
 const ASSET_ACK_TIMEOUT: Duration = Duration::from_secs(45);
 const ASSET_BEGIN_ACK_TIMEOUT: Duration = Duration::from_secs(120);
 const ASSET_STAT_TIMEOUT: Duration = Duration::from_secs(2);
+/// Card probe covers open_tf + SPIFFS manifest publication + full snapshot
+/// preparation, so it needs more headroom than a plain flash-slot ack.
+const P4_TF_CARD_PROBE_TIMEOUT: Duration = Duration::from_secs(6);
 const P4_RAW_ASSET_ACK_TIMEOUT: Duration = Duration::from_secs(5);
 pub const APPEARANCE_SYNC_CANCELLED_ERROR: &str = "形象素材传输已中断";
 const P4_APPEARANCE_WIDTH: u32 = 640;
@@ -6148,7 +6151,7 @@ impl UsbSerialManager {
                             "activate",
                             None,
                             None,
-                            ASSET_STAT_TIMEOUT,
+                            P4_TF_CARD_PROBE_TIMEOUT,
                         )
                         .is_ok()
                     {
@@ -6164,6 +6167,11 @@ impl UsbSerialManager {
                         on_progress(0, total_files, 0, total_bytes);
                         return Ok((0, 0, true));
                     }
+                    transfer_log::record(
+                        "appearance",
+                        "tf_card_probe_miss",
+                        serde_json::json!({"packId": pack_id}),
+                    );
                 }
                 Err(error) if self.appearance_submitted()=>return Err(error),
                 Err(error) => {
