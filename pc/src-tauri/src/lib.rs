@@ -4626,6 +4626,36 @@ async fn usb_appearance_tf(
     .map_err(|error| error.to_string())?
 }
 
+/// Gallery card state: which local appearances are already on the TF card.
+#[tauri::command]
+async fn usb_appearance_tf_status(
+    app_handle: tauri::AppHandle,
+    usb_manager: tauri::State<'_, usb_serial::UsbSerialManager>,
+) -> Result<serde_json::Value, String> {
+    let manager = usb_manager.inner().clone();
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        let status = manager.status();
+        let mut card_inventory = serde_json::json!({ "items": [], "count": 0 });
+        if status.connected || usb_serial::p4_native_usb_available() {
+            card_inventory = manager
+                .appearance_tf_list_wait(std::time::Duration::from_secs(8))
+                .unwrap_or_else(|error| {
+                    eprintln!("[tf-status] card list unavailable: {error}");
+                    card_inventory
+                });
+        }
+        let dir = app_handle
+            .path()
+            .app_local_data_dir()
+            .map_err(|error| format!("无法解析 AppLocalData 目录: {error}"))?
+            .join("custom-appearances");
+        Ok(usb_serial::local_appearance_tf_status(&dir, &card_inventory))
+    })
+    .await
+    .map_err(|error| error.to_string())?;
+    result
+}
+
 /// Gallery → TF card: build the local appearance's flash-format raw image and
 /// stream it straight to the card. Flash slots and the current playback source
 /// are never touched; the next Agent switch picks the card copy by pack id.
@@ -12735,6 +12765,7 @@ pub fn run() {
             set_p4_session_binding,
             usb_appearance_tf,
             usb_sync_appearance_to_tf,
+            usb_appearance_tf_status,
             dispatch_remote_cli_binding,
             load_bridge_profile,
             save_bridge_profile,

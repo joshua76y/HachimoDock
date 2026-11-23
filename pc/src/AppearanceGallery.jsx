@@ -4,7 +4,9 @@
  *          compact source chooser and direct MP4-upload creation, cached local/Codex scans,
  *          cached initial render, unobstructed previews, gallery-only creation/import/detail management actions,
  *          and device-aware custom-appearance deletion with device-only or PC-and-device scope,
- *          a per-card action that streams a local appearance straight to the device TF card,
+ *          a per-card TF-card state action that streams a local appearance
+ *          straight to the device TF card and greys out to 已在卡上 once the
+ *          card holds the pack,
  *          Codex/community import flows, a first-visit quick-start modal
  *          that stays reopenable from the page help action, and per-card 人设与声音
  *          (persona + Doubao voice) editing that is mandatory right after any creation flow;
@@ -314,6 +316,27 @@ export default function AppearanceGallery({ binding, onEnterWizard, onOpenDetail
 
   const activeAppearanceId = currentDisplay.appearance?.id || "";
 
+  // Which local appearances already live on the TF card: written copies get a
+  // disabled "已在卡上" button instead of a second transfer.
+  const [tfStatus, setTfStatus] = useState(null);
+  const refreshTfStatus = useCallback(async () => {
+    try {
+      setTfStatus(await invoke("usb_appearance_tf_status"));
+    } catch (error) {
+      console.error("tf status failed", error);
+    }
+  }, []);
+  useEffect(() => {
+    void refreshTfStatus();
+  }, [refreshTfStatus, deviceConnected, items]);
+
+  const isAppearanceOnCard = useCallback(
+    (row) => Boolean(
+      tfStatus?.items?.some((item) => item.id === row.id && item.onCard)
+    ),
+    [tfStatus],
+  );
+
   // Write a local gallery appearance directly to the card in the same raw
   // image format used by the flash slots. Neither slot nor current playback
   // is touched; Agent switching later picks the card copy by pack id.
@@ -340,8 +363,9 @@ export default function AppearanceGallery({ binding, onEnterWizard, onOpenDetail
       push({ tone: "error", title: "写入 TF 卡失败", message: error?.message || String(error) });
     } finally {
       setTfBusyId("");
+      void refreshTfStatus();
     }
-  }, [push, tfBusyId, usb?.boardDeviceId, usb?.connected]);
+  }, [push, refreshTfStatus, tfBusyId, usb?.boardDeviceId, usb?.connected]);
 
   const requestAppearanceDelete = useCallback((row) => {
     if (!row || row.type === "builtin") return;
@@ -548,6 +572,7 @@ export default function AppearanceGallery({ binding, onEnterWizard, onOpenDetail
               onOpenPersona={openPersonaEditor}
               onSaveToTf={handleSaveAppearanceToTf}
               tfBusy={tfBusyId === row.id}
+              onCard={isAppearanceOnCard(row)}
             />
           ))}
         </div>
@@ -1473,6 +1498,7 @@ function AppearanceCard({
   onOpenPersona,
   onSaveToTf,
   tfBusy,
+  onCard,
 }) {
   const [previewActive, setPreviewActive] = useState(false);
   const okCount = row.families?.filter?.((f) => f.ok).length || 0;
@@ -1548,13 +1574,15 @@ function AppearanceCard({
             <button
               type="button"
               className="btn-ghost btn-sm"
-              aria-label={`存到 TF 卡 ${row.name}`}
-              title="把这个本地形象按设备 raw 格式直接写入 TF 卡，不覆盖 Flash 两个槽"
+              aria-label={onCard ? `已在 TF 卡 ${row.name}` : `存到 TF 卡 ${row.name}`}
+              title={onCard
+                ? "该形象已在 TF 卡上，切换 Agent 时设备会直接从卡播放"
+                : "把这个本地形象按设备 raw 格式直接写入 TF 卡，不覆盖 Flash 两个槽"}
               onClick={() => onSaveToTf?.(row)}
-              disabled={tfBusy}
+              disabled={tfBusy || onCard}
             >
-              {tfBusy ? <Loader size={14} className="spin" /> : <Download size={14} />}
-              {tfBusy ? "写入中…" : "存到 TF 卡"}
+              {tfBusy ? <Loader size={14} className="spin" /> : onCard ? <CheckCircle2 size={14} /> : <Download size={14} />}
+              {tfBusy ? "写入中…" : onCard ? "已在卡上" : "存到 TF 卡"}
             </button>
           )}
           {!isBuiltin && (

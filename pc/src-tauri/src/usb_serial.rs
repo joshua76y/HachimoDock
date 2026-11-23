@@ -5208,6 +5208,30 @@ impl UsbSerialManager {
         )
     }
 
+    /// Card inventory correlated through the asset-ack lane (`wantAck`).
+    pub fn appearance_tf_list_wait(
+        &self,
+        timeout: Duration,
+    ) -> Result<serde_json::Value, String> {
+        let transfer_id = format!(
+            "p4-tf-list-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis()
+        );
+        let ack = self.send_asset_command_and_wait_timeout(
+            "control/appearance-tf",
+            &serde_json::json!({ "action": "list", "wantAck": true }),
+            &transfer_id,
+            "tf-list",
+            None,
+            None,
+            timeout,
+        )?;
+        Ok(ack.get("list").cloned().unwrap_or_else(|| serde_json::json!({"items": [], "count": 0})))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn send_asset_command_and_wait_timeout(
         &self,
@@ -6101,7 +6125,46 @@ impl UsbSerialManager {
                     on_progress(0, total_files, 0, total_bytes);
                     return Ok((0, 0, false));
                 }
-                Ok(P4CachedPackActivation::NotFound) => {}
+                Ok(P4CachedPackActivation::NotFound) => {
+                    // 两槽都没有这个 pack：让设备按 pack-id 试一次 TF 卡，
+                    // 命中即零传输（设备以卡为源播放），未命中才继续传输。
+                    let tf_transfer_id = format!(
+                        "p4-tfc-{}",
+                        std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .as_millis()
+                    );
+                    let tf_payload = serde_json::json!({
+                        "transferId": tf_transfer_id,
+                        "slot": 1,
+                        "packId": pack_id,
+                    });
+                    if self
+                        .send_asset_command_and_wait_timeout(
+                            "asset/activate",
+                            &tf_payload,
+                            &tf_transfer_id,
+                            "activate",
+                            None,
+                            None,
+                            ASSET_STAT_TIMEOUT,
+                        )
+                        .is_ok()
+                    {
+                        eprintln!(
+                            "[usb-p4-ota] activated pack_id={} from TF card without transfer",
+                            pack_id
+                        );
+                        transfer_log::record(
+                            "appearance",
+                            "tf_card_activated",
+                            serde_json::json!({"packId": pack_id}),
+                        );
+                        on_progress(0, total_files, 0, total_bytes);
+                        return Ok((0, 0, true));
+                    }
+                }
                 Err(error) if self.appearance_submitted()=>return Err(error),
                 Err(error) => {
                     eprintln!(
@@ -6923,6 +6986,52 @@ pub fn inspect_prepared_p4_appearance(
 pub fn p4_raw_image_for_appearance(appearance_dir: &Path) -> Result<P4RawImage, String> {
     let assets = load_prepared_p4_appearance_pack(appearance_dir)?;
     build_p4_raw_image(&assets)
+}
+
+/// Map every prepared local appearance to its pack id and whether the card
+/// already holds it, so the gallery can grey out "存到 TF 卡" on hits.
+pub fn local_appearance_tf_status(
+    appearances_root: &Path,
+    card_inventory: &serde_json::Value,
+) -> serde_json::Value {
+    let card_packs: std::collections::HashSet<String> = card_inventory
+        .get("items")
+        .and_then(serde_json::Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| {
+                    item.get("packId")
+                        .and_then(serde_json::Value::as_str)
+                        .map(|value| value.to_string())
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut items = Vec::new();
+    let mut entries: Vec<_> = std::fs::read_dir(appearances_root)
+        .map(|read| read.filter_map(|entry| entry.ok()).collect())
+        .unwrap_or_default();
+    entries.sort_by_key(|entry: &std::fs::DirEntry| entry.file_name());
+    for entry in entries {
+        let id = entry.file_name().to_string_lossy().to_string();
+        let dir = entry.path();
+        if !dir.join("p4-ready").is_dir() {
+            continue;
+        }
+        let pack_id = load_prepared_p4_appearance_pack(&dir)
+            .and_then(|assets| p4_pack_id_from_assets(&assets))
+            .ok();
+        items.push(serde_json::json!({
+            "id": id,
+            "packId": pack_id,
+            "onCard": pack_id
+                .as_deref()
+                .map(|pack| card_packs.contains(pack))
+                .unwrap_or(false),
+        }));
+    }
+    serde_json::json!({ "items": items, "card": card_inventory })
 }
 
 pub fn prepared_p4_requires_system_cues(appearance_dir: &Path) -> Result<bool, String> {

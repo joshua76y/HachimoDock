@@ -14505,8 +14505,26 @@ select:focus-visible {
 }
 
 /* ---- 人设与声音（2026-09-18 实时对话方案 P0） ---- */
+/* Three action buttons must share one row inside the card: tight gap,
+   shrinkable labels, and no overflow so the first icon stays inside. */
 .appearance-card-actions {
-  gap: var(--space-2);
+  gap: 6px;
+  flex-wrap: nowrap;
+  overflow: hidden;
+}
+
+.appearance-card-actions .btn-ghost {
+  padding-inline: 8px;
+  gap: 4px;
+  font-size: 12px;
+  flex-shrink: 1;
+  min-width: 0;
+  white-space: nowrap;
+}
+
+.appearance-card-actions .btn-ghost:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
 }
 
 .appearance-card__persona {

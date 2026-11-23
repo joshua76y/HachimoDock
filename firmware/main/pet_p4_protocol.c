@@ -4283,6 +4283,17 @@ bool pet_p4_handle_line_with_reply(
                  count >= 0 ? listing : "{\"items\":[],\"count\":0}");
         send_line(line, ctx);
       }
+      /* The desktop status query correlates the card inventory through the
+       * asset-ack lane instead of fire-and-forget: only with wantAck. */
+      if (id && json_string(payload, "wantAck")) {
+        char ack_line[1664];
+        snprintf(ack_line, sizeof(ack_line),
+                 "{\"topic\":\"asset/ack\",\"payload\":{\"transferId\":\"%s\",\"phase\":\"tf-list\","
+                 "\"ok\":%s,\"error\":\"%s\",\"list\":%s}}",
+                 id, ok ? "true" : "false", ok ? "" : error,
+                 ok ? listing : "{\"items\":[],\"count\":0}");
+        send_line(ack_line, ctx);
+      }
       state->last_update_ms += 1;
       send_protocol_ack_if_requested(send_line, ctx, topic, payload);
       return true;

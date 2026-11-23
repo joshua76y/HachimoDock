@@ -77,6 +77,7 @@
           "set_p4_session_binding",
           "usb_appearance_tf",
           "usb_sync_appearance_to_tf",
+          "usb_appearance_tf_status",
           "dispatch_remote_cli_binding",
           "load_bridge_profile",
           "save_bridge_profile",

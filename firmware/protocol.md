@@ -966,7 +966,15 @@ PC to board:
   `appearance/tf-list`, and `{"action":"remove","packId":"…"}` deletes a card
   image (closing it first when it is the active source). `GET /tf` returns the
   same listing over HTTP as `{"ok":true,"items":[{"packId","bytes"}],"count":N}`
-  so a desktop or shell can inspect the card without a protocol receiver. File names must be 8.3 (long names are
+  so a desktop or shell can inspect the card without a protocol receiver.
+  Sending `{"action":"list","wantAck":true}` additionally replies with a
+  correlated `asset/ack` phase `tf-list` whose payload embeds the same card
+  inventory, letting the desktop map local appearance pack ids to card contents
+  without parsing the fire-and-forget event stream. `{"action":"format",
+  "confirm":"yes"}` erases the card (FAT32) and rebuilds the appearance
+  directory; `write-begin|chunk|commit` stream a desktop-built raw image
+  through a PSRAM staging buffer and one internal-RAM-block card write at
+  commit. File names must be 8.3 (long names are
   disabled); the full pack id is re-verified from the image header before
   playback.
 - Direct gallery-to-card transfer uses the same control topic with an explicit
