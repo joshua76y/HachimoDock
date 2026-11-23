@@ -4334,8 +4334,14 @@ bool pet_p4_handle_line_with_reply(
         send_line(line, ctx);
       }
       /* The desktop status query correlates the card inventory through the
-       * asset-ack lane instead of fire-and-forget: only with wantAck. */
-      if (id && json_string(payload, "wantAck")) {
+       * asset-ack lane instead of fire-and-forget. wantAck accepts both a
+       * JSON boolean and a string: the desktop sends `true`, and json_string()
+       * returns NULL for booleans so a bare string check always missed it. */
+      const cJSON *want_ack_item = cJSON_GetObjectItemCaseSensitive(payload, "wantAck");
+      bool want_ack = want_ack_item
+        && (cJSON_IsTrue(want_ack_item)
+            || (cJSON_IsString(want_ack_item) && want_ack_item->valuestring[0]));
+      if (id && want_ack) {
         char ack_line[1664];
         snprintf(ack_line, sizeof(ack_line),
                  "{\"topic\":\"asset/ack\",\"payload\":{\"transferId\":\"%s\",\"phase\":\"tf-list\","

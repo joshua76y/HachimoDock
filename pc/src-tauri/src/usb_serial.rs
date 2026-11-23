@@ -244,6 +244,9 @@ const ASSET_STAT_TIMEOUT: Duration = Duration::from_secs(2);
 /// Card probe covers open_tf + SPIFFS manifest publication + full snapshot
 /// preparation, so it needs more headroom than a plain flash-slot ack.
 const P4_TF_CARD_PROBE_TIMEOUT: Duration = Duration::from_secs(6);
+/// Latest `appearance/tf-list` event payload observed on any live connection.
+static LATEST_TF_LIST: std::sync::Mutex<Option<(Instant, serde_json::Value)>> =
+    std::sync::Mutex::new(None);
 const P4_RAW_ASSET_ACK_TIMEOUT: Duration = Duration::from_secs(5);
 pub const APPEARANCE_SYNC_CANCELLED_ERROR: &str = "形象素材传输已中断";
 const P4_APPEARANCE_WIDTH: u32 = 640;
@@ -2793,6 +2796,14 @@ impl UsbSerialManager {
                 }
 
                 resolve_asset_ack(&asset_ack_waiters, &msg.topic, &msg.payload);
+                if msg.topic == "appearance/tf-list" {
+                    // The correlated asset-ack for a card listing is unreliable
+                    // across transports; the fire-and-forget event always
+                    // flows through this reader, so cache it for status polls.
+                    if let Ok(mut slot) = LATEST_TF_LIST.lock() {
+                        *slot = Some((Instant::now(), msg.payload.clone()));
+                    }
+                }
                 observe_serial_capture(&capture_active, &msg.topic, &msg.payload);
                 if msg.topic=="audio/begin" || (msg.topic=="media/event"&&matches!(msg.payload["operation"].as_str(),Some("play"|"resume"|"select"|"stop"))){
                     let board=status_snapshot.try_lock().ok().map(|s|s.board_device_id.clone()).unwrap_or_default();
@@ -5211,28 +5222,32 @@ impl UsbSerialManager {
         )
     }
 
-    /// Card inventory correlated through the asset-ack lane (`wantAck`).
+    /// Card inventory through the fire-and-forget `appearance/tf-list` event:
+    /// the reader loop caches every event, so a plain `list` command plus a
+    /// short wait is transport-independent and needs no correlated ack.
     pub fn appearance_tf_list_wait(
         &self,
         timeout: Duration,
     ) -> Result<serde_json::Value, String> {
-        let transfer_id = format!(
-            "p4-tf-list-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_millis()
-        );
-        let ack = self.send_asset_command_and_wait_timeout(
+        if let Ok(mut slot) = LATEST_TF_LIST.lock() {
+            *slot = None;
+        }
+        self.send(
             "control/appearance-tf",
-            &serde_json::json!({ "action": "list", "wantAck": true }),
-            &transfer_id,
-            "tf-list",
-            None,
-            None,
-            timeout,
+            &serde_json::json!({ "action": "list" }),
         )?;
-        Ok(ack.get("list").cloned().unwrap_or_else(|| serde_json::json!({"items": [], "count": 0})))
+        let started = Instant::now();
+        while started.elapsed() < timeout {
+            if let Ok(slot) = LATEST_TF_LIST.lock() {
+                if let Some((seen, payload)) = slot.as_ref() {
+                    if seen.elapsed() < timeout + Duration::from_secs(5) {
+                        return Ok(payload.clone());
+                    }
+                }
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        Err("TF card listing not observed in time".to_string())
     }
 
     #[allow(clippy::too_many_arguments)]

@@ -489,6 +489,29 @@ export default function AppearanceGallery({ binding, onEnterWizard, onOpenDetail
     </button>
   );
 
+  // Explicit TF-card inventory check: compares every local appearance against
+  // the card and greys out 存到 TF 卡 on matches, on demand.
+  const [tfChecking, setTfChecking] = useState(false);
+  const checkTfButton = (
+    <button
+      key="tf-check"
+      type="button"
+      className="btn-secondary btn-sm"
+      onClick={() => {
+        if (!usb?.connected) {
+          push({ tone: "error", title: "需要连接设备", message: "请先通过 USB 连接设备后再比对 TF 卡。" });
+          return;
+        }
+        setTfChecking(true);
+        void refreshTfStatus().finally(() => setTfChecking(false));
+      }}
+      disabled={tfChecking}
+    >
+      <RefreshCw size={14} className={tfChecking ? "spin" : undefined} />
+      检测 TF 卡
+    </button>
+  );
+
   const addAppearanceActions = (
     <div key="add-actions" className="appearance-gallery-actions" aria-label="添加形象">
       <button type="button" className="btn-primary btn-sm" onClick={() => setCreationModalOpen(true)}>
@@ -501,7 +524,7 @@ export default function AppearanceGallery({ binding, onEnterWizard, onOpenDetail
     <PageShell
       title="形象画廊"
       subtitle="浏览默认形象与你的自定义形象，进入详情可预览每个 family 的视频。"
-      actions={[refreshButton, addAppearanceActions]}
+      actions={[refreshButton, checkTfButton, addAppearanceActions]}
       help={onboarding.show}
     >
       <PageOnboardingModal

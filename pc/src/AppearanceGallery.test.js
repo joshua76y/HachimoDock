@@ -35,7 +35,8 @@ test("gallery renders inside PageShell with refresh plus a four-source creation 
 
   assert.match(gallery, /import PageShell from "\.\/shell\/PageShell\.jsx"/);
   assert.match(gallery, /<PageShell\b[\s\S]*title="形象画廊"/);
-  assert.match(gallery, /actions=\{\[refreshButton, addAppearanceActions\]\}/);
+  assert.match(gallery, /actions=\{\[refreshButton, checkTfButton, addAppearanceActions\]\}/);
+  assert.match(gallery, /检测 TF 卡/);
   assert.match(gallery, /className="appearance-gallery-actions"/);
   assert.match(gallery, /const \[creationModalOpen, setCreationModalOpen\] = useState\(false\);/);
   assert.match(gallery, /onClick=\{\(\) => setCreationModalOpen\(true\)\}/);
