@@ -326,8 +326,19 @@ export default function AppearanceGallery({ binding, onEnterWizard, onOpenDetail
       console.error("tf status failed", error);
     }
   }, []);
+  // Refresh on mount, on connect, when another view writes the card
+  // (hachimo:tf-status-changed), and on a light poll while connected.
   useEffect(() => {
     void refreshTfStatus();
+    const onChanged = () => void refreshTfStatus();
+    window.addEventListener("hachimo:tf-status-changed", onChanged);
+    const poll = deviceConnected
+      ? window.setInterval(() => void refreshTfStatus(), 20000)
+      : 0;
+    return () => {
+      window.removeEventListener("hachimo:tf-status-changed", onChanged);
+      if (poll) window.clearInterval(poll);
+    };
   }, [refreshTfStatus, deviceConnected, items]);
 
   const isAppearanceOnCard = useCallback(

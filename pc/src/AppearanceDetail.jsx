@@ -567,6 +567,8 @@ export default function AppearanceDetail({ appearanceId, boardDeviceId = "", onB
       setTfMessage(
         `已写入 TF 卡${shortPack ? `（${shortPack}）` : ""}。切换 Agent 时设备会直接从卡播放。`,
       );
+      // The gallery card grid listens for this so its 已在卡上 state refreshes.
+      window.dispatchEvent(new CustomEvent("hachimo:tf-status-changed"));
     } catch (error) {
       setTfMessage(error?.message || String(error));
     } finally {
