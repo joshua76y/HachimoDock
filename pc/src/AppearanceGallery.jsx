@@ -331,9 +331,20 @@ export default function AppearanceGallery({ binding, onEnterWizard, onOpenDetail
   }, [refreshTfStatus, deviceConnected, items]);
 
   const isAppearanceOnCard = useCallback(
-    (row) => Boolean(
-      tfStatus?.items?.some((item) => item.id === row.id && item.onCard)
-    ),
+    (row) => {
+      const entry = tfStatus?.items?.find((item) => item.id === row.id && item.onCard);
+      // A card image without its manifest copy cannot be registered for
+      // activation: it counts as missing and the card must be re-saved.
+      return entry ? entry.hasManifest !== false : false;
+    },
+    [tfStatus],
+  );
+
+  const needsTfResave = useCallback(
+    (row) => {
+      const entry = tfStatus?.items?.find((item) => item.id === row.id && item.onCard);
+      return Boolean(entry && entry.hasManifest === false);
+    },
     [tfStatus],
   );
 
@@ -573,6 +584,7 @@ export default function AppearanceGallery({ binding, onEnterWizard, onOpenDetail
               onSaveToTf={handleSaveAppearanceToTf}
               tfBusy={tfBusyId === row.id}
               onCard={isAppearanceOnCard(row)}
+              needsTfResave={needsTfResave(row)}
             />
           ))}
         </div>
@@ -1499,6 +1511,7 @@ function AppearanceCard({
   onSaveToTf,
   tfBusy,
   onCard,
+  needsTfResave,
 }) {
   const [previewActive, setPreviewActive] = useState(false);
   const okCount = row.families?.filter?.((f) => f.ok).length || 0;
@@ -1574,15 +1587,23 @@ function AppearanceCard({
             <button
               type="button"
               className="btn-ghost btn-sm"
-              aria-label={onCard ? `已在 TF 卡 ${row.name}` : `存到 TF 卡 ${row.name}`}
+              aria-label={onCard
+                ? (needsTfResave ? `需重新存入 TF 卡 ${row.name}` : `已在 TF 卡 ${row.name}`)
+                : `存到 TF 卡 ${row.name}`}
               title={onCard
-                ? "该形象已在 TF 卡上，切换 Agent 时设备会直接从卡播放"
+                ? (needsTfResave
+                  ? "卡上有这个形象但缺少激活所需的 manifest 副本，重新存入一次即可修复"
+                  : "该形象已在 TF 卡上，切换 Agent 时设备会直接从卡播放")
                 : "把这个本地形象按设备 raw 格式直接写入 TF 卡，不覆盖 Flash 两个槽"}
               onClick={() => onSaveToTf?.(row)}
-              disabled={tfBusy || onCard}
+              disabled={tfBusy || (onCard && !needsTfResave)}
             >
-              {tfBusy ? <Loader size={14} className="spin" /> : onCard ? <CheckCircle2 size={14} /> : <Download size={14} />}
-              {tfBusy ? "写入中…" : onCard ? "已在卡上" : "存到 TF 卡"}
+              {tfBusy
+                ? <Loader size={14} className="spin" />
+                : onCard && !needsTfResave
+                  ? <CheckCircle2 size={14} />
+                  : <Download size={14} />}
+              {tfBusy ? "写入中…" : onCard && !needsTfResave ? "已在卡上" : needsTfResave ? "需重新存入" : "存到 TF 卡"}
             </button>
           )}
           {!isBuiltin && (

@@ -279,7 +279,8 @@ test("gallery cards write local appearances straight to the TF card", () => {
   // The card inventory greys out the action once the pack is on the card.
   assert.match(gallery, /invoke\("usb_appearance_tf_status"\)/);
   assert.match(gallery, /已在卡上/);
-  assert.match(gallery, /disabled=\{tfBusy \|\| onCard\}/);
+  assert.match(gallery, /disabled=\{tfBusy \|\| \(onCard && !needsTfResave\)\}/);
+  assert.match(gallery, /需重新存入/);
   // The TF path must not reuse the flash-slot sync or slot copy commands.
   const tfHandler = gallery.slice(
     gallery.indexOf("const handleSaveAppearanceToTf"),

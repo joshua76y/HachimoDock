@@ -4714,6 +4714,8 @@ async fn usb_sync_appearance_to_tf(
             "packId": image.pack_id.as_str(),
             "bytes": total,
         }));
+        let manifest_text = usb_serial::prepared_manifest_text(&dir)
+            .map_err(|error| { logged("tf_manifest_failed", serde_json::json!({"error": error.clone() })); error })?;
         let ack_timeout = std::time::Duration::from_secs(30);
         manager.appearance_tf_send_and_wait(
             "control/appearance-tf",
@@ -4722,6 +4724,7 @@ async fn usb_sync_appearance_to_tf(
                 "transferId": transfer_id,
                 "packId": image.pack_id,
                 "bytes": total,
+                "manifest": manifest_text,
             }),
             &transfer_id,
             "tf-write-begin",

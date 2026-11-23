@@ -1772,6 +1772,33 @@ static void handle_asset_activate(
   if (!prepared && slot == PET_P4_RAW_APPEARANCE_SLOT) {
     char tf_error[64] = {0};
     if (pet_p4_raw_assets_open_tf(expected, tf_error, sizeof(tf_error))) {
+      /* The card copy is not the pack the SPIFFS manifest/ready-marker last
+       * described. A desktop-written card image carries its manifest as
+       * <pack8>.MAN on the card: publish it so the activation checks pass
+       * (same files the wire transfer would have written). */
+      char card_manifest[PET_P4_TF_MANIFEST_MAX];
+      char manifest_path[PET_P4_FS_PATH_MAX];
+      char marker_path[PET_P4_FS_PATH_MAX];
+      if (pet_p4_raw_assets_tf_manifest_read(expected, card_manifest, sizeof(card_manifest))
+          && p4_asset_manifest_path_for_candidate(slot, manifest_path, sizeof(manifest_path))
+          && p4_asset_ready_marker_path(slot, marker_path, sizeof(marker_path))) {
+        FILE *out = fopen(manifest_path, "wb");
+        bool published = false;
+        if (out) {
+          size_t len = strlen(card_manifest);
+          published = fwrite(card_manifest, 1, len, out) == len;
+          if (fclose(out) != 0) published = false;
+        }
+        if (published) {
+          out = fopen(marker_path, "wb");
+          if (out) {
+            size_t len = strlen(expected);
+            published = fwrite(expected, 1, len, out) == len;
+            if (fclose(out) != 0) published = false;
+          }
+        }
+        if (!published) pet_p4_raw_assets_close_tf();
+      }
       memset(next, 0, sizeof(*next));
       prepared = prepare_asset_activation(slot, expected, next);
       if (!prepared) pet_p4_raw_assets_close_tf();
@@ -4189,11 +4216,19 @@ bool pet_p4_handle_line_with_reply(
     }
     if (strcmp(action, "write-begin") == 0) {
       /* PC-built raw image: the same 4 KiB header/frame-table/data layout used
-       * in flash, streamed to the card without touching either flash slot. */
+       * in flash, streamed to the card without touching either flash slot.
+       * `manifest` (the pack's p4/manifest.json text) travels along so the
+       * card copy can register the SPIFFS manifest/ready-marker on activate. */
       uint64_t bytes = json_u64(payload, "bytes", 0);
+      const char *manifest = json_string(payload, "manifest");
       if (id && bytes > 4096U && bytes <= UINT32_MAX) {
         ok = pet_p4_raw_assets_tf_write_begin(json_string(payload, "packId"),
                                               (uint32_t) bytes, error, sizeof(error));
+        if (ok) {
+          pet_p4_raw_assets_tf_write_manifest_store(manifest);
+        } else {
+          pet_p4_raw_assets_tf_write_manifest_store(NULL);
+        }
       } else {
         snprintf(error, sizeof(error), "invalid TF write request");
       }

@@ -174,6 +174,7 @@ static const esp_partition_t *raw_partition(void) {
 #define PET_P4_TF_IO_CHUNK 32768U
 /* Staged writes cache the whole image in PSRAM; bound it like a flash slot. */
 #define PET_P4_TF_WRITE_MAX_BYTES (8U * 1024U * 1024U)
+#define PET_P4_TF_MANIFEST_MAX 12288U
 
 static FILE *g_tf;
 static char g_tf_pack[PET_P4_RAW_PACK_ID_BYTES + 1U];
@@ -196,6 +197,7 @@ static uint32_t g_tf_write_total;
 static uint32_t g_tf_write_received;
 static uint32_t g_tf_write_next_index;
 static unsigned long long g_tf_write_checksum;
+static char g_tf_write_manifest[PET_P4_TF_MANIFEST_MAX];
 
 static bool tf_lock(void) {
   if (!g_tf_mux) {
@@ -245,6 +247,57 @@ static void tf_path_for(const char *pack_id, char *out, size_t out_size) {
     out[i] = (ch >= 'a' && ch <= 'f') ? (char) (ch - 'a' + 'A') : ch;
   }
   snprintf(out + i, out_size - i, ".RAW");
+}
+
+/* The card copy of a desktop-built pack carries its manifest alongside the
+ * raw image: <pack8>.MAN. Asset activation needs it, because the SPIFFS-side
+ * manifest/ready-marker files only describe the last pack transferred over
+ * the wire — without it a card copy can never pass prepare_asset_activation. */
+static bool pack_id_is_valid(const char *pack_id);
+
+bool pet_p4_raw_assets_tf_manifest_path(const char *pack_id, char *out, size_t out_size) {
+  char name[16];
+  size_t stem;
+  if (!pack_id_is_valid(pack_id)) return false;
+  tf_path_for(pack_id, name, sizeof(name));
+  stem = strlen(name) - strlen(".RAW");
+  if (stem + 5U >= out_size) return false;
+  memcpy(out, PET_P4_TF_APP_DIR "/", strlen(PET_P4_TF_APP_DIR "/"));
+  memcpy(out + strlen(PET_P4_TF_APP_DIR "/"), name, stem);
+  memcpy(out + strlen(PET_P4_TF_APP_DIR "/") + stem, ".MAN", 5U);
+  return true;
+}
+
+bool pet_p4_raw_assets_tf_manifest_write(const char *pack_id, const char *manifest) {
+  char path[96];
+  FILE *file;
+  size_t len;
+  if (!pack_id_is_valid(pack_id) || !manifest || !manifest[0]) return false;
+  len = strlen(manifest);
+  if (len > PET_P4_TF_MANIFEST_MAX) return false;
+  if (!pet_p4_raw_assets_tf_manifest_path(pack_id, path, sizeof(path))) return false;
+  mkdir(PET_P4_TF_DIR, 0777);
+  mkdir(PET_P4_TF_APP_DIR, 0777);
+  file = fopen(path, "wb");
+  if (!file) return false;
+  bool ok = fwrite(manifest, 1, len, file) == len;
+  if (fclose(file) != 0) ok = false;
+  return ok;
+}
+
+bool pet_p4_raw_assets_tf_manifest_read(const char *pack_id, char *out, size_t out_size) {
+  char path[96];
+  FILE *file;
+  size_t len;
+  if (!out || out_size < 2) return false;
+  if (!pet_p4_raw_assets_tf_manifest_path(pack_id, path, sizeof(path))) return false;
+  file = fopen(path, "rb");
+  if (!file) return false;
+  len = fread(out, 1, out_size - 1, file);
+  bool ok = !ferror(file) && fgetc(file) == EOF && !ferror(file) && len > 0;
+  if (fclose(file) != 0) ok = false;
+  out[ok ? len : 0] = '\0';
+  return ok;
 }
 
 static uint32_t align_up(uint32_t value, uint32_t alignment) {
@@ -990,6 +1043,7 @@ bool pet_p4_raw_assets_tf_write_begin(const char *pack_id, uint32_t bytes,
   g_tf_write_received = 0;
   g_tf_write_next_index = 0;
   g_tf_write_checksum = 0xcbf29ce484222325ULL;
+  g_tf_write_manifest[0] = '\0';
   g_tf_writer = (FILE *) &g_tf_write_data;  /* non-NULL activity marker */
   tf_record(true, NULL);
   return true;
@@ -1060,18 +1114,49 @@ bool pet_p4_raw_assets_tf_write_commit(uint32_t bytes,
     tf_record(false, "TF write failed");
     return false;
   }
+  /* Re-saving a pack replaces the card copy: FATFS rename refuses an existing
+   * target, so clear the old image (and its stale manifest copy) first. */
+  {
+    char old_manifest[96];
+    if (pet_p4_raw_assets_tf_manifest_path(g_tf_write_pack, old_manifest, sizeof(old_manifest))) {
+      unlink(old_manifest);
+    }
+    unlink(g_tf_write_final);
+  }
   if (rename(g_tf_write_tmp, g_tf_write_final) != 0) {
     unlink(g_tf_write_tmp);
     set_error(error, error_size, "TF image publish failed");
     tf_record(false, "TF image publish failed");
     return false;
   }
+  /* Publish the card-side manifest copy before clearing the staging state:
+   * asset activation later needs it to register the SPIFFS manifest/marker. */
+  bool manifest_saved = true;
+  if (g_tf_write_manifest[0]) {
+    manifest_saved = pet_p4_raw_assets_tf_manifest_write(g_tf_write_pack, g_tf_write_manifest);
+  }
   g_tf_write_pack[0] = '\0';
   g_tf_write_total = 0;
   g_tf_write_received = 0;
   g_tf_write_next_index = 0;
+  g_tf_write_manifest[0] = '\0';
+  (void) manifest_saved;
   tf_record(true, NULL);
   return true;
+}
+
+void pet_p4_raw_assets_tf_write_manifest_store(const char *manifest) {
+  if (!manifest || !manifest[0]) {
+    g_tf_write_manifest[0] = '\0';
+    return;
+  }
+  size_t len = strlen(manifest);
+  if (len >= sizeof(g_tf_write_manifest)) {
+    g_tf_write_manifest[0] = '\0';
+    tf_record(false, "TF manifest too large for staging");
+    return;
+  }
+  memcpy(g_tf_write_manifest, manifest, len + 1U);
 }
 
 void pet_p4_raw_assets_tf_write_abort(void) {
@@ -1085,6 +1170,7 @@ void pet_p4_raw_assets_tf_write_abort(void) {
     free(g_tf_write_data);
     g_tf_write_data = NULL;
   }
+  g_tf_write_manifest[0] = '\0';
   g_tf_write_pack[0] = '\0';
   g_tf_write_total = 0;
   g_tf_write_received = 0;
@@ -1136,9 +1222,14 @@ int pet_p4_raw_assets_tf_list(char *out, size_t out_size) {
     memcpy(pack, header + 24U, PET_P4_RAW_PACK_ID_BYTES);
     pack[PET_P4_RAW_PACK_ID_BYTES] = '\0';
     if (!pack_id_is_valid(pack)) continue;
-    if (used + 120 >= out_size) break;
-    used += (size_t) snprintf(out + used, out_size - used, "%s{\"packId\":\"%s\",\"bytes\":%ld}",
-                              count ? "," : "", pack, bytes);
+    if (used + 140 >= out_size) break;
+    /* A card image without its <pack8>.MAN manifest copy cannot be registered
+     * for activation: the desktop must re-save it (which also writes the .MAN). */
+    char manifest_path[96];
+    bool has_manifest = pet_p4_raw_assets_tf_manifest_path(pack, manifest_path, sizeof(manifest_path))
+      && access(manifest_path, F_OK) == 0;
+    used += (size_t) snprintf(out + used, out_size - used, "%s{\"packId\":\"%s\",\"bytes\":%ld,\"hasManifest\":%s}",
+                              count ? "," : "", pack, bytes, has_manifest ? "true" : "false");
     count += 1;
   }
   closedir(dir);

@@ -36,7 +36,12 @@ bool pet_p4_raw_assets_tf_write_chunk(uint32_t index, const unsigned char *data,
 bool pet_p4_raw_assets_tf_write_commit(uint32_t bytes,
                                        unsigned long long checksum,
                                        char *error, size_t error_size);
+void pet_p4_raw_assets_tf_write_manifest_store(const char *manifest);
 void pet_p4_raw_assets_tf_write_abort(void);
+bool pet_p4_raw_assets_tf_manifest_path(const char *pack_id, char *out, size_t out_size);
+#define PET_P4_TF_MANIFEST_MAX 12288U
+bool pet_p4_raw_assets_tf_manifest_write(const char *pack_id, const char *manifest);
+bool pet_p4_raw_assets_tf_manifest_read(const char *pack_id, char *out, size_t out_size);
 bool pet_p4_raw_assets_tf_write_active(void);
 /* Outcome of the last open/export call, for /status diagnostics. */
 bool pet_p4_raw_assets_tf_last_ok(void);

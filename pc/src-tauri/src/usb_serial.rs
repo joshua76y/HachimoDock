@@ -6988,6 +6988,14 @@ pub fn p4_raw_image_for_appearance(appearance_dir: &Path) -> Result<P4RawImage, 
     build_p4_raw_image(&assets)
 }
 
+/// The prepared pack's manifest.json text: travels with write-begin so the
+/// card copy can register the SPIFFS manifest/ready-marker on activation.
+pub fn prepared_manifest_text(appearance_dir: &Path) -> Result<String, String> {
+    let manifest = p4_ready_profile_root(appearance_dir).join("p4/manifest.json");
+    std::fs::read_to_string(&manifest)
+        .map_err(|error| format!("read prepared manifest failed: {error}"))
+}
+
 /// Map every prepared local appearance to its pack id and whether the card
 /// already holds it, so the gallery can grey out "存到 TF 卡" on hits.
 pub fn local_appearance_tf_status(
