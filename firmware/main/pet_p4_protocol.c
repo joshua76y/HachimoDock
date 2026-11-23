@@ -69,6 +69,8 @@
 #include "pet_p4_app_host.h"
 #include "pet_p4_ota.h"
 #include "pet_p4_raw_assets.h"
+#include "pet_p4_sd.h"
+#include <sys/stat.h>
 #include "pet_p4_renderer.h"
 #include "pet_p4_bubble_pixels.h"
 #include "pet_p4_touch.h"
@@ -4250,6 +4252,21 @@ bool pet_p4_handle_line_with_reply(
           && pet_p4_raw_assets_open_tf(pack, error, sizeof(error));
       } else {
         snprintf(error, sizeof(error), "slot has no image");
+      }
+    } else if (action && strcmp(action, "format") == 0) {
+      /* Destructive: erases the whole card. Only accepted with the desktop's
+       * explicit confirmation flag; TF sources and staged writes are closed
+       * first so no stale FILE* survives the unmount. */
+      if (!json_string(payload, "confirm") || strcmp(json_string(payload, "confirm"), "yes") != 0) {
+        snprintf(error, sizeof(error), "format requires confirm=yes");
+      } else {
+        pet_p4_raw_assets_tf_write_abort();
+        pet_p4_raw_assets_close_tf();
+        ok = pet_p4_sd_reformat(error, sizeof(error));
+        if (ok) {
+          mkdir("/sdcard/hachimo", 0777);
+          mkdir("/sdcard/hachimo/APPEAR", 0777);
+        }
       }
     } else if (strcmp(action, "use") == 0) {
       ok = pet_p4_raw_assets_open_tf(json_string(payload, "packId"), error, sizeof(error));

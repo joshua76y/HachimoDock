@@ -79,6 +79,7 @@ use firmware_chip::{firmware_chip_range, validate_firmware_chip};
 mod native_usb_protocol;
 mod transaction_waiters;
 mod transfer_log;
+pub use transfer_log::record as record_tf_log;
 mod receive_diagnostics;
 mod control_integrity;
 #[cfg(test)]

@@ -17,6 +17,7 @@
 #include <unistd.h>
 
 #include "esp_partition.h"
+#include "esp_heap_caps.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
@@ -171,6 +172,8 @@ static const esp_partition_t *raw_partition(void) {
 #define PET_P4_TF_APP_DIR "/sdcard/hachimo/APPEAR"
 #define PET_P4_TF_NAME_BYTES 8U   /* 8.3 FAT: pack id truncated to 8 hex */
 #define PET_P4_TF_IO_CHUNK 32768U
+/* Staged writes cache the whole image in PSRAM; bound it like a flash slot. */
+#define PET_P4_TF_WRITE_MAX_BYTES (8U * 1024U * 1024U)
 
 static FILE *g_tf;
 static char g_tf_pack[PET_P4_RAW_PACK_ID_BYTES + 1U];
@@ -180,8 +183,11 @@ static bool s_tf_last_ok;
 static char s_tf_last_error[64];
 static SemaphoreHandle_t g_tf_mux;
 
-/* Staged image writer for the PC gallery transfer. Kept separate from g_tf so
- * a transfer never changes the source that is currently being rendered. */
+/* Staged image writer for the PC gallery transfer. The whole image is cached
+ * in PSRAM: per-chunk ACKs return immediately without touching the card, and
+ * the commit does ONE sequential large-block write (the only write mode these
+ * cards survive; interleaved small writes wedge them after a few hundred KiB). */
+static unsigned char *g_tf_write_data;
 static FILE *g_tf_writer;
 static char g_tf_write_final[96];
 static char g_tf_write_tmp[96];
@@ -912,7 +918,7 @@ bool pet_p4_raw_assets_export_to_tf(int from_slot, const char *pack_id,
 
   FILE *file = fopen(path, "wb");
   if (!file) {
-    set_error(error, error_size, "cannot create the TF image");
+    snprintf(error, error_size, "cannot create TF image errno=%d path=%s", errno, path);
     tf_record(false, "cannot create the TF image");
     return false;
   }
@@ -956,6 +962,11 @@ bool pet_p4_raw_assets_tf_write_begin(const char *pack_id, uint32_t bytes,
     tf_record(false, "TF write request is invalid");
     return false;
   }
+  if (bytes > PET_P4_TF_WRITE_MAX_BYTES) {
+    set_error(error, error_size, "TF image exceeds the staged-write budget");
+    tf_record(false, "TF image exceeds the staged-write budget");
+    return false;
+  }
   mkdir(PET_P4_TF_DIR, 0777);
   mkdir(PET_P4_TF_APP_DIR, 0777);
   tf_path_for(pack_id, name, sizeof(name));
@@ -966,10 +977,11 @@ bool pet_p4_raw_assets_tf_write_begin(const char *pack_id, uint32_t bytes,
   /* .RAW is four bytes including the dot; replacing only three leaves a
    * double dot (01234567..TMP), which FATFS rejects with EINVAL. */
   memcpy(g_tf_write_tmp + strlen(g_tf_write_tmp) - 4U, ".TMP", 4U);
-  FILE *file = fopen(g_tf_write_tmp, "wb");
-  if (!file) {
-    snprintf(error, error_size, "cannot create TF image errno=%d path=%s", errno, g_tf_write_tmp);
-    tf_record(false, "cannot create the TF image");
+  /* Cache in PSRAM only: no card IO happens until commit. */
+  g_tf_write_data = heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  if (!g_tf_write_data) {
+    set_error(error, error_size, "TF staging buffer allocation failed");
+    tf_record(false, "TF staging buffer allocation failed");
     return false;
   }
   memcpy(g_tf_write_pack, pack_id, PET_P4_RAW_PACK_ID_BYTES);
@@ -978,24 +990,20 @@ bool pet_p4_raw_assets_tf_write_begin(const char *pack_id, uint32_t bytes,
   g_tf_write_received = 0;
   g_tf_write_next_index = 0;
   g_tf_write_checksum = 0xcbf29ce484222325ULL;
-  g_tf_writer = file;
+  g_tf_writer = (FILE *) &g_tf_write_data;  /* non-NULL activity marker */
   tf_record(true, NULL);
   return true;
 }
 
 bool pet_p4_raw_assets_tf_write_chunk(uint32_t index, const unsigned char *data,
                                       size_t len, char *error, size_t error_size) {
-  if (!g_tf_writer || !data || !len || index != g_tf_write_next_index
+  if (!g_tf_write_data || !data || !len || index != g_tf_write_next_index
       || (uint64_t) g_tf_write_received + len > (uint64_t) g_tf_write_total) {
     set_error(error, error_size, "TF write chunk is out of sequence");
     tf_record(false, "TF write chunk is out of sequence");
     return false;
   }
-  if (fwrite(data, 1, len, g_tf_writer) != len) {
-    set_error(error, error_size, "TF write failed");
-    tf_record(false, "TF write failed");
-    return false;
-  }
+  memcpy(g_tf_write_data + g_tf_write_received, data, len);
   g_tf_write_checksum = fnv1a64_update(g_tf_write_checksum, data, len);
   g_tf_write_received += (uint32_t) len;
   g_tf_write_next_index += 1U;
@@ -1006,24 +1014,47 @@ bool pet_p4_raw_assets_tf_write_chunk(uint32_t index, const unsigned char *data,
 bool pet_p4_raw_assets_tf_write_commit(uint32_t bytes,
                                        unsigned long long checksum,
                                        char *error, size_t error_size) {
-  if (!g_tf_writer || bytes != g_tf_write_total
+  unsigned char *data = g_tf_write_data;
+  if (!data || bytes != g_tf_write_total
       || g_tf_write_received != g_tf_write_total
       || (checksum && checksum != g_tf_write_checksum)) {
     pet_p4_raw_assets_tf_write_abort();
     set_error(error, error_size, "TF image checksum or size mismatch");
     return false;
   }
-  if (fclose(g_tf_writer) != 0) {
-    g_tf_writer = NULL;
+  /* Take ownership before the one sequential card write so a failure frees
+   * the buffer exactly once; abort() no longer sees an active staging. */
+  g_tf_write_data = NULL;
+  g_tf_writer = NULL;
+  if (g_tf_active && strcmp(g_tf_pack, g_tf_write_pack) == 0) {
+    pet_p4_raw_assets_close_tf();
+  }
+  FILE *file = fopen(g_tf_write_tmp, "wb");
+  if (!file) {
+    snprintf(error, error_size, "cannot create TF image errno=%d path=%s", errno, g_tf_write_tmp);
+    tf_record(false, "cannot create the TF image");
+    free(data);
+    return false;
+  }
+  /* One sequential full-block write, same IO pattern as export_to_tf. */
+  uint32_t done = 0;
+  bool ok = true;
+  while (done < bytes) {
+    size_t want = bytes - done;
+    if (want > PET_P4_TF_IO_CHUNK) want = PET_P4_TF_IO_CHUNK;
+    if (fwrite(data + done, 1, want, file) != want) {
+      ok = false;
+      break;
+    }
+    done += (uint32_t) want;
+  }
+  if (fclose(file) != 0) ok = false;
+  free(data);
+  if (!ok) {
     unlink(g_tf_write_tmp);
     set_error(error, error_size, "TF write failed");
     tf_record(false, "TF write failed");
     return false;
-  }
-  g_tf_writer = NULL;
-  /* Replacing a file that is currently mapped would keep the old FD alive. */
-  if (g_tf_active && strcmp(g_tf_pack, g_tf_write_pack) == 0) {
-    pet_p4_raw_assets_close_tf();
   }
   if (rename(g_tf_write_tmp, g_tf_write_final) != 0) {
     unlink(g_tf_write_tmp);
@@ -1040,10 +1071,16 @@ bool pet_p4_raw_assets_tf_write_commit(uint32_t bytes,
 }
 
 void pet_p4_raw_assets_tf_write_abort(void) {
-  if (!g_tf_writer) return;
-  fclose(g_tf_writer);
-  g_tf_writer = NULL;
-  unlink(g_tf_write_tmp);
+  if (!g_tf_writer && !g_tf_write_data) return;
+  if (g_tf_writer) {
+    fclose(g_tf_writer);
+    g_tf_writer = NULL;
+    unlink(g_tf_write_tmp);
+  }
+  if (g_tf_write_data) {
+    free(g_tf_write_data);
+    g_tf_write_data = NULL;
+  }
   g_tf_write_pack[0] = '\0';
   g_tf_write_total = 0;
   g_tf_write_received = 0;
@@ -1052,7 +1089,7 @@ void pet_p4_raw_assets_tf_write_abort(void) {
 }
 
 bool pet_p4_raw_assets_tf_write_active(void) {
-  return g_tf_writer != NULL;
+  return g_tf_writer != NULL || g_tf_write_data != NULL;
 }
 
 bool pet_p4_raw_assets_tf_last_ok(void) {

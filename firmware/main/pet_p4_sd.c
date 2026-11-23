@@ -23,6 +23,7 @@
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "esp_vfs_fat.h"
+#include "ff.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
@@ -150,16 +151,8 @@ static uint32_t probe_raw_read_kbps(void) {
   return (uint32_t) (((uint64_t) done * 1000000ULL) / (uint64_t) elapsed / 1024ULL);
 }
 
-bool pet_p4_sd_init(void) {
-  if (!lock_acquire()) return false;
-  if (s_attempted) {
-    const bool mounted = s_mounted;
-    lock_release();
-    return mounted;
-  }
-  s_attempted = true;
-
-  /* Slot 0 is the only valid choice here: slot 1 belongs to the C6 radio. */
+/* Shared mount path for init and reformat: slot 0 + LDO rail + 4-bit bus. */
+static bool mount_card(void) {
   sdmmc_host_t host = SDMMC_HOST_DEFAULT();
   host.slot = SDMMC_HOST_SLOT_0;
   host.max_freq_khz = SDMMC_FREQ_HIGHSPEED;  /* 40 MHz */
@@ -205,7 +198,21 @@ bool pet_p4_sd_init(void) {
       sd_pwr_ctrl_del_on_chip_ldo(s_pwr);
       s_pwr = NULL;
     }
-    host.pwr_ctrl_handle = NULL;
+    return false;
+  }
+  return true;
+}
+
+bool pet_p4_sd_init(void) {
+  if (!lock_acquire()) return false;
+  if (s_attempted) {
+    const bool mounted = s_mounted;
+    lock_release();
+    return mounted;
+  }
+  s_attempted = true;
+
+  if (!mount_card()) {
     card_power(false);
     lock_release();
     return false;
@@ -234,6 +241,79 @@ bool pet_p4_sd_init(void) {
 
 bool pet_p4_sd_ready(void) {
   return s_attempted;
+}
+
+/* Destructive reformat: unmount → FAT32 f_mkfs → mount. The caller must close
+ * every TF file first (card source, staged writer) and gate this behind an
+ * explicit confirmation from the desktop. */
+bool pet_p4_sd_reformat(char *error, size_t error_size) {
+  if (!lock_acquire()) {
+    snprintf(error, error_size, "sd lock unavailable");
+    return false;
+  }
+  if (!s_card) {
+    snprintf(error, error_size, "sd card is not mounted");
+    lock_release();
+    return false;
+  }
+  esp_err_t err = esp_vfs_fat_sdcard_unmount(PET_P4_SD_MOUNT_POINT, s_card);
+  s_card = NULL;
+  s_mounted = false;
+  s_capacity = 0;
+  s_free = 0;
+  s_read_kbps = 0;
+  s_write_kbps = 0;
+  s_raw_read_kbps = 0;
+  if (err != ESP_OK) {
+    snprintf(error, error_size, "sd unmount failed: %s", esp_err_to_name(err));
+    lock_release();
+    return false;
+  }
+  if (s_pwr) {
+    sd_pwr_ctrl_del_on_chip_ldo(s_pwr);
+    s_pwr = NULL;
+  }
+  card_power(false);
+  vTaskDelay(pdMS_TO_TICKS(150));
+  card_power(true);
+  vTaskDelay(pdMS_TO_TICKS(150));
+
+  static uint8_t work[4096];  /* FF_MAX_SS; kept off the caller stack */
+  MKFS_PARM opt = {
+    .fmt = FM_FAT32,
+    .au_size = SD_ALLOCATION_UNIT,
+  };
+  FRESULT fr = f_mkfs(PET_P4_SD_MOUNT_POINT, &opt, work, sizeof(work));
+  if (fr != FR_OK) {
+    snprintf(error, error_size, "f_mkfs failed: %d", (int) fr);
+    ESP_LOGW(TAG, "TF format failed: %d", (int) fr);
+    card_power(false);
+    lock_release();
+    return false;
+  }
+
+  if (!mount_card()) {
+    snprintf(error, error_size, "sd remount after format failed: %s", s_error);
+    card_power(false);
+    lock_release();
+    return false;
+  }
+  s_mounted = true;
+  s_capacity = s_card && s_card->csd.capacity
+    ? (uint64_t) s_card->csd.capacity * s_card->csd.sector_size
+    : 0;
+  uint64_t total = 0;
+  uint64_t free_bytes = 0;
+  if (esp_vfs_fat_info(PET_P4_SD_MOUNT_POINT, &total, &free_bytes) == ESP_OK) {
+    if (total) s_capacity = total;
+    s_free = free_bytes;
+  }
+  s_error[0] = '\0';
+  ESP_LOGI(TAG, "TF card reformatted: %llu MiB total, %llu MiB free",
+           (unsigned long long) (s_capacity >> 20),
+           (unsigned long long) (s_free >> 20));
+  lock_release();
+  return true;
 }
 
 bool pet_p4_sd_mounted(void) {

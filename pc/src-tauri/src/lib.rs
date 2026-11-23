@@ -4659,8 +4659,14 @@ async fn usb_sync_appearance_to_tf(
     let manager = usb_manager.inner().clone();
     let emitter = app_handle.clone();
     let result = tauri::async_runtime::spawn_blocking(move || {
-        usb_serial::prepare_p4_appearance(&dir, &app_local_data_dir)?;
-        let image = usb_serial::p4_raw_image_for_appearance(&dir)?;
+        let logged = |event: &str, details: serde_json::Value| {
+            usb_serial::record_tf_log("appearance", event, details);
+        };
+        logged("tf_started", serde_json::json!({ "appearanceId": appearance_id }));
+        let prepared = usb_serial::prepare_p4_appearance(&dir, &app_local_data_dir)
+            .map_err(|error| { logged("tf_prepare_failed", serde_json::json!({"error": error.clone() })); error })?;
+        let image = usb_serial::p4_raw_image_for_appearance(&dir)
+            .map_err(|error| { logged("tf_image_failed", serde_json::json!({"error": error.clone() })); error })?;
         let total = image.bytes.len();
         if total > u32::MAX as usize {
             return Err("形象镜像超过 4 GiB，无法写入 TF 卡。".to_string());
@@ -4673,6 +4679,11 @@ async fn usb_sync_appearance_to_tf(
                 .as_millis(),
             uuid::Uuid::new_v4().simple()
         );
+        logged("tf_image_ready", serde_json::json!({
+            "transferId": transfer_id.as_str(),
+            "packId": image.pack_id.as_str(),
+            "bytes": total,
+        }));
         let ack_timeout = std::time::Duration::from_secs(30);
         manager.appearance_tf_send_and_wait(
             "control/appearance-tf",
@@ -4685,8 +4696,11 @@ async fn usb_sync_appearance_to_tf(
             &transfer_id,
             "tf-write-begin",
             ack_timeout,
-        )?;
-        let chunk_size = 1536usize;
+        )
+        .map_err(|error| { logged("tf_begin_failed", serde_json::json!({"error": error.clone() })); error })?;
+        logged("tf_begin_acknowledged", serde_json::json!({ "transferId": transfer_id.as_str() }));
+        // Sector-aligned chunks only: the firmware writes whole 4 KiB blocks.
+        let chunk_size = 4096usize;
         let mut sent = 0usize;
         for (index, chunk) in image.bytes.chunks(chunk_size).enumerate() {
             let encoded = base64::engine::general_purpose::STANDARD.encode(chunk);
@@ -4701,7 +4715,15 @@ async fn usb_sync_appearance_to_tf(
                 &transfer_id,
                 "tf-write-chunk",
                 ack_timeout,
-            )?;
+            )
+            .map_err(|error| {
+                logged("tf_chunk_failed", serde_json::json!({
+                    "index": index,
+                    "bytesSent": sent,
+                    "error": error.clone(),
+                }));
+                error
+            })?;
             sent += chunk.len();
             if index % 16 == 0 || sent == total {
                 let _ = emitter.emit(
@@ -4727,7 +4749,13 @@ async fn usb_sync_appearance_to_tf(
             &transfer_id,
             "tf-write-commit",
             ack_timeout,
-        )?;
+        )
+        .map_err(|error| { logged("tf_commit_failed", serde_json::json!({"error": error.clone() })); error })?;
+        logged("tf_committed", serde_json::json!({
+            "transferId": transfer_id.as_str(),
+            "bytes": total,
+            "checksum": image.checksum.as_str(),
+        }));
         Ok(serde_json::json!({
             "ok": true,
             "packId": image.pack_id,

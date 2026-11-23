@@ -32,6 +32,9 @@ extern "C" {
  * be mounted; a failed attempt is remembered so boot is not retried in a loop. */
 bool pet_p4_sd_init(void);
 bool pet_p4_sd_mounted(void);
+/* Unmount, FAT32-format the card, and mount it again. Destructive: every
+ * caller must gate the request behind an explicit confirmation. */
+bool pet_p4_sd_reformat(char *error, size_t error_size);
 /* Total/free bytes of the mounted volume, 0 when unavailable. */
 uint64_t pet_p4_sd_capacity_bytes(void);
 uint64_t pet_p4_sd_free_bytes(void);
