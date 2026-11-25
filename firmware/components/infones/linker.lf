@@ -1,0 +1,5 @@
+[mapping:libinfones_iram]
+archive: libinfones.a
+entries:
+    K6502 (noflash)
+    InfoNES (noflash)

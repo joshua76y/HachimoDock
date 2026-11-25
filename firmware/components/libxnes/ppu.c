@@ -331,7 +331,7 @@ static void ppu_render_bg_line(struct xnes_ppu_t * ppu, const uint8_t * lut,
 		uint16_t at_addr = (uint16_t)(0x23C0 | sel | ((coarse_y >> 2) << 3) | (cx >> 2));
 		uint8_t attr = ppu->name_table_data[mirror_address(mirror, at_addr) & 0x7FF];
 		uint8_t pal = (uint8_t)((attr >> (((coarse_y & 2) << 1) | (cx & 2))) & 3);
-		uint16_t pal_base = (uint16_t)(0x10 | ((uint16_t)pal << 2));
+		uint16_t pal_base = (uint16_t)((uint16_t)pal << 2);
 
 		uint16_t addr = (uint16_t)(pat_base + (uint16_t)tile_index * 16 + fine_y);
 		uint8_t lo = xnes_cartridge_mapper_ppu_read(ppu->ctx, addr);
