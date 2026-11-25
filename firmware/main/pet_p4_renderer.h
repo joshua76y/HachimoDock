@@ -53,6 +53,9 @@ esp_err_t pet_p4_renderer_render_transfer_status(
   bool firmware_update,
   unsigned long long now_ms
 );
+/* Native NES page: draw the emulator frame straight into the logical buffer,
+ * rotate and submit to the panel. Does not touch pet/miniapp render state. */
+esp_err_t pet_p4_renderer_render_nes(unsigned long long now_ms);
 void pet_p4_renderer_reset_playback(void);
 /* Thread-safe cancellation before storage mutation. Revokes pending preparation
  * only; does not wait, free buffers, or touch decoder/render state. */

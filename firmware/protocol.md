@@ -1386,7 +1386,7 @@ PC to board:
 Allowed actions are `disabled`, `voice_ptt`, `agent_enter`, `agent_prompt`,
 `session_next`, `session_previous`, `session_clear`, `miniapp_screen_tap`,
 `miniapp_screen_long_press`, `component_center`, `miniapp_action`,
-`page_toggle`, `page_enter`, `page_back`, `page_main`, and `page_app`.
+`nes_emulator`, `page_toggle`, `page_enter`, `page_back`, `page_main`, and `page_app`.
 The firmware keeps this full set for stored-config and component compatibility.
 Version 10 renamed the button events to the physical layout (`button.1..4`,
 `button.k`, `button.b`). Stored v9 configs are migrated by rewriting the event
@@ -1663,6 +1663,14 @@ PC to board:
   starts conversations only from `main` (the pet screen). While active, it consumes
   all input from that board; the realtime shortcut or configured back action ends
   the conversation, and other keys cannot submit text or change Agent sessions.
+- The `nes_emulator` input action launches a native NES page (not a clawpkg). The
+  board scans `/sdcard/hachimo/NES/` for `*.NES` (8.3 short names) and opens the
+  first playable ROM; if none is present the page does not open. While the page is
+  active it owns all physical input directly and bypasses the global binding map:
+  key 1 = Start, key 2 = Select, key 3 = A, key 4 = B, joystick four directions
+  = D-pad. A long press of the joystick centre key (`button.k.hold`) returns to
+  the pet page and closes the emulator. The global exit key binding is untouched
+  by the component layer; only this in-page long press exits NES.
 
 ## Protocol ACK/NACK
 

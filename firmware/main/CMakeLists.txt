@@ -49,6 +49,7 @@ idf_component_register(
     "pet_p4_font_bitmap.c"
     "pet_p4_bubble_pixels.c"
     "pet_p4_game.c"
+    "pet_p4_nes.c"
     "pet_p4_side_scene.c"
     "pet_p4_side_scene_json.c"
     "pet_p4_input.c"
@@ -157,6 +158,7 @@ idf_component_register(
     fatfs
     vfs
     tinyusb
+    libxnes
 )
 
 # Shared, OTA-updatable status cues live in the application, not appearance slots.

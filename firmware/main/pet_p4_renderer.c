@@ -14,6 +14,7 @@
  */
 
 #include "pet_p4_renderer.h"
+#include "pet_p4_nes.h"
 #include "pet_p4_voice_ptt.h"
 #include "pet_p4_compact_underlay.h"
 #include "pet_p4_fs_activity.h"
@@ -7771,6 +7772,28 @@ esp_err_t pet_p4_renderer_render_transfer_status(
     BSP_LCD_H_RES,
     BSP_LCD_V_RES,
     g_native_framebuffer
+  );
+}
+
+esp_err_t pet_p4_renderer_render_nes(unsigned long long now_ms)
+{
+  (void)now_ms;
+  pet_p4_render_trace_begin(&g_render_trace, g_render_trace_frame, "nes");
+  g_previous_render_ended_us = 0;
+  ESP_RETURN_ON_ERROR(pet_p4_renderer_init(), TAG, "allocate NES render buffers");
+  g_last_native_valid = false;
+  g_native_framebuffer_index =
+    (g_native_framebuffer_index + 1U) % PET_P4_NATIVE_OUTPUT_BUFFER_COUNT;
+  g_native_framebuffer = g_native_framebuffers[g_native_framebuffer_index];
+
+  if (!pet_p4_nes_draw(g_framebuffer, PET_P4_UI_WIDTH, PET_P4_UI_HEIGHT)) {
+    snprintf(g_last_render_page, sizeof(g_last_render_page), "%s", "nes");
+    return ESP_ERR_INVALID_STATE;
+  }
+  snprintf(g_last_render_page, sizeof(g_last_render_page), "%s", "nes");
+  ESP_RETURN_ON_ERROR(rotate_landscape_to_panel(), TAG, "rotate NES framebuffer");
+  return pet_p4_lcd_draw_rgb565(
+    0, 0, BSP_LCD_H_RES, BSP_LCD_V_RES, g_native_framebuffer
   );
 }
 

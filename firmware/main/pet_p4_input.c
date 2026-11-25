@@ -25,6 +25,7 @@
 #include "pet_p4_voice_ptt.h"
 #include "pet_p4_conversation.h"
 #include "pet_p4_renderer.h"
+#include "pet_p4_nes.h"
 
 #include <stdio.h>
 #include <stdatomic.h>
@@ -256,6 +257,7 @@ static bool action_is_allowed(const char *action) {
     "page_app",
     "component_center",
     "miniapp_action",
+    "nes_emulator",
   };
   for (size_t i = 0; i < sizeof(allowed) / sizeof(allowed[0]); i += 1) {
     if (strcmp(action, allowed[i]) == 0) return true;
@@ -1357,6 +1359,19 @@ static bool apply_local_action(
 ) {
   if (!binding || strcmp(binding->action, "disabled") == 0) return true;
   if (!state) return false;
+  if (strcmp(binding->action, "nes_emulator") == 0) {
+    /* Launch the native NES page from a PC-configured button. Scan the TF card
+     * and open the first ROM; only take over the screen on success. */
+    unsigned count = pet_p4_nes_scan_roms();
+    if (count == 0 || !pet_p4_nes_open(0)) {
+      ESP_LOGW(TAG, "nes launch failed: no playable ROM (count=%u)", count);
+      state->last_update_ms = ts_ms;
+      return true;
+    }
+    copy_text(state->screen_page, sizeof(state->screen_page), "nes");
+    state->last_update_ms = ts_ms;
+    return true;
+  }
   if (strcmp(binding->action, "session_clear") == 0) {
     memset(state->session_queue, 0, sizeof(state->session_queue));
     state->session_queue_count = 0;
@@ -1713,6 +1728,58 @@ static const char *voice_draft_action_for_event(const char *event_name) {
   return NULL;
 }
 
+/* The NES page owns all physical input while active: no global binding, no
+ * component binding, no voice/PTT interception. Only a long press of the
+ * joystick centre key requests the exit back to the pet page. */
+static bool dispatch_nes_input(
+  pet_p4_runtime_state_t *state,
+  const char *event_name,
+  const char *gesture
+) {
+  if (!state || strcmp(state->screen_page, "nes") != 0 || !pet_p4_nes_active()) return false;
+
+  /* Long-press of joystick centre = exit to pet page. */
+  if (strcmp(event_name, "button.k.hold") == 0
+      || strcmp(event_name, "button.k.long_press") == 0) {
+    if (strcmp(gesture, "hold_start") == 0 || strcmp(gesture, "long_press") == 0) {
+      pet_p4_nes_request_exit();
+    }
+    return true;
+  }
+
+  /* 1=Start, 2=Select, 3=A, 4=B. Short pulse so a tap produces one press. */
+  if (strcmp(event_name, "button.1.short_press") == 0) {
+    pet_p4_nes_pulse_buttons(PET_NES_BTN_START, 6); return true;
+  }
+  if (strcmp(event_name, "button.2.short_press") == 0) {
+    pet_p4_nes_pulse_buttons(PET_NES_BTN_SELECT, 6); return true;
+  }
+  if (strcmp(event_name, "button.3.short_press") == 0) {
+    pet_p4_nes_pulse_buttons(PET_NES_BTN_A, 6); return true;
+  }
+  if (strcmp(event_name, "button.4.short_press") == 0) {
+    pet_p4_nes_pulse_buttons(PET_NES_BTN_B, 6); return true;
+  }
+
+  /* Joystick directions -> NES D-pad. Hold a bit longer so diagonal movement
+   * and menu scrolling register reliably. */
+  if (strcmp(event_name, "joystick.up") == 0) {
+    pet_p4_nes_pulse_buttons(PET_NES_BTN_UP, 14); return true;
+  }
+  if (strcmp(event_name, "joystick.down") == 0) {
+    pet_p4_nes_pulse_buttons(PET_NES_BTN_DOWN, 14); return true;
+  }
+  if (strcmp(event_name, "knob.rotate_ccw") == 0) {
+    pet_p4_nes_pulse_buttons(PET_NES_BTN_LEFT, 14); return true;
+  }
+  if (strcmp(event_name, "knob.rotate_cw") == 0) {
+    pet_p4_nes_pulse_buttons(PET_NES_BTN_RIGHT, 14); return true;
+  }
+
+  /* Swallow everything else while the emulator owns the screen. */
+  return true;
+}
+
 static void dispatch_binding_event(
   pet_p4_runtime_state_t *state,
   pet_p4_send_line_fn send_line,
@@ -1721,6 +1788,7 @@ static void dispatch_binding_event(
   const char *event_name,
   const char *gesture
 ) {
+  if (dispatch_nes_input(state, event_name, gesture)) return;
   const pet_p4_input_binding_t *binding = active_binding(event_name);
   if (pet_p4_voice_ptt_draft_active()) {
     const char *decision = voice_draft_action_for_event(event_name);

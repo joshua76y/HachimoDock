@@ -56,6 +56,7 @@
 #include "pet_p4_audio_frontend.h"
 #include "pet_p4_diagnostics.h"
 #include "pet_p4_input.h"
+#include "pet_p4_nes.h"
 #include "pet_p4_miniapp.h"
 #include "pet_p4_media.h"
 #include "pet_p4_ota.h"
@@ -2248,6 +2249,17 @@ void app_main(void) {
         g_state.touch_test.pointer_down = false;
       } else pet_p4_slice_tick(&g_state.touch_test, now_ms);
     }
+    /* Native NES page: drive the emulator at ~60 Hz and honour the joystick
+     * long-press exit request injected by the input layer. */
+    if (!strcmp(g_state.screen_page, "nes")) {
+      if (pet_p4_nes_exit_pending() || pet_p4_conversation_active(&g_state)) {
+        pet_p4_nes_close();
+        snprintf(g_state.screen_page, sizeof(g_state.screen_page), "main");
+        g_state.last_update_ms = now_ms;
+      } else {
+        pet_p4_nes_tick();
+      }
+    }
     uint8_t instrument_effect=0, instrument_ambience=0;
     bool instrument_open=!strcmp(g_state.screen_page,"app")
       &&pet_p4_miniapp_instrument_config(&instrument_effect,&instrument_ambience);
@@ -2328,7 +2340,7 @@ void app_main(void) {
       render_transfer_frame = true;
       last_transfer_render_ms = now_ms;
     } else if (lcd_err == ESP_OK && !transfer_active
-        && now_ms - last_render_ms >= ((!strcmp(g_state.screen_page,"app") && (pet_p4_miniapp_slicing_active() || pet_p4_miniapp_media_surface_animated())) || !strcmp(g_state.screen_page, "touch_test")
+        && now_ms - last_render_ms >= ((!strcmp(g_state.screen_page,"app") && (pet_p4_miniapp_slicing_active() || pet_p4_miniapp_media_surface_animated())) || !strcmp(g_state.screen_page, "touch_test") || !strcmp(g_state.screen_page, "nes")
           ? 33ULL : PET_P4_MAIN_RENDER_INTERVAL_MS)) {
       memcpy(g_render_state, &g_state, sizeof(*g_render_state));
       pet_p4_build_view_model(g_render_state, &render_view);
@@ -2371,7 +2383,11 @@ void app_main(void) {
 #endif
       esp_err_t err;
       xSemaphoreTake(g_render_mutex, portMAX_DELAY);
-      err = pet_p4_renderer_render(g_render_state, &render_view, now_ms);
+      if (!strcmp(g_render_state->screen_page, "nes")) {
+        err = pet_p4_renderer_render_nes(now_ms);
+      } else {
+        err = pet_p4_renderer_render(g_render_state, &render_view, now_ms);
+      }
       xSemaphoreGive(g_render_mutex);
       if (err != ESP_OK) {
         ESP_LOGW(TAG, "render failed: %s", esp_err_to_name(err));
