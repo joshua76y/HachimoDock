@@ -4,7 +4,7 @@
  * [Pos] Multi-Agent Session polling boundary for the persistent device dashboard.
  */
 
-import { useEffect, useMemo, useReducer } from "react";
+import { useEffect, useMemo, useReducer, useRef } from "react";
 import {
   fetchAgentSessionEvents,
   fetchAgentSessions,
@@ -26,6 +26,7 @@ export const MULTI_AGENT_SESSION_FEED_INITIAL_STATE = Object.freeze({
   sessions: Object.freeze([]),
   routingSessions: Object.freeze([]),
   latestActivity: null,
+  unreadAgents: Object.freeze({}),
 });
 
 function normalizeText(value) {
@@ -66,6 +67,12 @@ function activityForEvent(agentId, feed, event, nowMs) {
 export function multiAgentSessionFeedReducer(state, action) {
   const agentId = normalizeText(action?.agentId);
   if (!agentId) return state;
+  if (action.type === "mark_read") {
+    if (!state.unreadAgents?.[agentId]) return state;
+    const unreadAgents = { ...state.unreadAgents };
+    delete unreadAgents[agentId];
+    return { ...state, unreadAgents };
+  }
   const currentFeed = state.feeds[agentId] || AGENT_SESSION_FEED_INITIAL_STATE;
   const nextFeed = agentSessionFeedReducer(currentFeed, {
     ...action,
@@ -75,9 +82,13 @@ export function multiAgentSessionFeedReducer(state, action) {
   if (nextFeed === currentFeed) return state;
   const feeds = { ...state.feeds, [agentId]: nextFeed };
   let latestActivity = state.latestActivity;
+  let unreadAgents = state.unreadAgents || {};
   if (action.type === "apply_event") {
     const candidate = activityForEvent(agentId, nextFeed, action.value, action.nowMs);
-    if (candidate && (!latestActivity || candidate.revision >= latestActivity.revision)) {
+    const followed = normalizeText(action.followedAgentId);
+    if (candidate && followed && followed !== agentId) {
+      unreadAgents = { ...unreadAgents, [agentId]: true };
+    } else if (candidate && (!latestActivity || candidate.revision >= latestActivity.revision)) {
       latestActivity = candidate;
     }
   }
@@ -86,6 +97,7 @@ export function multiAgentSessionFeedReducer(state, action) {
     sessions: flattenFeeds(feeds, "sessions"),
     routingSessions: flattenFeeds(feeds, "routingSessions"),
     latestActivity,
+    unreadAgents,
   };
 }
 
@@ -95,13 +107,18 @@ function uniqueAgentIds(agentIds) {
     .filter(Boolean))];
 }
 
-export function useMultiAgentSessionFeed({ agentIds, displayEnabled, dismissedSessions }) {
+export function useMultiAgentSessionFeed({ agentIds, followedAgentId, displayEnabled, dismissedSessions }) {
   const [state, dispatch] = useReducer(
     multiAgentSessionFeedReducer,
     MULTI_AGENT_SESSION_FEED_INITIAL_STATE,
   );
   const monitoredAgentIds = useMemo(() => uniqueAgentIds(agentIds), [JSON.stringify(agentIds || [])]);
   const agentIdsSignature = monitoredAgentIds.join(",");
+  const followedRef = useRef(followedAgentId);
+  followedRef.current = followedAgentId;
+  useEffect(() => {
+    if (followedAgentId) dispatch({ type: "mark_read", agentId: followedAgentId });
+  }, [followedAgentId]);
   const sessions = state.sessions;
   const routingSessions = state.routingSessions;
   const loaded = monitoredAgentIds.length > 0
@@ -133,6 +150,7 @@ export function useMultiAgentSessionFeed({ agentIds, displayEnabled, dismissedSe
           dispatch({
             type: "apply_event",
             agentId,
+            followedAgentId: followedRef.current,
             value: event.session,
             nowMs: Number(event.updatedAt || event.session.statusUpdatedAt || Date.now()),
             displayEnabled,
@@ -205,5 +223,5 @@ export function useMultiAgentSessionFeed({ agentIds, displayEnabled, dismissedSe
     };
   }, [agentIdsSignature, dismissedSessions, displayEnabled]);
 
-  return { sessions, routingSessions, loaded, latestActivity: state.latestActivity };
+  return { sessions, routingSessions, loaded, latestActivity: state.latestActivity, unreadAgents: state.unreadAgents };
 }

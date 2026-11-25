@@ -124,11 +124,15 @@ fn safe_label(label: &str) -> &str {
         "raw_chunk_ack" | "device_numeric_trace" | "unparsed_line" | "device_fault_hint" |
         "device_abort_site" | "control_integrity_rejected" | "diagnostic_failed_frame_capture" |
         "serial_read_ended" | "serial_write_failed" | "result_unknown_no_replay" |
+        "tf_started" | "tf_image_ready" | "tf_begin_acknowledged" | "tf_chunk_retry" |
+        "tf_chunk_failed" | "tf_committed" | "tf_prepare_failed" | "tf_image_failed" |
+        "tf_begin_failed" | "tf_commit_failed" | "tf_card_repaired" | "tf_card_probe_miss" |
         "not_submitted" | "activation_failure" | "current_intent_observed_quiescent" |
         "begin" | "chunk" | "raw-chunk" | "raw-ready" | "commit" | "abort" |
         "idle" | "unknown" | "pending" | "accepted" | "rejected" | "timeout" |
         "read" | "write" | "probe_hello" | "live" | "preparing_storage" | "transferring" |
         "preparing" | "activating" | "validating" | "completed" | "cancelled" |
+        "repairing_tf" | "activating_tf" |
         "uart-raw-v1" | "json-base64-v1" | "native-usb" | "body" | "physical_line" |
         "header" | "length" | "hash" | "required_prefix" | "negotiation" | "utf8" |
         "admission" | "ack" | "response" | "admission_failed" | "write_failed" |

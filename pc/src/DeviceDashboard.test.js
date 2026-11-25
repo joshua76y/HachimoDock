@@ -590,7 +590,7 @@ test("Button-selected conversations are temporary and bound to source-scoped sta
   assert.match(sessionSync, /const confirmedEmptyQueue = sessionsLoaded/);
   assert.match(
     sessionSync,
-    /const autoRoutingSession = explicitDshSessionRequired \? null : selectableSessions\[0\] \|\| routingSessions\?\.\[0\] \|\| sessions\?\.\[0\]/,
+    /const autoRoutingSession = explicitDshSessionRequired \? null : selectableSessions\[0\] \|\| agentRoutingSessions\[0\] \|\| null/,
   );
   assert.match(sessionSync, /const explicitDshSessionRequired = agentId === "deepseek-harness"/);
   assert.match(sessionSync, /const autoFollow = sessionId === "auto" && Boolean\(selectedRoutingSession\)/);

@@ -340,7 +340,7 @@ fn assets_for(topic: &str, p: &Value) -> Vec<(u8, String)> {
             for s in a {
                 add(1, text(s.get("title"), 191));
                 add(
-                    4,
+                    2,
                     if s["content"].as_str().unwrap_or("").is_empty() {
                         text(s.get("state"), 383)
                     } else {
@@ -384,11 +384,11 @@ fn assets_for(topic: &str, p: &Value) -> Vec<(u8, String)> {
         .iter()
         .find_map(|k| p[*k].as_str().filter(|s| !s.is_empty()))
         .unwrap_or("");
-        for (style, limit) in [(4, 511), (3, 511)] {
+        for (style, limit) in [(2, 511), (3, 511)] {
             add(style, text(Some(&Value::String(body.into())), limit));
         }
         if p["sessionId"].as_str().is_some() {
-            add(4, text(Some(&Value::String(body.into())), 383));
+            add(2, text(Some(&Value::String(body.into())), 383));
         }
     }
     out
@@ -489,8 +489,8 @@ mod tests {
             renderer_id: e["rendererId"].as_str().unwrap().into(),
             owner: e["owner"].as_str().unwrap().into(),
             version: e["version"].as_str().unwrap().into(),
-            id: asset(4, "body"),
-            style: 4,
+            id: asset(2, "body"),
+            style: 2,
             page_sizes: vec![bytes.len()],
             page_index: 0,
             page_count: 1,
@@ -623,7 +623,7 @@ mod tests {
         f.checksum = "00000000".into();
         assert!(validate_frame(&f, &bytes).is_err());
         f = frame(&e[0]);
-        f.page_count = 2;
+        f.page_count = 17;
         assert!(validate_frame(&f, &bytes).is_err());
         assert!(validate_frame(&frame(&e[0]), &vec![255; MAX_BYTES + 1]).is_err());
     }
@@ -638,7 +638,7 @@ mod tests {
             "1234567890abcdef",
         );
         let f = frame(&e[0]);
-        let mut p = json!({"client":f.renderer_id,"boot":f.boot_id,"owner":f.owner,"version":f.version,"style":4,"id":f.id});
+        let mut p = json!({"client":f.renderer_id,"boot":f.boot_id,"owner":f.owner,"version":f.version,"style":2,"id":f.id});
         assert!(b.current_wire(&p, 1, "board", "1234567890abcdef"));
         assert!(!b.current_wire(&p, 1, "board", "ffffffffffffffff"));
         assert!(!b.current_wire(&p, 2, "board", "1234567890abcdef"));
@@ -656,9 +656,9 @@ mod tests {
             "1234567890abcdef",
         );
         let f = frame(&e[0]);
-        let mut p = json!({"boot":f.boot_id,"client":f.renderer_id,"id":f.id,"style":4,"page":0});
+        let mut p = json!({"boot":f.boot_id,"client":f.renderer_id,"id":f.id,"style":2,"page":0});
         assert!(b.need(&p, 2, "board").is_empty());
-        p["page"] = json!(1);
+        p["page"] = json!(16);
         assert!(b.need(&p, 1, "board").is_empty());
         p["page"] = json!(0);
         let events = b.need(&p, 1, "board");

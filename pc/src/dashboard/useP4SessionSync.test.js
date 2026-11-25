@@ -139,3 +139,10 @@ test("stopped sessions render an explicit stopped body", () => {
     "已停止",
   );
 });
+
+test("long WorkBuddy summary is retained for chunked delivery", () => {
+  const content = "测试摘要😀".repeat(90);
+  assert.equal(formatDeviceSessionContent({ displayContent: content }, "", 0), content);
+  assert.notEqual(formatDeviceSessionContent({ displayContent: content }, ""), content);
+  assert.equal(formatDeviceSessionContent({ summary: content }, content, 0), content);
+});

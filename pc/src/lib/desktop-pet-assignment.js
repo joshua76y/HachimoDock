@@ -112,6 +112,8 @@ export const APPEARANCE_SYNC_STAGE_TEXT = {
   comparing_assets: "正在对比设备已有素材…",
   preparing_slot: "正在准备设备形象存储槽…",
   preparing_storage: "设备正在擦除旧素材、准备存储空间…",
+  repairing_tf: "正在修复 TF 卡上的形象副本…",
+  activating_tf: "正在启用 TF 卡上的形象…",
   transferring: "开始通过 USB 传输素材…",
 };
 
@@ -270,6 +272,12 @@ export async function applyDesktopPetAssignment({
       if (notSubmitted && /^APPEARANCE_NOT_SUBMITTED:\s*P4 appearance videos require \d{1,12} bytes but the custom slot only has \d{1,12} bytes$/.test(detail)) {
         const error = new Error("形象视频超出设备可用空间，尚未传输。请确认设备分区和形象素材大小。");
         error.code = "appearance-capacity-exceeded";
+        error.outcome = "not_submitted";
+        throw error;
+      }
+      if (detail.includes("P4 raw appearance transfer unavailable:")) {
+        const error = new Error("设备的高速形象传输通道尚未就绪，本次没有开始传输。请等待设备重新连接后重试；不要重复提交。");
+        error.code = "appearance-raw-transport-unavailable";
         error.outcome = "not_submitted";
         throw error;
       }

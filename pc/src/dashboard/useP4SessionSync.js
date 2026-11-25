@@ -21,6 +21,8 @@ import {
   p4SessionActivitySignature,
 } from "../lib/p4-session-service.js";
 
+import { splitLongMessage, moveLongMessageChunk, longMessageRevision } from "../lib/long-message-pages.js";
+
 export const P4_MANUAL_SESSION_TIMEOUT_MS = 5 * 60_000;
 export const P4_SESSION_LEASE_REFRESH_MS = 4_000;
 const P4_DEVICE_SESSION_LIMIT = 8;
@@ -132,15 +134,15 @@ export function isDeviceSessionTargetUnique(selectedSession, sessions) {
   ).length === 1;
 }
 
-export function formatDeviceSessionContent(session, title = "") {
+export function formatDeviceSessionContent(session, title = "", limit = 383) {
   if (normalizeText(session?.state).toLowerCase() === "stopped") return "已停止";
   const liveContent = normalizeText(session?.displayContent);
-  if (liveContent) return clampUtf8Text(liveContent, 383);
+  if (liveContent) return limit ? clampUtf8Text(liveContent, limit) : liveContent;
   if (hasVerifiedUnknownActivity(session)) return "运行中 · 具体阶段未确认";
   const summary = normalizeText(session?.summary);
   if (!summary || summary.startsWith("<recommended_plugins>")) return "";
-  if (summary === normalizeText(title)) return "";
-  return clampUtf8Text(summary, 383);
+  if (limit && summary === normalizeText(title)) return "";
+  return limit ? clampUtf8Text(summary, limit) : summary;
 }
 
 export function useP4SessionSync({
@@ -154,6 +156,7 @@ export function useP4SessionSync({
   sessions,
   routingSessions,
   sessionsLoaded,
+  unreadOtherAgents = 0,
   dismissedSessions,
   onDismissSessions,
   onAgentChange,
@@ -181,11 +184,11 @@ export function useP4SessionSync({
   const sessionId = selection.sessionId;
 
   const visibleSessions = useMemo(() => (
-    (Array.isArray(sessions) ? sessions : []).filter((session) => {
+    sessionsForP4AgentSwitch(sessions, agentId).filter((session) => {
       const id = normalizeText(session?.id);
       return !id || dismissedSessions?.[id] !== p4SessionActivitySignature(session);
     })
-  ), [dismissedSessions, sessions]);
+  ), [dismissedSessions, sessions, agentId]);
   const selectableSessions = useMemo(
     () => displayEnabled ? visibleSessions : [],
     [displayEnabled, visibleSessions],
@@ -195,10 +198,11 @@ export function useP4SessionSync({
     [agentId, selectableSessions],
   );
   const explicitDshSessionRequired = agentId === "deepseek-harness" && (!sessionId || sessionId === "auto");
-  const autoRoutingSession = explicitDshSessionRequired ? null : selectableSessions[0] || routingSessions?.[0] || sessions?.[0];
+  const agentRoutingSessions = sessionsForP4AgentSwitch(routingSessions, agentId);
+  const autoRoutingSession = explicitDshSessionRequired ? null : selectableSessions[0] || agentRoutingSessions[0] || null;
   const selectedRoutingSession = (sessionId === "auto"
     ? autoRoutingSession
-    : (routingSessions || []).find(
+    : agentRoutingSessions.find(
       (session) => normalizeText(session?.id) === normalizeText(sessionId),
     )) || null;
   const selectedVisibleSession = sessionId === "auto"
@@ -224,6 +228,20 @@ export function useP4SessionSync({
   const selectedSessionIndex = selectedVisibleSession
     ? selectableSessions.findIndex((session) => session === selectedVisibleSession) + 1
     : 0;
+  const fullContent = formatDeviceSessionContent(selectedVisibleSession, p4SessionDisplayTitle(selectedVisibleSession), 0);
+  const messageParts = useMemo(() => {
+    const parts = splitLongMessage(fullContent, 383);
+    if (parts.truncated) parts.chunks.push("（内容超过上限，后续已截断）");
+    return parts;
+  }, [fullContent]);
+  const messageRevision = useMemo(() => longMessageRevision(fullContent), [fullContent]);
+  const messageOwner = JSON.stringify([boardDeviceId, bindingAgentId, bindingSessionId, normalizeText(selectedVisibleSession?.id)]);
+  const [messageCursor, setMessageCursor] = useState({ owner: "", content: "", index: 0, tail: false });
+  const messageIndex = messageCursor.owner === messageOwner && messageCursor.content === fullContent
+    ? Math.min(messageCursor.index, Math.max(0, messageParts.chunks.length - 1)) : 0;
+  const messageRef = useRef(null);
+  messageRef.current = { owner: messageOwner, content: fullContent, index: messageIndex,
+    count: messageParts.chunks.length, revision: messageRevision, sessionId: clampUtf8Text(bindingSessionId || "auto", 127) };
   const deviceSessions = useMemo(() => selectableSessions.map((session) => {
     const title = formatDeviceSessionTitle(session);
     const sourceTitle = p4SessionDisplayTitle(session);
@@ -231,14 +249,16 @@ export function useP4SessionSync({
       id: clampUtf8Text(normalizeText(session?.id), 127),
       title: clampUtf8Text(title, 191),
       cwd: clampUtf8Text(normalizeText(session?.cwd), 2048),
-      content: formatDeviceSessionContent(session, sourceTitle),
+      content: session === selectedVisibleSession
+        ? (messageParts.chunks[messageIndex] || "")
+        : formatDeviceSessionContent(session, sourceTitle),
       // Device's generic active visual is not a claimed lifecycle stage. The
       // source row remains state=unknown with its independent live evidence.
       state: hasVerifiedUnknownActivity(session) ? "working" : normalizeText(session?.state).toLowerCase() || "idle",
       transitionRevision: deviceSessionTransitionRevision(session),
       terminalUntilMs: deviceSessionTerminalUntilMs(session),
     };
-  }), [selectableSessions]);
+  }), [selectableSessions, selectedVisibleSession, messageParts, messageIndex]);
   const deviceSessionsSignature = JSON.stringify(deviceSessions);
   const activeSessionIds = useMemo(
     () => filterActiveDeviceSessions(selectableSessions)
@@ -320,6 +340,12 @@ export function useP4SessionSync({
           sessionCount: selectableSessions.length,
           sessions: buildP4DeviceSessionTransportPayload(deviceSessions),
           activeSessionIds,
+          unreadOtherAgents,
+          messageRevision,
+          messageChunkIndex: messageIndex,
+          messageChunkCount: Math.max(1, messageParts.chunks.length),
+          messageChunkTail: messageCursor.owner === messageOwner && messageCursor.content === fullContent && messageCursor.tail,
+          messageTruncated: messageParts.truncated,
           displayEnabled: cardsEnabled,
           notice,
         },
@@ -365,6 +391,7 @@ export function useP4SessionSync({
     boardDeviceId,
     cardsEnabled,
     deviceSessionsSignature,
+    messageIndex, messageParts, messageCursor, messageOwner, messageRevision, fullContent,
     enabled,
     push,
     selectableSessions.length,
@@ -379,6 +406,7 @@ export function useP4SessionSync({
     usbConnected,
     usbConnectionId,
     usbBootId,
+    unreadOtherAgents,
   ]);
 
   useEffect(() => {
@@ -398,6 +426,21 @@ export function useP4SessionSync({
           : {};
         if (normalizeText(payload.boardDeviceId) !== boardDeviceId) return;
         const action = normalizeText(payload.action);
+        if ((action === "message_page_previous" || action === "message_page_next")
+            && payload.handledLocally && payload.messageBoundary) {
+          const current = messageRef.current;
+          if (!current || normalizeText(payload.sessionId) !== current.sessionId
+              || Number(payload.messageRevision) !== current.revision
+              || Number(payload.messageChunkIndex) !== current.index) return;
+          const next = moveLongMessageChunk(current.index, current.count, action, true);
+          if (next === current.index) return;
+          // Claim this event immediately; repeated events from the old segment
+          // cannot skip segments while the next binding is in flight.
+          current.index = next;
+          setMessageCursor({ owner: current.owner, content: current.content, index: next,
+            tail: action === "message_page_previous" });
+          return;
+        }
         if (action === "session_clear") {
           const dismissed = {};
           for (const session of sessions || []) {

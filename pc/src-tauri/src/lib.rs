@@ -622,6 +622,18 @@ struct SetP4SessionBindingInput {
     sessions: Vec<P4SessionQueueInput>,
     #[serde(default)]
     active_session_ids: Vec<String>,
+    #[serde(default)]
+    unread_other_agents: u32,
+    #[serde(default)]
+    message_chunk_index: u32,
+    #[serde(default)]
+    message_revision: u32,
+    #[serde(default)]
+    message_chunk_count: u32,
+    #[serde(default)]
+    message_chunk_tail: bool,
+    #[serde(default)]
+    message_truncated: bool,
     #[serde(default = "default_true")]
     display_enabled: bool,
     #[serde(default)]
@@ -4737,26 +4749,38 @@ async fn usb_sync_appearance_to_tf(
         let mut sent = 0usize;
         for (index, chunk) in image.bytes.chunks(chunk_size).enumerate() {
             let encoded = base64::engine::general_purpose::STANDARD.encode(chunk);
-            manager.appearance_tf_send_and_wait(
-                "control/appearance-tf",
-                &serde_json::json!({
-                    "action": "write-chunk",
-                    "transferId": transfer_id,
-                    "index": index.to_string(),
-                    "data": encoded,
-                }),
-                &transfer_id,
-                "tf-write-chunk",
-                ack_timeout,
-            )
-            .map_err(|error| {
-                logged("tf_chunk_failed", serde_json::json!({
-                    "index": index,
-                    "bytesSent": sent,
-                    "error": error.clone(),
-                }));
-                error
-            })?;
+            for attempt in 1..=4 {
+                match manager.appearance_tf_send_and_wait(
+                    "control/appearance-tf",
+                    &serde_json::json!({
+                        "action": "write-chunk",
+                        "transferId": transfer_id.as_str(),
+                        "index": index.to_string(),
+                    "data": encoded.as_str(),
+                    }),
+                    &transfer_id,
+                    "tf-write-chunk",
+                    ack_timeout,
+                ) {
+                    Ok(_) => break,
+                    Err(error) if attempt == 4 => {
+                        logged("tf_chunk_failed", serde_json::json!({
+                            "index": index,
+                            "bytesSent": sent,
+                            "error": error.clone(),
+                        }));
+                        return Err(error);
+                    }
+                    Err(error) => {
+                        logged("tf_chunk_retry", serde_json::json!({
+                            "index": index,
+                            "attempt": attempt,
+                            "bytesSent": sent,
+                        }));
+                        std::thread::sleep(std::time::Duration::from_millis(25));
+                    }
+                }
+            }
             sent += chunk.len();
             if index % 16 == 0 || sent == total {
                 let _ = emitter.emit(
@@ -5678,6 +5702,8 @@ fn is_allowed_button_config_action(action: &str) -> bool {
             | "session_next"
             | "session_previous"
             | "session_clear"
+            | "message_page_previous"
+            | "message_page_next"
             | "dsh_interrupt"
             | "miniapp_screen_tap"
             | "miniapp_screen_long_press"
@@ -5774,7 +5800,7 @@ fn set_p4_session_binding_blocking(
         let id = session.id.trim();
         let title = session.title.trim();
         let cwd = session.cwd.trim();
-        let content = session.content.trim();
+        let content = session.content.as_str();
         let state = session.state.trim().to_ascii_lowercase();
         if id.is_empty() || id.len() > 512 {
             return Err("设备会话 ID 无效".to_string());
@@ -5938,6 +5964,12 @@ fn set_p4_session_binding_blocking(
                 "sessions": device_sessions,
                 "agentId": &result.agent_id,
                 "activeSessionIds": active_session_ids,
+                "unreadOtherAgents": input.unread_other_agents.min(99),
+                "messageRevision": input.message_revision,
+                "messageChunkIndex": input.message_chunk_index,
+                "messageChunkCount": input.message_chunk_count.max(1),
+                "messageChunkTail": input.message_chunk_tail,
+                "messageTruncated": input.message_truncated,
                 "displayEnabled": input.display_enabled,
                 "notice": device_notice,
                 "desktopLocation": &result.desktop_location,
@@ -11497,10 +11529,11 @@ fn load_selected_agent_for_usb() -> Option<String> {
 
 fn usb_source_allowed_by_follow(
     source: &str,
-    _selected_agent: &Option<String>,
+    selected_agent: &Option<String>,
     enabled_agents: &HashSet<String>,
 ) -> bool {
-    enabled_agents.is_empty() || enabled_agents.contains(source)
+    (enabled_agents.is_empty() || enabled_agents.contains(source))
+        && selected_agent.as_deref().is_none_or(|selected| selected == source)
 }
 
 fn p4_session_agent_allowed_by_profile(agent_id: &str) -> bool {
@@ -11794,7 +11827,8 @@ fn replay_usb_active_state(usb_manager: &usb_serial::UsbSerialManager) -> Result
     }
     let followed_agent = load_selected_agent_for_usb();
     let board_device_id = usb_manager.status().board_device_id;
-    let cached = load_last_usb_active_state();
+    let cached = load_last_usb_active_state().filter(|(source, _)|
+        followed_agent.as_deref().is_none_or(|selected| selected == source));
     let same_source_non_speaking = cached
         .as_ref()
         .and_then(|(source, _)| pick_usb_bridge_state_for_source(source, true, &board_device_id));
@@ -14972,7 +15006,7 @@ mod tests {
             &selected,
             &enabled
         ));
-        assert!(usb_source_allowed_by_follow("codex", &selected, &enabled));
+        assert!(!usb_source_allowed_by_follow("codex", &selected, &enabled));
     }
 
     #[test]
@@ -15997,7 +16031,7 @@ mod tests {
     }
 
     #[test]
-    fn usb_source_allowed_by_follow_keeps_all_enabled_agents_visible() {
+    fn usb_source_allowed_by_follow_only_forwards_the_selected_agent() {
         let enabled = HashSet::from(["codex".to_string(), "claude-code".to_string()]);
         let selected = Some("claude-code".to_string());
 
@@ -16006,7 +16040,7 @@ mod tests {
             &selected,
             &enabled
         ));
-        assert!(usb_source_allowed_by_follow("codex", &selected, &enabled));
+        assert!(!usb_source_allowed_by_follow("codex", &selected, &enabled));
         assert!(!usb_source_allowed_by_follow("workbuddy", &selected, &enabled));
     }
 

@@ -58,6 +58,28 @@ pub(super) enum P4CachedPackActivation {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum P4AppearanceSource {
+    Builtin,
+    Flash(u32),
+    Tf,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct P4AppearanceInventory {
+    pub(super) active_source: Option<P4AppearanceSource>,
+    pub(super) active_pack_id: Option<String>,
+    pub(super) slots: Vec<P4AppearanceSlot>,
+    pub(super) tf_packs: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum P4CachedPackResolution {
+    FlashHit(u32),
+    TfHit,
+    NotFound,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum AppearanceSyncPlan {
     Full,
     AudioPatch(Vec<String>),
@@ -204,6 +226,119 @@ pub(super) fn parse_p4_appearance_slot_state(
         })
         .collect();
     Ok(P4AppearanceSlotState { active_slot, slots })
+}
+
+fn valid_p4_pack_id(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+pub(super) fn parse_p4_appearance_inventory(
+    payload: &Value,
+) -> Result<P4AppearanceInventory, String> {
+    let slots = payload
+        .get("slots")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "P4 appearance inventory does not contain slots".to_string())?
+        .iter()
+        .filter(|slot| slot.get("valid").and_then(Value::as_bool) == Some(true))
+        .filter_map(|slot| {
+            let slot_index = slot
+                .get("slot")
+                .and_then(Value::as_u64)
+                .and_then(|value| u32::try_from(value).ok())?;
+            let pack_id = slot
+                .get("packId")
+                .and_then(Value::as_str)
+                .filter(|value| valid_p4_pack_id(value))?;
+            Some(P4AppearanceSlot {
+                slot: slot_index,
+                pack_id: pack_id.to_string(),
+            })
+        })
+        .collect::<Vec<_>>();
+    let tf_packs: Vec<String> = payload
+        .get("tfPacks")
+        .and_then(Value::as_array)
+        .map(|packs| {
+            packs
+                .iter()
+                .filter(|pack| pack.get("complete").and_then(Value::as_bool) == Some(true))
+                .filter_map(|pack| pack.get("packId").and_then(Value::as_str))
+                .filter(|pack_id| valid_p4_pack_id(pack_id))
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let active_pack_id = payload
+        .get("activePackId")
+        .and_then(Value::as_str)
+        .filter(|value| valid_p4_pack_id(value))
+        .map(str::to_string);
+    let active_source = match payload.get("activeSource").and_then(Value::as_str) {
+        Some("builtin") => Some(P4AppearanceSource::Builtin),
+        Some("tf") => active_pack_id
+            .as_ref()
+            .filter(|pack_id| tf_packs.iter().any(|stored| stored == *pack_id))
+            .map(|_| P4AppearanceSource::Tf),
+        Some("flash") => payload
+            .get("activeSlot")
+            .and_then(Value::as_u64)
+            .and_then(|value| u32::try_from(value).ok())
+            .filter(|slot| {
+                active_pack_id.as_ref().is_some_and(|pack_id| {
+                    slots.iter().any(|entry| entry.slot == *slot && entry.pack_id == *pack_id)
+                })
+            })
+            .map(P4AppearanceSource::Flash),
+        _ => None,
+    };
+    Ok(P4AppearanceInventory {
+        active_source,
+        active_pack_id,
+        slots,
+        tf_packs,
+    })
+}
+
+pub(super) fn resolve_p4_cached_pack(
+    inventory: &P4AppearanceInventory,
+    pack_id: &str,
+) -> P4CachedPackResolution {
+    if !valid_p4_pack_id(pack_id) {
+        return P4CachedPackResolution::NotFound;
+    }
+    if let Some(slot) = inventory
+        .slots
+        .iter()
+        .find(|slot| slot.pack_id == pack_id)
+        .map(|slot| slot.slot)
+    {
+        return P4CachedPackResolution::FlashHit(slot);
+    }
+    if inventory.tf_packs.iter().any(|stored| stored == pack_id) {
+        return P4CachedPackResolution::TfHit;
+    }
+    P4CachedPackResolution::NotFound
+}
+
+/// `appearance/tf-list` is a physical-card inventory.  Accept a card entry
+/// only when both its raw image and the manifest required for activation are
+/// present; a bare `.RAW` file is deliberately a cache miss.
+pub(super) fn tf_listing_has_complete_p4_pack(listing: &Value, pack_id: &str) -> bool {
+    valid_p4_pack_id(pack_id)
+        && listing
+            .get("items")
+            .and_then(Value::as_array)
+            .is_some_and(|items| {
+                items.iter().any(|entry| {
+                    entry.get("packId").and_then(Value::as_str) == Some(pack_id)
+                        && entry.get("hasManifest").and_then(Value::as_bool) == Some(true)
+                        && entry.get("bytes").and_then(Value::as_u64).is_some_and(|bytes| bytes > 4096)
+                })
+            })
 }
 
 pub(super) fn p4_raw_transfer_fallback_slot(

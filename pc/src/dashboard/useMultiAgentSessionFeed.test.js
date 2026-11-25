@@ -19,6 +19,17 @@ function reduce(state, action) {
   });
 }
 
+test("other Agent activity remains unread until that Agent is explicitly followed", () => {
+  let state = reduce(MULTI_AGENT_SESSION_FEED_INITIAL_STATE, {
+    type: "apply_event", agentId: "workbuddy", followedAgentId: "codex",
+    value: { id: "reply", name: "Reply", state: "working", statusUpdatedAt: 200 }, nowMs: 200,
+  });
+  assert.equal(state.unreadAgents.workbuddy, true);
+  assert.equal(state.latestActivity, null);
+  state = reduce(state, { type: "mark_read", agentId: "workbuddy" });
+  assert.equal(state.unreadAgents.workbuddy, undefined);
+});
+
 test("a pushed Agent activity focuses its own project without dropping other Agent cards", () => {
   const codex = reduce(MULTI_AGENT_SESSION_FEED_INITIAL_STATE, {
     type: "replace_snapshot",

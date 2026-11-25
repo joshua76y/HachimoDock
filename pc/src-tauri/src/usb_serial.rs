@@ -108,15 +108,17 @@ pub(crate) use bubble_pixels::BubbleFrame;
 use appearance_transaction::{
     asset_checksum_hex, build_asset_file_commit_payload, build_p4_raw_image, compute_p4_pack_id,
     digest_appearance_assets, p4_pack_id_from_assets, p4_raw_transfer_fallback_slot, p4_builtin_slot,
-    parse_p4_appearance_slot_state,
+    parse_p4_appearance_slot_state, parse_p4_appearance_inventory, resolve_p4_cached_pack,
+    tf_listing_has_complete_p4_pack,
     plan_appearance_sync_from_digests,
     AppearanceAssetDigest, AppearanceAssetEntry, AppearanceFullSyncMode,
     AppearanceSyncPlan, AssetRemoteStat, P4AppearanceSlotState, P4CachedPackActivation,
+    P4CachedPackResolution, P4_RAW_APPEARANCE_SLOT,
 };
 pub use appearance_transaction::P4RawImage;
 #[cfg(test)]
 use appearance_transaction::{
-    P4AppearanceSlot, P4_BUILTIN_APPEARANCE_SLOT, P4_RAW_APPEARANCE_SLOT,
+    P4AppearanceSlot, P4_BUILTIN_APPEARANCE_SLOT,
     AppearanceAssetAckPhase, parse_missing_asset_ack_phase, should_retry_appearance_with_legacy_full_sync,
 };
 #[cfg(test)]
@@ -5148,15 +5150,39 @@ impl UsbSerialManager {
         transfer_id: &str,
         pack_id: &str,
     ) -> Result<P4CachedPackActivation, String> {
-        let state = self.query_p4_appearance_slots(transfer_id)?;
-        let Some(cached) = state.slots.iter().find(|slot| slot.pack_id == pack_id) else {
-            return Ok(P4CachedPackActivation::NotFound);
-        };
-        if state.active_slot == Some(cached.slot) {
+        let payload = serde_json::json!({ "transferId": transfer_id });
+        let ack = self.send_asset_command_and_wait_timeout(
+            "asset/slot-query", &payload, transfer_id, "slot-query", None, None, ASSET_STAT_TIMEOUT,
+        )?;
+        let state = parse_p4_appearance_slot_state(&ack)?;
+        let inventory = parse_p4_appearance_inventory(&ack).ok();
+        if matches!(
+            inventory.as_ref().map(|inventory| resolve_p4_cached_pack(inventory, pack_id)),
+            Some(P4CachedPackResolution::TfHit)
+        ) && inventory.as_ref().is_some_and(|inventory| {
+            inventory.active_source == Some(appearance_transaction::P4AppearanceSource::Tf)
+                && inventory.active_pack_id.as_deref() == Some(pack_id)
+        }) {
             return Ok(P4CachedPackActivation::AlreadyActive);
         }
-        self.activate_p4_appearance_slot(transfer_id, cached.slot, pack_id)?;
-        Ok(P4CachedPackActivation::Activated)
+        if let Some(cached) = state.slots.iter().find(|slot| slot.pack_id == pack_id) {
+            if state.active_slot == Some(cached.slot) {
+                return Ok(P4CachedPackActivation::AlreadyActive);
+            }
+            self.activate_p4_appearance_slot(transfer_id, cached.slot, pack_id)?;
+            return Ok(P4CachedPackActivation::Activated);
+        }
+        let listing = self.appearance_tf_list_wait(Duration::from_secs(3));
+        if listing
+            .as_ref()
+            .is_ok_and(|listing| tf_listing_has_complete_p4_pack(listing, pack_id))
+        {
+            // slot 1 is merely the firmware's raw-reader route.  The
+            // firmware now records this as activeSource=tf, never as flash.
+            self.activate_p4_appearance_slot(transfer_id, P4_RAW_APPEARANCE_SLOT, pack_id)?;
+            return Ok(P4CachedPackActivation::Activated);
+        }
+        Ok(P4CachedPackActivation::NotFound)
     }
 
     fn send_asset_patch_commit_checked(
@@ -5220,6 +5246,102 @@ impl UsbSerialManager {
             None,
             timeout,
         )
+    }
+
+    /// Store one prepared P4 appearance on the TF card, including the
+    /// side-car manifest needed to publish it safely on a later activation.
+    /// This is deliberately separate from the flash-slot transaction: a card
+    /// repair must never erase the currently visible flash appearance.
+    fn write_prepared_p4_appearance_to_tf<F>(
+        &self,
+        appearance_dir: &std::path::Path,
+        expected_pack_id: &str,
+        total_files: u32,
+        total_bytes: u64,
+        on_progress: &F,
+    ) -> Result<(), String>
+    where
+        F: Fn(u32, u32, u64, u64),
+    {
+        self.ensure_appearance_sync_not_cancelled(None)?;
+        let image = p4_raw_image_for_appearance(appearance_dir)?;
+        if image.pack_id != expected_pack_id {
+            return Err("P4 TF image pack identity changed before transfer".to_string());
+        }
+        if image.bytes.len() > u32::MAX as usize {
+            return Err("形象镜像超过 4 GiB，无法写入 TF 卡".to_string());
+        }
+        let manifest = prepared_manifest_text(appearance_dir)?;
+        let transfer_id = format!(
+            "p4-tf-repair-{}-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis(),
+            uuid::Uuid::new_v4().simple(),
+        );
+        let timeout = Duration::from_secs(30);
+        self.appearance_tf_send_and_wait(
+            "control/appearance-tf",
+            &serde_json::json!({
+                "action": "write-begin",
+                "transferId": transfer_id.as_str(),
+                "packId": image.pack_id.as_str(),
+                "bytes": image.bytes.len(),
+                "manifest": manifest,
+            }),
+            &transfer_id,
+            "tf-write-begin",
+            timeout,
+        )?;
+        let mut sent = 0usize;
+        for (index, chunk) in image.bytes.chunks(4096).enumerate() {
+            let encoded = base64::engine::general_purpose::STANDARD.encode(chunk);
+            for attempt in 1..=4 {
+                self.ensure_appearance_sync_not_cancelled(Some(&transfer_id))?;
+                match self.appearance_tf_send_and_wait(
+                    "control/appearance-tf",
+                    &serde_json::json!({
+                        "action": "write-chunk",
+                        "transferId": transfer_id.as_str(),
+                        "index": index.to_string(),
+                        "data": encoded.as_str(),
+                    }),
+                    &transfer_id,
+                    "tf-write-chunk",
+                    timeout,
+                ) {
+                    Ok(_) => break,
+                    Err(error) if attempt == 4 => return Err(error),
+                    Err(error) => {
+                        transfer_log::record("appearance", "tf_chunk_retry", serde_json::json!({
+                            "index": index,
+                            "attempt": attempt,
+                        }));
+                        std::thread::sleep(Duration::from_millis(25));
+                    }
+                }
+            }
+            sent += chunk.len();
+            // The image is a single TF payload. Report it against the original
+            // appearance totals so the follow UI remains coherent.
+            on_progress(0, total_files, sent as u64, total_bytes.max(sent as u64));
+        }
+        self.ensure_appearance_sync_not_cancelled(Some(&transfer_id))?;
+        self.appearance_tf_send_and_wait(
+            "control/appearance-tf",
+            &serde_json::json!({
+                "action": "write-commit",
+                "transferId": transfer_id.as_str(),
+                "bytes": image.bytes.len(),
+                "checksum": image.checksum.as_str(),
+            }),
+            &transfer_id,
+            "tf-write-commit",
+            timeout,
+        )?;
+        self.ensure_appearance_sync_not_cancelled(Some(&transfer_id))?;
+        Ok(())
     }
 
     /// Card inventory through the fire-and-forget `appearance/tf-list` event:
@@ -6158,8 +6280,7 @@ impl UsbSerialManager {
                         "slot": 1,
                         "packId": pack_id,
                     });
-                    if self
-                        .send_asset_command_and_wait_timeout(
+                    match self.send_asset_command_and_wait_timeout(
                             "asset/activate",
                             &tf_payload,
                             &tf_transfer_id,
@@ -6167,26 +6288,76 @@ impl UsbSerialManager {
                             None,
                             None,
                             P4_TF_CARD_PROBE_TIMEOUT,
-                        )
-                        .is_ok()
-                    {
-                        eprintln!(
-                            "[usb-p4-ota] activated pack_id={} from TF card without transfer",
-                            pack_id
-                        );
-                        transfer_log::record(
-                            "appearance",
-                            "tf_card_activated",
-                            serde_json::json!({"packId": pack_id}),
-                        );
-                        on_progress(0, total_files, 0, total_bytes);
-                        return Ok((0, 0, true));
+                        ) {
+                        Ok(_) => {
+                            eprintln!(
+                                "[usb-p4-ota] activated pack_id={} from TF card without transfer",
+                                pack_id
+                            );
+                            transfer_log::record(
+                                "appearance",
+                                "tf_card_activated",
+                                serde_json::json!({"packId": pack_id}),
+                            );
+                            on_progress(0, total_files, 0, total_bytes);
+                            return Ok((0, 0, true));
+                        }
+                        Err(error) if self.appearance_submitted() => return Err(error),
+                        Err(error) => {
+                            // A negative activation ACK proves no persistent
+                            // activation happened. Repair the card copy from
+                            // the selected local pack rather than falling back
+                            // to the capacity-limited flash slot.
+                            transfer_log::record(
+                                "appearance",
+                                "tf_card_probe_miss",
+                                serde_json::json!({"packId": pack_id, "errorKind": "device_rejected"}),
+                            );
+                            eprintln!(
+                                "[usb-p4-ota] TF activation rejected for pack_id={}; repairing card copy: {}",
+                                pack_id, error
+                            );
+                            stage("repairing_tf");
+                            self.write_prepared_p4_appearance_to_tf(
+                                appearance_dir,
+                                &pack_id,
+                                total_files,
+                                total_bytes,
+                                &on_progress,
+                            ).map_err(|write_error| format!(
+                                "TF 卡形象副本无法修复（未回退至 flash）：{write_error}"
+                            ))?;
+                            stage("activating_tf");
+                            let activate_id = format!(
+                                "p4-tf-activate-{}",
+                                std::time::SystemTime::now()
+                                    .duration_since(std::time::UNIX_EPOCH)
+                                    .unwrap_or_default()
+                                    .as_millis()
+                            );
+                            let activate_payload = serde_json::json!({
+                                "transferId": activate_id,
+                                "slot": 1,
+                                "packId": pack_id,
+                            });
+                            self.send_asset_command_and_wait_timeout(
+                                "asset/activate",
+                                &activate_payload,
+                                &activate_id,
+                                "activate",
+                                None,
+                                None,
+                                P4_TF_CARD_PROBE_TIMEOUT,
+                            )?;
+                            transfer_log::record(
+                                "appearance",
+                                "tf_card_repaired",
+                                serde_json::json!({"packId": pack_id}),
+                            );
+                            on_progress(total_files, total_files, total_bytes, total_bytes);
+                            return Ok((1, total_bytes, true));
+                        }
                     }
-                    transfer_log::record(
-                        "appearance",
-                        "tf_card_probe_miss",
-                        serde_json::json!({"packId": pack_id}),
-                    );
                 }
                 Err(error) if self.appearance_submitted()=>return Err(error),
                 Err(error) => {
@@ -6223,6 +6394,19 @@ impl UsbSerialManager {
             self.supports_p4_raw_asset_chunks(),
         );
         let use_raw_slot = use_raw_chunks && self.supports_p4_raw_appearance_slot();
+        // A P4 cache miss is never allowed to fall back to JSON/base64 over
+        // CH343 UART.  That legacy path can make zero write progress, retire
+        // the connection mid-request, and leave the follow UI waiting for an
+        // acknowledgement that cannot arrive.  Fail before begin/erase so a
+        // reconnect or firmware refresh is a safe, explicit retry.
+        if !use_raw_chunks || !use_raw_slot {
+            return Err(format!(
+                "P4 raw appearance transfer unavailable: rawChunks={} rawSlot={} port={}",
+                use_raw_chunks,
+                use_raw_slot,
+                transport_status.port_name,
+            ));
+        }
         if use_raw_slot {
             let capabilities = self.status().capabilities;
             let raw_capacity = capabilities
@@ -10390,6 +10574,66 @@ manager.activate_memory_test_connection();
                 },
             ]
         );
+    }
+
+    #[test]
+    fn p4_inventory_prefers_verified_flash_pack_over_tf() {
+        let pack = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let inventory = parse_p4_appearance_inventory(&serde_json::json!({
+            "activeSource": "tf",
+            "activePackId": pack,
+            "slots": [
+                {"slot": 0, "valid": true, "packId": pack}
+            ],
+            "tfPacks": [
+                {"packId": pack, "complete": true}
+            ]
+        })).unwrap();
+
+        assert_eq!(
+            resolve_p4_cached_pack(&inventory, pack),
+            P4CachedPackResolution::FlashHit(0)
+        );
+    }
+
+    #[test]
+    fn p4_inventory_rejects_unverified_active_tf_source() {
+        let active = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let other = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+        let inventory = parse_p4_appearance_inventory(&serde_json::json!({
+            "activeSource": "tf",
+            "activePackId": active,
+            "slots": [{"slot": 0, "valid": false}],
+            "tfPacks": [{"packId": other, "complete": true}]
+        })).unwrap();
+
+        assert_eq!(inventory.active_source, None);
+        assert_eq!(resolve_p4_cached_pack(&inventory, active), P4CachedPackResolution::NotFound);
+    }
+
+    #[test]
+    fn p4_inventory_ignores_invalid_flash_and_incomplete_tf_packs() {
+        let pack = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let inventory = parse_p4_appearance_inventory(&serde_json::json!({
+            "slots": [{"slot": 1, "valid": false, "packId": pack}],
+            "tfPacks": [{"packId": pack, "complete": false}]
+        })).unwrap();
+
+        assert_eq!(resolve_p4_cached_pack(&inventory, pack), P4CachedPackResolution::NotFound);
+    }
+
+    #[test]
+    fn p4_tf_cache_hit_skips_transfer() {
+        let pack = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let listing = serde_json::json!({
+            "items": [{"packId": pack, "bytes": 8192, "hasManifest": true}]
+        });
+
+        assert!(tf_listing_has_complete_p4_pack(&listing, pack));
+        assert!(!tf_listing_has_complete_p4_pack(
+            &serde_json::json!({"items": [{"packId": pack, "bytes": 8192, "hasManifest": false}]}),
+            pack
+        ));
     }
 
     #[test]

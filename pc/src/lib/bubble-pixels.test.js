@@ -30,14 +30,14 @@ test("rich wrapping measures bold ink before deciding line breaks", () => {
   assert.equal(lines[0].map(run=>run.text).join(""), "a...");
 });
 
-test("Canvas receives bold weights but the wire key still uses the original text", () => {
+test("Canvas uses regular weight for Markdown emphasis and retains the original wire key", () => {
   const drawn = [], context = { font:"", measureText(text) { return {width:text.length*10,actualBoundingBoxAscent:20,actualBoundingBoxDescent:3}; },
     clearRect(){}, fillText(text,x){drawn.push({text,x,font:this.font});},
     getImageData(){return {data:new Uint8ClampedArray(496*54*4)};} };
   const image = renderBubblePixels(4,"普通**加粗**",()=>({getContext:()=>context}));
   assert.equal(image.id,bubblePixelKey(4,"普通**加粗**"));
-  assert(drawn.some(run=>run.text==="加粗"&&run.font.startsWith("700 24px")));
-  assert(drawn.some(run=>run.text==="普通"&&run.font.startsWith("500 24px")));
+  assert(drawn.some(run=>run.text==="加粗"&&run.font.startsWith("400 24px")));
+  assert(drawn.some(run=>run.text==="普通"&&run.font.startsWith("400 24px")));
   assert(!drawn.some(run=>run.text.includes("**")));
 });
 
@@ -75,7 +75,7 @@ test("all displayed sessions and spoken subtitles get independent text requests"
   const requests = collectBubbleTexts("session/current", {sessionId:"a",sessions:[
     {id:"a",title:"当前会话",content:"正文😀"},{id:"b",title:"后台会话",state:"working"}]});
   assert(requests.some(r => r.style === 1 && r.text === "当前会话"));
-  assert(requests.some(r => r.style === 4 && r.text === "working"));
+  assert(requests.some(r => r.style === 2 && r.text === "working"));
   assert(collectBubbleTexts("ui/conversation", {role:"user",name:"小西",text:"你好"})
     .some(r => r.style === 1 && r.text === "你"));
   assert(collectBubbleTexts("audio/play_subtitle", {text:"当前播放字幕"})
@@ -83,7 +83,7 @@ test("all displayed sessions and spoken subtitles get independent text requests"
   assert.equal(BUBBLE_STYLES[2].lines, 2);
   const long = "字".repeat(160);
   const session = collectBubbleTexts("speech/text", {sessionId:"a",text:long});
-  assert(session.some(r=>r.style===4&&new TextEncoder().encode(r.text).length===381));
+  assert(session.some(r=>r.style===2&&new TextEncoder().encode(r.text).length===381));
 });
 
 const INSTANCE = 'a'.repeat(32), BOOT = '1234567890abcdef';
@@ -115,10 +115,10 @@ test('same-topic owners keep independent FIFO turns; newer content cancels the o
     f.emit(event('old'));await began;
     f.emit(event('other',{owner:'2'.repeat(16)}));
     for(let version=2;version<12;version++)f.emit(event('new',{version}));
-    release();await waitUntil(()=>sent.some(x=>x.text==='new'&&x.style===4));
-    assert(!sent.some(x=>x.text==='old'&&x.style===4));
+    release();await waitUntil(()=>sent.some(x=>x.text==='new'&&x.style===2));
+    assert(!sent.some(x=>x.text==='old'&&x.style===2));
     const other=sent.findIndex(x=>x.owner==='2'.repeat(16));
-    const body=sent.findIndex(x=>x.text==='new'&&x.style===4);
+    const body=sent.findIndex(x=>x.text==='new'&&x.style===2);
     assert(other>=0&&other<body,'a streaming owner must not starve another owner');
   } finally {release();f.stop();}
 });
@@ -136,8 +136,8 @@ test('same connection boot change and A-B-A cannot revive a retired inflight job
   let release,started;const began=new Promise(r=>started=r),old=new Promise(r=>release=r),sent=[];
   const f=await fixture({invoke:async(command,args)=>{if(command!=='usb_send_bubble_pixels')return;sent.push(args.frame);if(sent.length===1){started();await old;}}});
   try{f.emit(event('old'));await began;f.emit(event('B',{boot:'f'.repeat(16)}));f.emit(event('current',{version:2}));release();
-    await waitUntil(()=>sent.some(x=>x.text==='current'&&x.style===4));
-    assert(!sent.some(x=>x.text==='old'&&x.style===4));assert(!sent.some(x=>x.text==='B'));
+    await waitUntil(()=>sent.some(x=>x.text==='current'&&x.style===2));
+    assert(!sent.some(x=>x.text==='old'&&x.style===2));assert(!sent.some(x=>x.text==='B'));
   }finally{release();f.stop();}
 });
 
@@ -178,8 +178,8 @@ test('device missing revalidates an unchanged version without trusting a sent TT
   let clock=0;const f=await fixture({now:()=>clock});
   try{
     f.emit(event('stable'));await waitUntil(()=>f.sent.length===3);await new Promise(r=>setTimeout(r,2));
-    clock=1000;const need=event('stable');need.payload.need={style:4,id:bubblePixelKey(4,'stable'),page:0};
-    f.emit(need);await waitUntil(()=>f.sent.length===4);assert.equal(f.sent[3].style,4);assert.equal(f.sent[3].text,'stable');
+    clock=1000;const need=event('stable');need.payload.need={style:2,id:bubblePixelKey(2,'stable'),page:0};
+    f.emit(need);await waitUntil(()=>f.sent.length===4);assert.equal(f.sent[3].style,2);assert.equal(f.sent[3].text,'stable');
     assert.equal(f.sent[0].version,f.sent[3].version);
   }finally{f.stop();}
 });

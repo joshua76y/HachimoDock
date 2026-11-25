@@ -167,7 +167,9 @@ export function renderBubblePixels(style, text, createCanvas = () => document.cr
   const canvas = createCanvas(); canvas.width = spec.width; canvas.height = spec.height;
   const context = canvas.getContext("2d", { willReadFrequently: true });
   if (!context) throw Error("Canvas text rendering is unavailable");
-  const font = bold => `${bold ? 700 : 500} ${spec.px}px ${FONT_FAMILY}`;
+  // The small device bubble uses a consistent regular face even when the
+  // source contains Markdown emphasis; keep Markdown's text/structure only.
+  const font = () => `400 ${spec.px}px ${FONT_FAMILY}`;
   const measure = (value, bold) => { context.font = font(bold); return context.measureText(value).width; };
   context.textBaseline = "alphabetic";
   const lines = wrapBubbleRuns(parseBubbleMarkdown(text), measure,
@@ -211,7 +213,7 @@ export function collectBubbleTexts(topic, payload) {
     const text = clampBubbleText(value, limit);
     if (text) requests.set(bubblePixelKey(style, text), { style, text });
   };
-  const pair = (title, body, titleLimit = 127, bodyLimit = 511, bodyStyle = 4) => {
+  const pair = (title, body, titleLimit = 127, bodyLimit = 511, bodyStyle = 2) => {
     add(1, title, titleLimit); add(bodyStyle, body, bodyLimit);
   };
   const first = (...keys) => keys.map(key => payload?.[key]).find(value => typeof value === "string" && value);
@@ -231,7 +233,7 @@ export function collectBubbleTexts(topic, payload) {
   } else if (topic === "speech/text" || topic.startsWith("state/")) {
     const body = first("displayContent", "text", "message", "speech", "summary", "statusText");
     pair(first("displayTitle", "sessionName", "title", "agent") || "pet", body);
-    if (payload.sessionId) add(4, body, 383);
+    if (payload.sessionId) add(2, body, 383);
     add(3, body, 511);
   }
   return [...requests.values()];

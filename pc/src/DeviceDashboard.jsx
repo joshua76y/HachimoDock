@@ -141,6 +141,8 @@ export const BUTTON_FUNCTION_OPTIONS = [
   { id: "agent_next", label: "下一个 Agent", detail: "在本机检测到的 Agent 之间循环切换跟随目标（设备与 PC 同步切换）。" },
   { id: "agent_previous", label: "上一个 Agent", detail: "在本机检测到的 Agent 之间反向循环切换跟随目标。" },
   { id: "session_clear", label: "关闭消息提示", detail: "关闭宠物页当前消息提示，不停止 Agent、不影响录音；有新消息或新活动时会自动再次显示。" },
+  { id: "message_page_previous", label: "消息上一页", detail: "在宠物页阅读当前消息的上一页。" },
+  { id: "message_page_next", label: "消息下一页", detail: "在宠物页阅读当前消息的下一页。" },
   { id: "dsh_interrupt", label: "打断 DSH 当前任务", detail: "仅在跟随 DeepSeek Harness 时可用：取消当前正在执行的回合。" },
   { id: "component_center", label: "切换宠物/组件", detail: "切换宠物界面和组件列表；组件运行时请先返回。" },
   { id: "page_enter", label: "确认", detail: "发送语音输入的文字，或打开选中的组件；组件内按其玩法操作。" },
@@ -177,6 +179,8 @@ const P4_CUSTOM_ACTION_OPTIONS = [
   "agent_next",
   "agent_previous",
   "session_clear",
+  "message_page_previous",
+  "message_page_next",
   "dsh_interrupt",
   "component_center",
   "page_enter",
@@ -1120,19 +1124,16 @@ export default function DeviceDashboard({ active = true, binding, onUnbind, onOp
     () => [...(enabledAgents || [])].filter((agentId) => typeof agentId === "string" && agentId),
     [enabledAgents],
   );
-  const [deviceSessionAgentId, setDeviceSessionAgentId] = useState(selectedAgentId);
-  useEffect(() => {
-    setDeviceSessionAgentId(selectedAgentId);
-  }, [selectedAgentId]);
   const sessionFeed = useMultiAgentSessionFeed({
     agentIds: monitoredP4AgentIds,
+    followedAgentId: selectedAgentId,
     displayEnabled: true,
     dismissedSessions: dismissedP4Sessions,
   });
   const p4SessionSync = useP4SessionSync({
     enabled: isP4Runtime,
     boardDeviceId: p4TargetBoardDeviceId,
-    agentId: deviceSessionAgentId || selectedAgentId,
+    agentId: selectedAgentId,
     usbConnected: usb.connected,
     usbConnectionId: usb.connectionId,
     usbBootId: usb.bootId || usb.capabilities?.debugBootId || "",
@@ -1140,18 +1141,17 @@ export default function DeviceDashboard({ active = true, binding, onUnbind, onOp
     sessions: sessionFeed.sessions,
     routingSessions: sessionFeed.routingSessions,
     sessionsLoaded: sessionFeed.loaded,
+    unreadOtherAgents: Object.keys(sessionFeed.unreadAgents || {}).filter((id) => id !== selectedAgentId).length,
     dismissedSessions: dismissedP4Sessions,
     onDismissSessions: mergeDismissedP4Sessions,
-    onAgentChange: setDeviceSessionAgentId,
     formatSessionOption: formatVoiceSessionOption,
     push,
   });
   useEffect(() => {
     const activity = sessionFeed.latestActivity;
-    if (!activity?.agentId || !activity?.sessionId) return;
-    setDeviceSessionAgentId(activity.agentId);
+    if (!activity?.agentId || !activity?.sessionId || activity.agentId !== selectedAgentId) return;
     p4SessionSync.onSessionChange(activity.sessionId);
-  }, [p4SessionSync.onSessionChange, sessionFeed.latestActivity]);
+  }, [p4SessionSync.onSessionChange, sessionFeed.latestActivity, selectedAgentId]);
   const selectedAgentBusSessions = sessionFeed.sessions;
   const selectedAgentRoutingSessions = sessionFeed.routingSessions;
   const selectedAgentSessionsLoaded = sessionFeed.loaded;
