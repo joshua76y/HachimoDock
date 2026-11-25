@@ -72,37 +72,52 @@ int InfoNES_ReadRom(const char *pszFileName)
         ESP_LOGE(TAG, "open failed: %s", pszFileName);
         return -1;
     }
-    if (fseek(fp, 0, SEEK_END) != 0) { fclose(fp); return -1; }
-    long size = ftell(fp);
-    if (size <= 16 || size > 1024 * 1024) {
-        ESP_LOGE(TAG, "bad rom size %ld", size);
-        fclose(fp);
-        return -1;
-    }
-    rewind(fp);
 
-    BYTE *buf = (BYTE *)heap_caps_malloc((size_t)size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (!buf) {
-        ESP_LOGE(TAG, "rom alloc failed (%ld bytes)", size);
+    /* The header goes straight into NesHeader and ROM must point at PRG data
+     * only: mapper bank offsets are raw (ROM + 0x4000 ...), so leaving the
+     * 16-byte header in the buffer shifts every bank and the RESET vector
+     * reads garbage - the CPU then jumps off into the weeds at boot. */
+    if (fread(&NesHeader, sizeof(NesHeader), 1, fp) != 1) { fclose(fp); return -1; }
+    if (memcmp(NesHeader.byID, "NES\x1a", 4) != 0) {
+        ESP_LOGE(TAG, "not an iNES image: %s", pszFileName);
         fclose(fp);
         return -1;
     }
-    size_t got = fread(buf, 1, (size_t)size, fp);
-    fclose(fp);
-    if (got != (size_t)size) {
-        heap_caps_free(buf);
+
+    memset(SRAM, 0, SRAM_SIZE);
+
+    /* Trainer occupies 512 bytes between header and PRG. */
+    if (NesHeader.byInfo1 & 4)
+        fread(&SRAM[0x1000], 512, 1, fp);
+
+    size_t prg = (size_t)NesHeader.byRomSize * 0x4000u;
+    ROM = (BYTE *)heap_caps_malloc(prg, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!ROM) { fclose(fp); return -1; }
+    if (fread(ROM, 0x4000, NesHeader.byRomSize, fp) != (size_t)NesHeader.byRomSize) {
+        heap_caps_free(ROM); ROM = NULL;
+        fclose(fp);
         return -1;
     }
-    ROM = buf;
+
+    if (NesHeader.byVRomSize > 0) {
+        size_t chr = (size_t)NesHeader.byVRomSize * 0x2000u;
+        VROM = (BYTE *)heap_caps_malloc(chr, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (!VROM) { fclose(fp); return -1; }
+        if (fread(VROM, 0x2000, NesHeader.byVRomSize, fp) != (size_t)NesHeader.byVRomSize) {
+            heap_caps_free(VROM); VROM = NULL;
+            fclose(fp);
+            return -1;
+        }
+    }
+
+    fclose(fp);
     return 0;
 }
 
 void InfoNES_ReleaseRom(void)
 {
-    if (ROM) {
-        heap_caps_free(ROM);
-        ROM = NULL;
-    }
+    if (ROM) { heap_caps_free(ROM); ROM = NULL; }
+    if (VROM) { heap_caps_free(VROM); VROM = NULL; }
 }
 
 /* -------------------------------------------------------------- frame ---- */

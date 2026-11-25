@@ -517,9 +517,6 @@ static void nes_step_frame(void)
     if (step_us > s_perf_step_max_us) s_perf_step_max_us = step_us;
     s_perf_frames++;
 
-    /* Publish an RGB565 snapshot of the finished frame. Written into a buffer
-     * that no reader owns (triple buffering), so the renderer can blit without
-     * ever taking s_lock. */
     if (s_snap[0]) {
         int wr = (s_snap_latest < 0) ? 0 : (s_snap_latest + 1) % NES_SNAP_BUFS;
         memcpy(s_snap[wr], pet_infones_frame(), NES_SNAP_PIX * sizeof(uint16_t));
