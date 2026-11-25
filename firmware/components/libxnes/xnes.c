@@ -54,6 +54,16 @@ struct xnes_ctx_t * xnes_ctx_alloc(const void * buf, size_t len)
 	xnes_cpu_init(&ctx->cpu, ctx);
 	xnes_dma_init(&ctx->dma, ctx);
 	xnes_ppu_init(&ctx->ppu, ctx);
+	/* The two pixel planes are heap-allocated now; without them the PPU would
+	 * dereference NULL. Fail the whole allocation instead. */
+	if(!ctx->ppu.front_buf || !ctx->ppu.back_buf)
+	{
+		if(ctx->ppu.front_buf) xnes_free(ctx->ppu.front_buf);
+		if(ctx->ppu.back_buf) xnes_free(ctx->ppu.back_buf);
+		xnes_cartridge_free(ctx->cartridge);
+		xnes_free(ctx);
+		return NULL;
+	}
 	xnes_apu_init(&ctx->apu, ctx);
 	xnes_controller_init(&ctx->ctl, ctx);
 	xnes_memcpy(&ctx->palette[0], default_palette, sizeof(uint32_t) * 64);
@@ -67,6 +77,8 @@ void xnes_ctx_free(struct xnes_ctx_t * ctx)
 	{
 		if(ctx->cartridge)
 			xnes_cartridge_free(ctx->cartridge);
+		if(ctx->ppu.front_buf) xnes_free(ctx->ppu.front_buf);
+		if(ctx->ppu.back_buf) xnes_free(ctx->ppu.back_buf);
 		xnes_free(ctx);
 	}
 }
@@ -110,8 +122,35 @@ void xnes_set_palette(struct xnes_ctx_t * ctx, uint32_t * pal)
 		xnes_memcpy(&ctx->palette[0], pal, sizeof(uint32_t) * 64);
 }
 
+#ifdef XNES_PROFILE
+#include "esp_cpu.h"
+/* 0=cpu 1=ppu 2=apu 3=total, in CPU cycles. Sampling two rdcycle reads per
+ * emulated CPU cycle costs well under 0.2 ms per frame. */
+uint32_t g_xnes_prof_cycles[4];
+uint32_t g_xnes_ppu_prof[4];
+#endif
+
 static inline int xnes_step(struct xnes_ctx_t * ctx)
 {
+#ifdef XNES_PROFILE
+	uint32_t t_prev = esp_cpu_get_cycle_count();
+	int cycles = xnes_cpu_step(&ctx->cpu);
+	uint32_t t_now = esp_cpu_get_cycle_count();
+	g_xnes_prof_cycles[0] += t_now - t_prev;
+
+	for(int i = 0; i < cycles; i++)
+	{
+		xnes_ppu_step(&ctx->ppu);
+		xnes_ppu_step(&ctx->ppu);
+		xnes_ppu_step(&ctx->ppu);
+		uint32_t t_ppu = esp_cpu_get_cycle_count();
+		g_xnes_prof_cycles[1] += t_ppu - t_now;
+		xnes_apu_step(&ctx->apu);
+		t_now = esp_cpu_get_cycle_count();
+		g_xnes_prof_cycles[2] += t_now - t_ppu;
+	}
+	g_xnes_prof_cycles[3] += t_now - t_prev;
+#else
 	int cycles = xnes_cpu_step(&ctx->cpu);
 
 	for(int i = 0; i < cycles; i++)
@@ -121,6 +160,7 @@ static inline int xnes_step(struct xnes_ctx_t * ctx)
 		xnes_ppu_step(&ctx->ppu);
 		xnes_apu_step(&ctx->apu);
 	}
+#endif
 	return cycles;
 }
 

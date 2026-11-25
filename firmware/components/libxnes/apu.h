@@ -104,6 +104,15 @@ struct xnes_apu_t {
 	int audio_rate;
 	void * audio_data;
 	void (*audio_callback)(void * data, float v);
+
+	/* Prescaled dividers. The RISC-V core has no hardware divide, so the
+	 * original `cycles % (cpu_rate / 240)` form cost two library-grade 64-bit
+	 * modulo calls per emulated CPU cycle - nearly a quarter of frame time.
+	 * These are periods plus countdowns, so apu_step() only decrements. */
+	uint32_t frame_period_div;
+	uint32_t sample_period_div;
+	uint32_t frame_div;
+	uint32_t sample_div;
 };
 
 void xnes_apu_init(struct xnes_apu_t * apu, struct xnes_ctx_t * ctx);

@@ -1,0 +1,6 @@
+[mapping:libxnes_iram]
+archive: liblibxnes.a
+entries:
+    ppu (noflash)
+    apu (noflash)
+    xnes (noflash)

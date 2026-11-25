@@ -47,6 +47,7 @@
 #include "freertos/queue.h"
 #include "cJSON.h"
 #include "pet_p4_json_source.h"
+#include "pet_p4_nes.h"
 #include "mbedtls/base64.h"
 #include "bsp/display.h"
 #include "esp_app_desc.h"
@@ -4545,6 +4546,41 @@ bool pet_p4_handle_line_with_reply(
       cJSON_Delete(root);
       return false;
     }
+  } else if (strcmp(topic, "nes/debug") == 0) {
+    /* Remote harness for the NES page. Lets the bench console load a game and
+     * read frame pacing without touching the physical buttons, which is the
+     * only way to profile the emulator while it is running. */
+    const char *action = json_string(payload, "action");
+    bool ok = false;
+    const char *reason = "unknown_action";
+    if (strcmp(action, "open") == 0) {
+      unsigned index = (unsigned)json_u64(payload, "index", 0);
+      if (pet_p4_nes_open(index)) {
+        if (state) copy_text(state->screen_page, sizeof(state->screen_page), "nes");
+        ok = true;
+        reason = "ok";
+      } else {
+        reason = pet_p4_nes_diagnostics().last_error;
+      }
+    } else if (strcmp(action, "enter") == 0) {
+      ok = pet_p4_nes_enter();
+      if (ok && state) copy_text(state->screen_page, sizeof(state->screen_page), "nes");
+      reason = ok ? "ok" : pet_p4_nes_diagnostics().last_error;
+    } else if (strcmp(action, "close") == 0) {
+      pet_p4_nes_close();
+      if (state) copy_text(state->screen_page, sizeof(state->screen_page), "main");
+      ok = true;
+      reason = "ok";
+    } else if (strcmp(action, "diag") == 0) {
+      pet_nes_diag_t d = pet_p4_nes_diagnostics();
+      ESP_LOGI(TAG, "nes diag roms=%u opened=%d frames=%u name=%s err=%s",
+               d.rom_count, (int)d.opened, (unsigned)d.frames,
+               d.loaded_name ? d.loaded_name : "",
+               d.last_error ? d.last_error : "");
+      ok = true;
+      reason = "logged";
+    }
+    send_protocol_ack(send_line, ctx, topic, payload, ok, ok ? "ok" : "nes_debug_failed", reason);
   } else if (strcmp(topic, "control/screen-page") == 0) {
     const char *page = json_string(payload, "page");
     if (strcmp(page, "main") != 0

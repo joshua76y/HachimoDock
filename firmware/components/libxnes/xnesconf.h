@@ -20,6 +20,12 @@ extern "C" {
 #define xnes_free		free
 #endif
 
+/* Allocator for data touched per-pixel (CHR pattern tables). Ports can route
+ * this to the fastest memory available instead of bulk storage. */
+#ifndef xnes_malloc_hot
+#define xnes_malloc_hot(size)	xnes_malloc(size)
+#endif
+
 #ifndef xnes_memcpy
 #define xnes_memcpy		memcpy
 #endif

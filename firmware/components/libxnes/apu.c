@@ -601,11 +601,26 @@ static inline uint8_t read_status(struct xnes_apu_t * apu)
 	return val;
 }
 
+/* Recompute the two prescaled periods and restart their countdowns. */
+static void apu_reload_dividers(struct xnes_apu_t * apu)
+{
+	int rate = apu->ctx && apu->ctx->cartridge ? apu->ctx->cartridge->cpu_rate_adjusted : 0;
+	if(rate <= 0)
+		rate = 1789773;
+	int frame = rate / 240;
+	int sample = rate / (apu->audio_rate > 0 ? apu->audio_rate : 48000);
+	apu->frame_period_div = (uint32_t)(frame > 0 ? frame : 1);
+	apu->sample_period_div = (uint32_t)(sample > 0 ? sample : 1);
+	apu->frame_div = apu->frame_period_div;
+	apu->sample_div = apu->sample_period_div;
+}
+
 void xnes_apu_init(struct xnes_apu_t * apu, struct xnes_ctx_t * ctx)
 {
 	apu->ctx = ctx;
 	xnes_apu_reset(apu);
 	xnes_apu_set_audio_callback(apu, NULL, NULL, 48000);
+	apu_reload_dividers(apu);
 }
 
 void xnes_apu_reset(struct xnes_apu_t * apu)
@@ -620,6 +635,8 @@ void xnes_apu_reset(struct xnes_apu_t * apu)
 	apu->pulse2.channel = 2;
 	apu->noise.shift_register = 1;
 	apu->cycles = 0;
+	apu->frame_div = apu->frame_period_div ? apu->frame_period_div : 1;
+	apu->sample_div = apu->sample_period_div ? apu->sample_period_div : 1;
 	apu->frame_period = 4;
 	apu->frame_value = 0;
 	apu->frame_irq = 0;
@@ -635,6 +652,7 @@ void xnes_apu_set_audio_callback(struct xnes_apu_t * apu, void * data, void (*cb
 		filter_high_pass(&apu->filter[0], apu->audio_rate, 90);
 		filter_high_pass(&apu->filter[1], apu->audio_rate, 440);
 		filter_low_pass(&apu->filter[2], apu->audio_rate, 14000);
+		apu_reload_dividers(apu);
 	}
 }
 
@@ -642,10 +660,16 @@ void xnes_apu_step(struct xnes_apu_t * apu)
 {
 	apu->cycles++;
 	step_timer(apu);
-	if((apu->cycles % (apu->ctx->cartridge->cpu_rate_adjusted / 240)) == 0)
+	if(--apu->frame_div == 0)
+	{
+		apu->frame_div = apu->frame_period_div;
 		step_frame_counter(apu);
-	if((apu->cycles % (apu->ctx->cartridge->cpu_rate_adjusted / apu->audio_rate)) == 0)
+	}
+	if(--apu->sample_div == 0)
+	{
+		apu->sample_div = apu->sample_period_div;
 		send_sample(apu);
+	}
 }
 
 uint8_t xnes_apu_read_register(struct xnes_apu_t * apu, uint16_t addr)

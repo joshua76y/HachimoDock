@@ -534,8 +534,17 @@ static void ppu_tick(struct xnes_ppu_t * ppu)
 	}
 }
 
+#ifdef XNES_PROFILE
+extern uint32_t g_xnes_ppu_prof[4];
+#include "esp_cpu.h"
+#endif
+
 static void ppu_step(struct xnes_ppu_t * ppu)
 {
+#ifdef XNES_PROFILE
+	uint32_t prof_t = esp_cpu_get_cycle_count();
+	uint32_t prof_t2;
+#endif
 	ppu_tick(ppu);
 
 	uint8_t rendering_enabled = (ppu->flag_show_background != 0 || ppu->flag_show_sprites != 0);
@@ -548,8 +557,18 @@ static void ppu_step(struct xnes_ppu_t * ppu)
 
 	if(rendering_enabled)
 	{
+#ifdef XNES_PROFILE
+		prof_t2 = esp_cpu_get_cycle_count();
+		g_xnes_ppu_prof[0] += prof_t2 - prof_t;
+		prof_t = prof_t2;
+#endif
 		if(visible_line && visible_cycle)
 			ppu_render_pixel(ppu);
+#ifdef XNES_PROFILE
+		prof_t2 = esp_cpu_get_cycle_count();
+		g_xnes_ppu_prof[1] += prof_t2 - prof_t;
+		prof_t = prof_t2;
+#endif
 		if(render_line && fetch_cycle)
 		{
 			ppu->tile_data <<= 4;
@@ -606,13 +625,25 @@ static void ppu_step(struct xnes_ppu_t * ppu)
 		ppu->flag_sprite_zero_hit = 0;
 		ppu->flag_sprite_overflow = 0;
 	}
+#ifdef XNES_PROFILE
+	g_xnes_ppu_prof[2] += esp_cpu_get_cycle_count() - prof_t;
+#endif
 }
 
 void xnes_ppu_init(struct xnes_ppu_t * ppu, struct xnes_ctx_t * ctx)
 {
 	ppu->ctx = ctx;
-	ppu->front = &ppu->front_buf[0];
-	ppu->back = &ppu->back_buf[0];
+	/* Two 61440-byte planes, allocated on their own so the context struct
+	 * stays small and hot. Written sequentially per scanline, which is
+	 * cache-friendly even when the allocator places them in PSRAM. */
+	ppu->front_buf = (uint8_t *)xnes_malloc(256 * 240);
+	ppu->back_buf = (uint8_t *)xnes_malloc(256 * 240);
+	if(ppu->front_buf)
+		xnes_memset(ppu->front_buf, 0, 256 * 240);
+	if(ppu->back_buf)
+		xnes_memset(ppu->back_buf, 0, 256 * 240);
+	ppu->front = ppu->front_buf;
+	ppu->back = ppu->back_buf;
 	xnes_ppu_reset(ppu);
 }
 
@@ -629,7 +660,8 @@ void xnes_ppu_reset(struct xnes_ppu_t * ppu)
 void xnes_ppu_step(struct xnes_ppu_t * ppu)
 {
 	ppu_step(ppu);
-	xnes_cartridge_mapper_ppu_step(ppu->ctx);
+	if(ppu->ctx->mapper_ppu_active)
+		xnes_cartridge_mapper_ppu_step(ppu->ctx);
 }
 
 uint8_t xnes_ppu_read_register(struct xnes_ppu_t * ppu, uint16_t addr)

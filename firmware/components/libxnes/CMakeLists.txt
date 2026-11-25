@@ -30,6 +30,7 @@ idf_component_register(
         "port/pet_nes_psram.c"
     INCLUDE_DIRS "."
     PRIV_REQUIRES heap
+    LDFRAGMENTS "linker.lf"
 )
 
 # Route all libxnes heap traffic to PSRAM (external SPIRAM) with an internal-RAM
@@ -37,6 +38,8 @@ idf_component_register(
 target_compile_definitions(${COMPONENT_LIB} PRIVATE
     "xnes_malloc(size)=pet_nes_psram_malloc(size)"
     "xnes_free(ptr)=pet_nes_psram_free(ptr)"
+    "xnes_malloc_hot(size)=pet_nes_hot_malloc(size)"
+    "XNES_PROFILE=1"
 )
 # Force-inject the allocator prototypes so the macro-expanded calls in vendored
 # sources always have a declaration in scope, without touching upstream files.

@@ -21,6 +21,11 @@ struct xnes_ctx_t {
 	struct xnes_controller_t ctl;
 	struct xnes_cartridge_t * cartridge;
 	uint32_t palette[64];
+
+	/* Cached from cartridge->mapper.ppu_step. The cartridge struct lives in
+	 * PSRAM and is dereferenced once per PPU dot, so the pointer chase showed
+	 * up as ~20% of frame time for mappers that do not even tick on PPU dots. */
+	char mapper_ppu_active;
 };
 
 struct xnes_ctx_t * xnes_ctx_alloc(const void * buf, size_t len);

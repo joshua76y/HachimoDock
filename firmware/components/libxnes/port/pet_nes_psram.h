@@ -10,6 +10,9 @@ extern "C" {
 void *pet_nes_psram_malloc(size_t size);
 void pet_nes_psram_free(void *ptr);
 
+/* Hot blocks (CHR pattern tables): prefer internal RAM, PSRAM as fallback. */
+void *pet_nes_hot_malloc(size_t size);
+
 #ifdef __cplusplus
 }
 #endif

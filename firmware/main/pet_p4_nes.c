@@ -19,6 +19,8 @@
 
 #include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "esp_cpu.h"
+#include "esp_memory_utils.h"
 #include "esp_timer.h"
 #include "esp_vfs_fat.h"
 #include "freertos/FreeRTOS.h"
@@ -31,6 +33,14 @@
 #include <sys/stat.h>
 
 static const char *TAG = "pet_nes";
+
+/* Filled by the vendored core when built with XNES_PROFILE. */
+extern uint32_t g_xnes_prof_cycles[4];
+extern uint32_t g_xnes_ppu_prof[4];
+
+/* Filled by the vendored core when built with XNES_PROFILE. */
+extern uint32_t g_xnes_prof_cycles[4];
+extern uint32_t g_xnes_ppu_prof[4];
 
 #define PET_NES_ROM_DIR   "/sdcard/hachimo/NES"
 #define PET_NES_MAX_ROMS  64
@@ -60,6 +70,36 @@ typedef enum { NES_MODE_IDLE = 0, NES_MODE_PICKER, NES_MODE_PLAY } nes_mode_t;
 static nes_mode_t s_mode;
 static unsigned s_picker_cursor;
 #define NES_PICKER_PAGE_SIZE 10   /* one column, 10 rows per page */
+
+/* ---------------------- lock-free frame handoff --------------------------
+ * The renderer must never hold the emulator lock: a 640x480 blit plus panel
+ * rotation takes tens of ms, and the 60 Hz stepping task would be blocked for
+ * that whole time (that was the reason games crawled even after the stepper
+ * moved into its own task). Instead the stepper converts the finished NES
+ * frame into an RGB565 snapshot and publishes it through a triple buffer; the
+ * renderer only reads the newest published snapshot and never touches ctx. */
+#define NES_SNAP_W   256
+#define NES_SNAP_H   240
+#define NES_SNAP_PIX (NES_SNAP_W * NES_SNAP_H)
+#define NES_SNAP_BUFS 3
+
+static uint16_t *s_snap[NES_SNAP_BUFS];   /* PSRAM: 120 KiB each */
+static uint16_t s_pal565[64];             /* RGB888 palette -> RGB565 LUT */
+static volatile int s_snap_latest = -1;   /* index of newest ready snapshot */
+static volatile unsigned s_snap_seq;      /* publish counter (diagnostics) */
+static bool s_need_clear = true;          /* full-screen clear pending */
+
+/* Performance counters, printed every 2 s while playing. */
+static uint32_t s_perf_frames;        /* emulated frames in this window */
+static uint64_t s_perf_step_us;       /* sum of xnes_step_frame() time */
+static uint64_t s_perf_step_cycles;   /* CPU cycles burned inside step */
+static uint32_t s_perf_step_max_us;
+static uint32_t s_perf_conv_us;       /* sum of snapshot conversion time */
+static uint32_t s_perf_conv_max_us;
+static uint64_t s_perf_window_us;
+static volatile uint32_t s_perf_draw_us;      /* last full draw cost */
+static volatile uint32_t s_perf_draw_max_us;
+static volatile uint32_t s_perf_draw_count;
 
 /* The emulator must be stepped at a steady 60 Hz independent of the main
  * loop, whose H.264/pet rendering can block for hundreds of ms. Driving
@@ -402,6 +442,40 @@ bool pet_p4_nes_open(unsigned index)
         heap_caps_free(s_rom_buf); s_rom_buf = NULL; lock_give(); return false;
     }
     xnes_reset(s_ctx);
+    /* Build the RGB565 palette LUT once: the stepper converts a whole NES
+     * frame with a single lookup per pixel instead of per-pixel float math. */
+    for (unsigned i = 0; i < 64; i++) s_pal565[i] = rgb888_to_rgb565(s_ctx->palette[i]);
+    /* Triple-buffer snapshots (PSRAM); allocated lazily and kept across games
+     * so ROM switching does not fragment the heap. */
+    if (!s_snap[0]) {
+        for (int i = 0; i < NES_SNAP_BUFS; i++) {
+            s_snap[i] = (uint16_t *)heap_caps_malloc(NES_SNAP_PIX * sizeof(uint16_t),
+                                                    MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+            if (!s_snap[i]) break;
+        }
+        if (!s_snap[NES_SNAP_BUFS - 1]) {
+            snprintf(s_last_error, sizeof(s_last_error), "snapshot buffers not allocated");
+            xnes_ctx_free(s_ctx); s_ctx = NULL;
+            heap_caps_free(s_rom_buf); s_rom_buf = NULL;
+            lock_give(); return false;
+        }
+        for (int i = 0; i < NES_SNAP_BUFS; i++) {
+            memset(s_snap[i], 0, NES_SNAP_PIX * sizeof(uint16_t));
+        }
+    }
+    s_snap_latest = 0;
+    s_snap_seq = 0;
+    s_need_clear = true;
+    s_perf_frames = 0;
+    s_perf_step_us = 0;
+    s_perf_step_cycles = 0;
+    s_perf_step_max_us = 0;
+    s_perf_conv_us = 0;
+    s_perf_conv_max_us = 0;
+    s_perf_window_us = (uint64_t)esp_timer_get_time();
+    s_perf_draw_us = 0;
+    s_perf_draw_max_us = 0;
+    s_perf_draw_count = 0;
     /* Audio: libxnes emits one float sample per callback at the requested rate.
      * We collect them in a PSRAM ring (see nes_audio_cb) and drain to the
      * existing I2S/ES8311 path from pet_p4_nes_tick(). */
@@ -418,6 +492,15 @@ bool pet_p4_nes_open(unsigned index)
     s_active = true;
 
     ESP_LOGI(TAG, "started %s (%u bytes)", s_loaded_name, (unsigned)got);
+    ESP_LOGI(TAG,
+             "placement ctx=%s (%uB) front=%s back=%s chr=%s | free internal=%uK psram=%uK",
+             esp_ptr_internal(s_ctx) ? "IRAM" : "PSRAM",
+             (unsigned)sizeof(struct xnes_ctx_t),
+             s_ctx->ppu.front_buf && esp_ptr_internal(s_ctx->ppu.front_buf) ? "IRAM" : "PSRAM",
+             s_ctx->ppu.back_buf && esp_ptr_internal(s_ctx->ppu.back_buf) ? "IRAM" : "PSRAM",
+             (s_ctx->cartridge && s_ctx->cartridge->chr_rom && esp_ptr_internal(s_ctx->cartridge->chr_rom)) ? "IRAM" : "PSRAM",
+             (unsigned)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) / 1024),
+             (unsigned)(heap_caps_get_free_size(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) / 1024));
     lock_give();
 
     /* Start the steady-cadence emulation task once. */
@@ -446,13 +529,48 @@ static void nes_step_frame(void)
     }
 
     xnes_controller_joystick_p1(&s_ctx->ctl, effective, ~effective & 0xFFu);
+
+    int64_t t0 = esp_timer_get_time();
+    uint32_t cycle0 = (uint32_t)esp_cpu_get_cycle_count();
     xnes_step_frame(s_ctx);
+    uint32_t cycle1 = (uint32_t)esp_cpu_get_cycle_count();
+    int64_t t1 = esp_timer_get_time();
     s_frame_index++;
 
-    /* Drain one 20 ms audio frame (320 samples @16 kHz) to the I2S stream.
-     * Open a dedicated session lazily; if another consumer owns the stream
-     * (conversation/music) we wait, dropping oldest samples to bound latency. */
-    const unsigned need = (unsigned)(PET_P4_AUDIO_SAMPLE_RATE / 50); /* 320 */
+    uint32_t step_us = (uint32_t)(t1 - t0);
+    /* Cycles actually burned vs. wall time tells apart "the core is slow" from
+     * "the core is being preempted": at 400 MHz the two should match. */
+    uint32_t step_cycles = cycle1 - cycle0;
+    s_perf_step_us += step_us;
+    s_perf_step_cycles += step_cycles;
+    if (step_us > s_perf_step_max_us) s_perf_step_max_us = step_us;
+    s_perf_frames++;
+
+    /* Publish an RGB565 snapshot of the finished frame. Written into a buffer
+     * that no reader owns (triple buffering), so the renderer can blit without
+     * ever taking s_lock. */
+    if (s_snap[0]) {
+        int wr = (s_snap_latest < 0) ? 0 : (s_snap_latest + 1) % NES_SNAP_BUFS;
+        const uint8_t *src = s_ctx->ppu.front;
+        uint16_t *dst = s_snap[wr];
+        for (int i = 0; i < NES_SNAP_PIX; i++) dst[i] = s_pal565[src[i] & 0x3Fu];
+        int64_t t2 = esp_timer_get_time();
+        uint32_t conv_us = (uint32_t)(t2 - t1);
+        s_perf_conv_us += conv_us;
+        if (conv_us > s_perf_conv_max_us) s_perf_conv_max_us = conv_us;
+        s_snap_latest = wr;
+        s_snap_seq++;
+    }
+
+    /* Drain exactly as many samples as one emulated frame produced, not a
+     * fixed 20 ms chunk: at 59.94 fps that is ~266.7 samples, and pushing a
+     * fixed 320 made audio burst/starve every few frames. */
+    static unsigned audio_frac;   /* 1/256 sample accumulator */
+    audio_frac += (unsigned)((PET_P4_AUDIO_SAMPLE_RATE * 256u) / 60u);
+    unsigned need = audio_frac >> 8;
+    audio_frac &= 0xFFu;
+    if (need == 0) return;
+
     unsigned avail = (s_audio_wr + NES_AUDIO_RING_FRAMES - s_audio_rd) % NES_AUDIO_RING_FRAMES;
     if (avail < need) return;
 
@@ -470,6 +588,7 @@ static void nes_step_frame(void)
     }
 
     static int16_t chunk[PET_P4_AUDIO_SAMPLE_RATE / 50]; /* 640 B, internal static */
+    if (need > sizeof(chunk) / sizeof(chunk[0])) need = sizeof(chunk) / sizeof(chunk[0]);
     for (unsigned i = 0; i < need; i++) {
         chunk[i] = s_audio_ring[s_audio_rd];
         s_audio_rd = (s_audio_rd + 1) % NES_AUDIO_RING_FRAMES;
@@ -477,26 +596,96 @@ static void nes_step_frame(void)
     pet_p4_audio_stream_push((const uint8_t *)chunk, need * sizeof(int16_t));
 }
 
+/* Emit a compact performance line every 2 s. This is the only honest way to
+ * tell whether a slow game is limited by emulation, snapshot conversion or the
+ * UI blit; guessing at it already cost one wasted firmware round. */
+static void nes_perf_log(void)
+{
+    int64_t now = esp_timer_get_time();
+    if (!s_perf_window_us) { s_perf_window_us = (uint64_t)now; return; }
+    uint64_t elapsed = (uint64_t)(now - (int64_t)s_perf_window_us);
+    if (elapsed < 2000000ULL) return;
+    uint32_t n = s_perf_frames;
+    if (n) {
+        uint32_t xnes_total = g_xnes_prof_cycles[3] ? g_xnes_prof_cycles[3] : 1;
+        ESP_LOGI(TAG, "split cpu=%u%% ppu=%u%% apu=%u%% (Mcyc c=%u p=%u a=%u)",
+                 (unsigned)((uint64_t)g_xnes_prof_cycles[0] * 100ULL / xnes_total),
+                 (unsigned)((uint64_t)g_xnes_prof_cycles[1] * 100ULL / xnes_total),
+                 (unsigned)((uint64_t)g_xnes_prof_cycles[2] * 100ULL / xnes_total),
+                 (unsigned)(g_xnes_prof_cycles[0] / 1000000U),
+                 (unsigned)(g_xnes_prof_cycles[1] / 1000000U),
+                 (unsigned)(g_xnes_prof_cycles[2] / 1000000U));
+        {
+            uint32_t pt = g_xnes_ppu_prof[0] + g_xnes_ppu_prof[1] + g_xnes_ppu_prof[2];
+            if (!pt) pt = 1;
+            ESP_LOGI(TAG, "ppu split tick=%u%% pixel=%u%% fetch=%u%% (Mcyc t=%u px=%u f=%u)",
+                     (unsigned)((uint64_t)g_xnes_ppu_prof[0] * 100ULL / pt),
+                     (unsigned)((uint64_t)g_xnes_ppu_prof[1] * 100ULL / pt),
+                     (unsigned)((uint64_t)g_xnes_ppu_prof[2] * 100ULL / pt),
+                     (unsigned)(g_xnes_ppu_prof[0] / 1000000U),
+                     (unsigned)(g_xnes_ppu_prof[1] / 1000000U),
+                     (unsigned)(g_xnes_ppu_prof[2] / 1000000U));
+            memset(g_xnes_ppu_prof, 0, sizeof(g_xnes_ppu_prof));
+        }
+        memset(g_xnes_prof_cycles, 0, sizeof(g_xnes_prof_cycles));
+        ESP_LOGI(TAG,
+                 "perf %.1f fps | step avg %.2f ms max %.2f (%u Mcyc/frame, %u MHz eff) | conv avg %.2f ms | draw avg %.1f ms (%u)",
+                 (double)n * 1000000.0 / (double)elapsed,
+                 (double)s_perf_step_us / (double)n / 1000.0,
+                 (double)s_perf_step_max_us / 1000.0,
+                 (unsigned)(s_perf_step_cycles / (uint64_t)n / 1000000ULL),
+                 (unsigned)((double)s_perf_step_cycles / ((double)s_perf_step_us > 0.0 ? (double)s_perf_step_us : 1.0)),
+                 (double)s_perf_conv_us / (double)n / 1000.0,
+                 s_perf_draw_count ? (double)s_perf_draw_us / (double)s_perf_draw_count / 1000.0 : 0.0,
+                 s_perf_draw_count);
+    } else {
+        ESP_LOGW(TAG, "perf: no frames emulated in last %u ms (stalled)",
+                 (unsigned)(elapsed / 1000ULL));
+    }
+    s_perf_frames = 0;
+    s_perf_step_us = 0;
+    s_perf_step_cycles = 0;
+    s_perf_step_max_us = 0;
+    s_perf_conv_us = 0;
+    s_perf_conv_max_us = 0;
+    s_perf_draw_us = 0;
+    s_perf_draw_max_us = 0;
+    s_perf_draw_count = 0;
+    s_perf_window_us = (uint64_t)now;
+}
+
 /* Dedicated 60 Hz emulation task. The main loop's pet render can block for
  * hundreds of ms; stepping frames there starves the emulator and APU. This
- * task advances frames at a steady cadence regardless of UI rendering. */
+ * task advances frames on an absolute deadline so there is no drift, and it
+ * holds s_lock only for the duration of one step (never across rendering). */
 static void nes_emulation_task(void *arg)
 {
     (void)arg;
-    uint64_t last_us = 0;
+    const int64_t frame_us = 16667;   /* NTSC 59.94 Hz */
+    int64_t next_us = 0;
     while (1) {
-        uint64_t now_us = (uint64_t)esp_timer_get_time();
-        lock_take();
-        if (s_mode == NES_MODE_PLAY && s_ctx) {
-            if (!last_us || now_us - last_us >= 16667ULL) {
-                last_us = now_us;
-                nes_step_frame();
-            }
-        } else {
-            last_us = 0;
+        int64_t now = esp_timer_get_time();
+        if (s_mode != NES_MODE_PLAY || !s_ctx) {
+            next_us = 0;
+            vTaskDelay(pdMS_TO_TICKS(20));
+            continue;
         }
-        lock_give();
-        vTaskDelay(pdMS_TO_TICKS(2));
+        if (!next_us || next_us < now - frame_us) next_us = now;
+        if (now >= next_us) {
+            lock_take();
+            nes_step_frame();
+            lock_give();
+            next_us += frame_us;
+            /* Fell behind by a whole frame (load spike): resync rather than
+             * sprinting to catch up, which would garble audio and inputs. */
+            int64_t after = esp_timer_get_time();
+            if (next_us < after) next_us = after + frame_us;
+            nes_perf_log();
+        }
+        int64_t wait = next_us - esp_timer_get_time();
+        if (wait >= 1000) {
+            vTaskDelay((TickType_t)((wait + 999) / 1000));
+        }
     }
 }
 
@@ -566,8 +755,13 @@ bool pet_p4_nes_draw(uint16_t *fb, int fb_width, int fb_height)
         return true;
     }
 
-    lock_take();
-    if (!s_ctx) { lock_give(); return false; }
+    /* Play mode: blit the newest published snapshot. No emulator lock is taken
+     * here on purpose - a 640x480 scale + panel rotation costs tens of ms and
+     * must never stall the 60 Hz stepper. */
+    int rd = s_snap_latest;
+    if (!s_snap[0] || rd < 0) return false;
+
+    int64_t draw_t0 = esp_timer_get_time();
 
     /* 256x240 -> 2x = 512x480, centred horizontally in the 640x480 buffer. */
     const int src_w = 256, src_h = 240;
@@ -584,28 +778,38 @@ bool pet_p4_nes_draw(uint16_t *fb, int fb_width, int fb_height)
     if (ox < 0) ox = 0;
     if (oy < 0) oy = 0;
 
-    /* Clear side bars once per frame. */
-    for (int y = 0; y < fb_height; y++) {
-        uint16_t *row = fb + (size_t)y * fb_width;
-        for (int x = 0; x < fb_width; x++) row[x] = 0x0000u;
+    /* Clear the letterbox bars only when the page is (re)entered; the game
+     * area itself is rewritten every frame, so a per-frame full clear of
+     * 614 KiB was pure waste. */
+    if (s_need_clear) {
+        for (int y = 0; y < fb_height; y++) {
+            uint16_t *row = fb + (size_t)y * fb_width;
+            for (int x = 0; x < fb_width; x++) row[x] = 0x0000u;
+        }
+        s_need_clear = false;
     }
 
+    const uint16_t *src = s_snap[rd];
     for (int y = 0; y < src_h; y++) {
+        const uint16_t *s = src + (size_t)y * src_w;
         uint16_t *dst0 = fb + (size_t)(oy + y * scale) * fb_width + ox;
-        uint16_t *dst1 = (scale == 2 && oy + y * 2 + 1 < fb_height)
-                       ? fb + (size_t)(oy + y * 2 + 1) * fb_width + ox : NULL;
-        for (int x = 0; x < src_w; x++) {
-            uint16_t c = rgb888_to_rgb565(xnes_get_pixel(s_ctx, x, y));
-            if (scale == 1) {
-                dst0[x] = c;
-            } else {
+        uint16_t *dst1 = (scale == 2 && oy + y * 2 + 1 < fb_height) ? dst0 + fb_width : NULL;
+        if (scale == 1) {
+            for (int x = 0; x < src_w; x++) dst0[x] = s[x];
+        } else {
+            for (int x = 0; x < src_w; x++) {
+                uint16_t c = s[x];
                 dst0[x * 2] = c;
                 dst0[x * 2 + 1] = c;
                 if (dst1) { dst1[x * 2] = c; dst1[x * 2 + 1] = c; }
             }
         }
     }
-    lock_give();
+
+    uint32_t draw_us = (uint32_t)(esp_timer_get_time() - draw_t0);
+    s_perf_draw_us += draw_us;
+    if (draw_us > s_perf_draw_max_us) s_perf_draw_max_us = draw_us;
+    s_perf_draw_count++;
     return true;
 }
 

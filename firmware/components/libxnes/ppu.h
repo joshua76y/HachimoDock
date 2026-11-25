@@ -20,8 +20,12 @@ struct xnes_ppu_t {
 	uint8_t name_table_data[2048];
 	uint8_t oam_data[256];
 	uint8_t oam_address;
-	uint8_t front_buf[256 * 240];
-	uint8_t back_buf[256 * 240];
+	/* Pixel planes are allocated separately (see xnes_ppu_init) instead of
+	 * being embedded in the context: keeping them out of the struct shrinks
+	 * the context to ~1.4 KiB, which lets all hot CPU/PPU/APU state live in
+	 * fast internal RAM while the planes stay in slower external memory. */
+	uint8_t *front_buf;
+	uint8_t *back_buf;
 	uint8_t * front;
 	uint8_t * back;
 

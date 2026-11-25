@@ -171,14 +171,14 @@ struct xnes_cartridge_t * xnes_cartridge_alloc(const void * buf, size_t len, str
 		}
 
 		c->chr_rom_size = c->header.chr_rom_size_lsb * 8192;
-		c->chr_rom = xnes_malloc(c->chr_rom_size);
+		c->chr_rom = xnes_malloc_hot(c->chr_rom_size);
 		xnes_memcpy(c->chr_rom, p, c->chr_rom_size);
 		p += c->chr_rom_size;
 
 		if(((c->header.chr_ram_shift_count >> 0) & 0xf) > 0 )
 		{
 			c->chr_ram_size = 64 << ((c->header.chr_ram_shift_count >> 0) & 0xf);
-			c->chr_ram = xnes_malloc(c->chr_ram_size);
+			c->chr_ram = xnes_malloc_hot(c->chr_ram_size);
 			xnes_memset(c->chr_ram, 0, c->chr_ram_size);
 		}
 		else
@@ -268,7 +268,7 @@ struct xnes_cartridge_t * xnes_cartridge_alloc(const void * buf, size_t len, str
 		c->chr_rom_size = c->header.chr_rom_size_lsb * 8192;
 		if(c->chr_rom_size == 0)
 			c->chr_rom_size = 8192;
-		c->chr_rom = xnes_malloc(c->chr_rom_size);
+		c->chr_rom = xnes_malloc_hot(c->chr_rom_size);
 		xnes_memcpy(c->chr_rom, p, c->chr_rom_size);
 		p += c->chr_rom_size;
 
@@ -298,6 +298,8 @@ struct xnes_cartridge_t * xnes_cartridge_alloc(const void * buf, size_t len, str
 		xnes_free(c);
 		return NULL;
 	}
+	if(ctx)
+		ctx->mapper_ppu_active = (c->mapper.ppu_step != NULL) ? 1 : 0;
 	return c;
 }
 
