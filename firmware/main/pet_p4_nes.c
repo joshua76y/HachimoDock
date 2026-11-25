@@ -59,6 +59,14 @@ static char s_last_error[96];
 typedef enum { NES_MODE_IDLE = 0, NES_MODE_PICKER, NES_MODE_PLAY } nes_mode_t;
 static nes_mode_t s_mode;
 static unsigned s_picker_cursor;
+#define NES_PICKER_PAGE_SIZE 10   /* one column, 10 rows per page */
+
+/* The emulator must be stepped at a steady 60 Hz independent of the main
+ * loop, whose H.264/pet rendering can block for hundreds of ms. Driving
+ * xnes_step_frame() from the main loop makes games run at a few fps and the
+ * APU starve. A dedicated task owns frame stepping and audio drain. */
+static TaskHandle_t s_emu_task;
+static void nes_emulation_task(void *arg);
 
 /* Serialise ROM list refresh against ROM open. The main loop is the only
  * caller today, but the mutex keeps this safe if a scan is triggered from a
@@ -316,12 +324,12 @@ void pet_p4_nes_picker_move(int dx, int dy)
     if (s_mode != NES_MODE_PICKER) return;
     unsigned count = pet_p4_nes_rom_count();
     if (count == 0) return;
-    /* Two columns; up/down moves by 2, left/right by 1. Clamp to valid range. */
+    /* Single-column list: up/down move one game; left/right turn a page. */
     int cur = (int)s_picker_cursor;
-    if (dy < 0) cur -= 2;
-    else if (dy > 0) cur += 2;
-    else if (dx < 0) cur -= 1;
-    else if (dx > 0) cur += 1;
+    if (dy < 0) cur -= 1;
+    else if (dy > 0) cur += 1;
+    else if (dx < 0) cur -= NES_PICKER_PAGE_SIZE;
+    else if (dx > 0) cur += NES_PICKER_PAGE_SIZE;
     if (cur < 0) cur = 0;
     if (cur >= (int)count) cur = (int)count - 1;
     s_picker_cursor = (unsigned)cur;
@@ -411,6 +419,11 @@ bool pet_p4_nes_open(unsigned index)
 
     ESP_LOGI(TAG, "started %s (%u bytes)", s_loaded_name, (unsigned)got);
     lock_give();
+
+    /* Start the steady-cadence emulation task once. */
+    if (!s_emu_task) {
+        xTaskCreate(nes_emulation_task, "nes-emu", 4096, NULL, tskIDLE_PRIORITY + 5, &s_emu_task);
+    }
     return true;
 }
 
@@ -419,17 +432,10 @@ bool pet_p4_nes_open(unsigned index)
 bool pet_p4_nes_active(void) { return s_active; }
 const char *pet_p4_nes_loaded_name(void) { return s_active ? s_loaded_name : ""; }
 
-void pet_p4_nes_tick(void)
+/* Step one emulated frame. Called only by the dedicated 60 Hz task. */
+static void nes_step_frame(void)
 {
     if (!s_active || s_mode != NES_MODE_PLAY || !s_ctx) return;
-
-    /* The main loop calls this every iteration (hundreds of Hz). libxnes
-     * advances a whole emulated frame per call, so gate it to ~60 Hz or the
-     * game runs many times too fast and APU samples overflow the audio ring. */
-    static uint64_t s_last_frame_us;
-    uint64_t now_us = (uint64_t)esp_timer_get_time();
-    if (s_last_frame_us && now_us - s_last_frame_us < 16667ULL) return;
-    s_last_frame_us = now_us;
 
     /* Advance pulse countdowns and merge into the effective button mask. */
     uint8_t effective = s_buttons;
@@ -471,6 +477,35 @@ void pet_p4_nes_tick(void)
     pet_p4_audio_stream_push((const uint8_t *)chunk, need * sizeof(int16_t));
 }
 
+/* Dedicated 60 Hz emulation task. The main loop's pet render can block for
+ * hundreds of ms; stepping frames there starves the emulator and APU. This
+ * task advances frames at a steady cadence regardless of UI rendering. */
+static void nes_emulation_task(void *arg)
+{
+    (void)arg;
+    uint64_t last_us = 0;
+    while (1) {
+        uint64_t now_us = (uint64_t)esp_timer_get_time();
+        lock_take();
+        if (s_mode == NES_MODE_PLAY && s_ctx) {
+            if (!last_us || now_us - last_us >= 16667ULL) {
+                last_us = now_us;
+                nes_step_frame();
+            }
+        } else {
+            last_us = 0;
+        }
+        lock_give();
+        vTaskDelay(pdMS_TO_TICKS(2));
+    }
+}
+
+/* Main-loop hook kept for API compatibility: emulation now runs in its own
+ * task, so this is intentionally a no-op. */
+void pet_p4_nes_tick(void)
+{
+}
+
 bool pet_p4_nes_draw(uint16_t *fb, int fb_width, int fb_height)
 {
     if (!s_active || !fb) return false;
@@ -497,36 +532,42 @@ bool pet_p4_nes_draw(uint16_t *fb, int fb_width, int fb_height)
             return true;
         }
 
-        /* Two-column grid, 8 rows. Each row: [idx] NAME (8.3). */
-        const int rows = 8;
-        const int col_w = 300;
-        const int row_h = 44;
-        const int start_y = 80;
-        for (unsigned i = 0; i < count && i < rows * 2; i++) {
-            int col = (int)(i / rows);
-            int row = (int)(i % rows);
-            int x = 24 + col * col_w;
-            int y = start_y + row * row_h;
+        /* Single column, NES_PICKER_PAGE_SIZE rows per page; left/right pages. */
+        unsigned pages = (count + NES_PICKER_PAGE_SIZE - 1) / NES_PICKER_PAGE_SIZE;
+        if (pages == 0) pages = 1;
+        unsigned page = s_picker_cursor / NES_PICKER_PAGE_SIZE;
+        unsigned first = page * NES_PICKER_PAGE_SIZE;
+        snprintf(buf, sizeof(buf), "PAGE %u/%u", page + 1, pages);
+        nes_draw_text(fb, fb_width, fb_height, 430, 24, buf, C_HI, 2);
+
+        const int row_h = 36;
+        const int start_y = 76;
+        for (unsigned r = 0; r < NES_PICKER_PAGE_SIZE; r++) {
+            unsigned i = first + r;
+            int x = 24;
+            int y = start_y + (int)r * row_h;
+            if (i >= count) break;
             bool selected = (i == s_picker_cursor);
-            nes_fill_rect(fb, fb_width, fb_height, x - 4, y - 4, col_w - 12, row_h - 4,
+            nes_fill_rect(fb, fb_width, fb_height, x - 4, y - 4, 560, row_h - 4,
                           selected ? C_BOX : C_BG);
             if (selected) {
-                nes_fill_rect(fb, fb_width, fb_height, x - 4, y - 4, col_w - 12, 2, C_HI);
-                nes_fill_rect(fb, fb_width, fb_height, x - 4, y + row_h - 8, col_w - 12, 2, C_HI);
+                nes_fill_rect(fb, fb_width, fb_height, x - 4, y - 4, 560, 2, C_HI);
+                nes_fill_rect(fb, fb_width, fb_height, x - 4, y + row_h - 8, 560, 2, C_HI);
             }
-            snprintf(buf, sizeof(buf), "%u.", i + 1);
+            snprintf(buf, sizeof(buf), "%2u.", i + 1);
             nes_draw_text(fb, fb_width, fb_height, x, y, buf,
                           selected ? C_HI : C_TEXT, 2);
             const pet_nes_rom_entry_t *rom = pet_p4_nes_rom_at(i);
-            if (rom) nes_draw_text(fb, fb_width, fb_height, x + 60, y, rom->name,
+            if (rom) nes_draw_text(fb, fb_width, fb_height, x + 66, y, rom->name,
                                    selected ? C_HI : C_TEXT, 2);
         }
         nes_draw_text(fb, fb_width, fb_height, 24, 448,
-                      "MOVE: D-PAD   LOAD: A/START   EXIT: HOLD K", C_TEXT, 1);
+                      "UP/DN: PICK  L/R: PAGE  A/START: LOAD  HOLD K: EXIT", C_TEXT, 1);
         return true;
     }
 
-    if (!s_ctx) return false;
+    lock_take();
+    if (!s_ctx) { lock_give(); return false; }
 
     /* 256x240 -> 2x = 512x480, centred horizontally in the 640x480 buffer. */
     const int src_w = 256, src_h = 240;
@@ -564,6 +605,7 @@ bool pet_p4_nes_draw(uint16_t *fb, int fb_width, int fb_height)
             }
         }
     }
+    lock_give();
     return true;
 }
 
