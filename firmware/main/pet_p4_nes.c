@@ -19,6 +19,7 @@
 
 #include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "esp_vfs_fat.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
@@ -97,7 +98,7 @@ static const uint8_t nes_font[][5] = {
   ['.']={0x00,0x60,0x60,0x00,0x00}, ['_']={0x40,0x40,0x40,0x40,0x40},
   ['-']={0x08,0x08,0x08,0x08,0x08},
 };
-#define NES_FONT_SLOTS 48
+/* Glyph table is sparse (designated initialisers); derive its true size. */
 
 static void nes_fill_rect(uint16_t *fb, int w, int h, int x, int y, int rw, int rh, uint16_t c)
 {
@@ -114,7 +115,7 @@ static void nes_draw_char(uint16_t *fb, int w, int h, int x, int y, char ch, uin
 {
     unsigned char k = (unsigned char)ch;
     if (ch >= 'a' && ch <= 'z') k = (unsigned char)(ch - 'a' + 'A');
-    if (k >= NES_FONT_SLOTS) return;
+    if (k >= sizeof(nes_font) / sizeof(nes_font[0])) return;
     const uint8_t *g = nes_font[k];
     for (int col = 0; col < 5; col++) {
         for (int row = 0; row < 7; row++) {
@@ -421,6 +422,14 @@ const char *pet_p4_nes_loaded_name(void) { return s_active ? s_loaded_name : "";
 void pet_p4_nes_tick(void)
 {
     if (!s_active || s_mode != NES_MODE_PLAY || !s_ctx) return;
+
+    /* The main loop calls this every iteration (hundreds of Hz). libxnes
+     * advances a whole emulated frame per call, so gate it to ~60 Hz or the
+     * game runs many times too fast and APU samples overflow the audio ring. */
+    static uint64_t s_last_frame_us;
+    uint64_t now_us = (uint64_t)esp_timer_get_time();
+    if (s_last_frame_us && now_us - s_last_frame_us < 16667ULL) return;
+    s_last_frame_us = now_us;
 
     /* Advance pulse countdowns and merge into the effective button mask. */
     uint8_t effective = s_buttons;
