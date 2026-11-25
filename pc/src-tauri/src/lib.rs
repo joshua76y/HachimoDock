@@ -5709,6 +5709,7 @@ fn is_allowed_button_config_action(action: &str) -> bool {
             | "miniapp_screen_long_press"
             | "component_center"
             | "miniapp_action"
+            | "nes_emulator"
             | "page_toggle"
             | "page_enter"
             | "page_back"
