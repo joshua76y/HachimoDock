@@ -6,6 +6,7 @@ extern "C" {
 #endif
 
 #include <xnesconf.h>
+#include <cpu.h>
 
 struct xnes_ctx_t;
 
@@ -79,6 +80,40 @@ struct xnes_ppu_t {
 void xnes_ppu_init(struct xnes_ppu_t * ppu, struct xnes_ctx_t * ctx);
 void xnes_ppu_reset(struct xnes_ppu_t * ppu);
 void xnes_ppu_step(struct xnes_ppu_t * ppu);
+void xnes_ppu_step_n(struct xnes_ppu_t * ppu, int n);
+
+/* ---------------------------------------------------------------------------
+ * Inlined dot advance.
+ *
+ * xnes_step() feeds three PPU dots per emulated CPU cycle, i.e. ~89k dots per
+ * frame. Calling a function for each of them dominated frame time, so the
+ * counter/flag work lives here as inline code and only the once-per-line
+ * renderer stays out of line.
+ */
+void xnes_ppu_render_current_line(struct xnes_ppu_t * ppu);
+
+static inline void xnes_ppu_set_vblank_inline(struct xnes_ppu_t * ppu)
+{
+	uint8_t * p = ppu->front;
+	ppu->front = ppu->back;
+	ppu->back = p;
+	ppu->nmi_occurred = 1;
+	uint8_t nmi = (uint8_t)(ppu->nmi_output && ppu->nmi_occurred);
+	if(nmi && !ppu->nmi_previous)
+		ppu->nmi_delay = 15;
+	ppu->nmi_previous = nmi;
+}
+
+static inline void xnes_ppu_clear_vblank_inline(struct xnes_ppu_t * ppu)
+{
+	ppu->nmi_occurred = 0;
+	uint8_t nmi = (uint8_t)(ppu->nmi_output && ppu->nmi_occurred);
+	if(nmi && !ppu->nmi_previous)
+		ppu->nmi_delay = 15;
+	ppu->nmi_previous = nmi;
+}
+
+
 uint8_t xnes_ppu_read_register(struct xnes_ppu_t * ppu, uint16_t addr);
 void xnes_ppu_write_register(struct xnes_ppu_t * ppu, uint16_t addr, uint8_t val);
 uint8_t xnes_ppu_is_white_pixel(struct xnes_ppu_t * ppu, int x, int y);

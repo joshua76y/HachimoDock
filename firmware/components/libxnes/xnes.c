@@ -122,12 +122,12 @@ void xnes_set_palette(struct xnes_ctx_t * ctx, uint32_t * pal)
 		xnes_memcpy(&ctx->palette[0], pal, sizeof(uint32_t) * 64);
 }
 
-#ifdef XNES_PROFILE
-#include "esp_cpu.h"
-/* 0=cpu 1=ppu 2=apu 3=total, in CPU cycles. Sampling two rdcycle reads per
- * emulated CPU cycle costs well under 0.2 ms per frame. */
+/* Profiling counters are always defined so the firmware can reference them,
+ * but only accumulate when the core is built with XNES_PROFILE. */
 uint32_t g_xnes_prof_cycles[4];
 uint32_t g_xnes_ppu_prof[4];
+#ifdef XNES_PROFILE
+#include "esp_cpu.h"
 #endif
 
 static inline int xnes_step(struct xnes_ctx_t * ctx)
@@ -138,28 +138,20 @@ static inline int xnes_step(struct xnes_ctx_t * ctx)
 	uint32_t t_now = esp_cpu_get_cycle_count();
 	g_xnes_prof_cycles[0] += t_now - t_prev;
 
+	xnes_ppu_step_n(&ctx->ppu, cycles * 3);
+	uint32_t t_ppu = esp_cpu_get_cycle_count();
+	g_xnes_prof_cycles[1] += t_ppu - t_now;
 	for(int i = 0; i < cycles; i++)
-	{
-		xnes_ppu_step(&ctx->ppu);
-		xnes_ppu_step(&ctx->ppu);
-		xnes_ppu_step(&ctx->ppu);
-		uint32_t t_ppu = esp_cpu_get_cycle_count();
-		g_xnes_prof_cycles[1] += t_ppu - t_now;
 		xnes_apu_step(&ctx->apu);
-		t_now = esp_cpu_get_cycle_count();
-		g_xnes_prof_cycles[2] += t_now - t_ppu;
-	}
+	t_now = esp_cpu_get_cycle_count();
+	g_xnes_prof_cycles[2] += t_now - t_ppu;
 	g_xnes_prof_cycles[3] += t_now - t_prev;
 #else
 	int cycles = xnes_cpu_step(&ctx->cpu);
 
+	xnes_ppu_advance(&ctx->ppu, cycles * 3);
 	for(int i = 0; i < cycles; i++)
-	{
-		xnes_ppu_step(&ctx->ppu);
-		xnes_ppu_step(&ctx->ppu);
-		xnes_ppu_step(&ctx->ppu);
 		xnes_apu_step(&ctx->apu);
-	}
 #endif
 	return cycles;
 }

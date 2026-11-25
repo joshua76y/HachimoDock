@@ -491,7 +491,7 @@ bool pet_p4_nes_open(unsigned index)
     s_mode = NES_MODE_PLAY;
     s_active = true;
 
-    ESP_LOGI(TAG, "started %s (%u bytes)", s_loaded_name, (unsigned)got);
+    ESP_LOGI(TAG, "started %s (%u bytes) [build %s %s]", s_loaded_name, (unsigned)got, __DATE__, __TIME__);
     ESP_LOGI(TAG,
              "placement ctx=%s (%uB) front=%s back=%s chr=%s | free internal=%uK psram=%uK",
              esp_ptr_internal(s_ctx) ? "IRAM" : "PSRAM",
@@ -607,27 +607,6 @@ static void nes_perf_log(void)
     if (elapsed < 2000000ULL) return;
     uint32_t n = s_perf_frames;
     if (n) {
-        uint32_t xnes_total = g_xnes_prof_cycles[3] ? g_xnes_prof_cycles[3] : 1;
-        ESP_LOGI(TAG, "split cpu=%u%% ppu=%u%% apu=%u%% (Mcyc c=%u p=%u a=%u)",
-                 (unsigned)((uint64_t)g_xnes_prof_cycles[0] * 100ULL / xnes_total),
-                 (unsigned)((uint64_t)g_xnes_prof_cycles[1] * 100ULL / xnes_total),
-                 (unsigned)((uint64_t)g_xnes_prof_cycles[2] * 100ULL / xnes_total),
-                 (unsigned)(g_xnes_prof_cycles[0] / 1000000U),
-                 (unsigned)(g_xnes_prof_cycles[1] / 1000000U),
-                 (unsigned)(g_xnes_prof_cycles[2] / 1000000U));
-        {
-            uint32_t pt = g_xnes_ppu_prof[0] + g_xnes_ppu_prof[1] + g_xnes_ppu_prof[2];
-            if (!pt) pt = 1;
-            ESP_LOGI(TAG, "ppu split tick=%u%% pixel=%u%% fetch=%u%% (Mcyc t=%u px=%u f=%u)",
-                     (unsigned)((uint64_t)g_xnes_ppu_prof[0] * 100ULL / pt),
-                     (unsigned)((uint64_t)g_xnes_ppu_prof[1] * 100ULL / pt),
-                     (unsigned)((uint64_t)g_xnes_ppu_prof[2] * 100ULL / pt),
-                     (unsigned)(g_xnes_ppu_prof[0] / 1000000U),
-                     (unsigned)(g_xnes_ppu_prof[1] / 1000000U),
-                     (unsigned)(g_xnes_ppu_prof[2] / 1000000U));
-            memset(g_xnes_ppu_prof, 0, sizeof(g_xnes_ppu_prof));
-        }
-        memset(g_xnes_prof_cycles, 0, sizeof(g_xnes_prof_cycles));
         ESP_LOGI(TAG,
                  "perf %.1f fps | step avg %.2f ms max %.2f (%u Mcyc/frame, %u MHz eff) | conv avg %.2f ms | draw avg %.1f ms (%u)",
                  (double)n * 1000000.0 / (double)elapsed,

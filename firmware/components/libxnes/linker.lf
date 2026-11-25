@@ -2,5 +2,4 @@
 archive: liblibxnes.a
 entries:
     ppu (noflash)
-    apu (noflash)
-    xnes (noflash)
+    cpu (noflash)

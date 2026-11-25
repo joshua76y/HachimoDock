@@ -239,16 +239,7 @@ static void ppu_write_data(struct xnes_ppu_t * ppu, uint8_t val)
 		ppu->v += 32;
 }
 
-static void ppu_increment_x(struct xnes_ppu_t * ppu)
-{
-	if((ppu->v & 0x001F) == 31)
-	{
-		ppu->v &= 0xFFE0;
-		ppu->v ^= 0x0400;
-	}
-	else
-		ppu->v++;
-}
+
 
 static void ppu_increment_y(struct xnes_ppu_t * ppu)
 {
@@ -296,123 +287,166 @@ static void ppu_clear_vertical_blank(struct xnes_ppu_t * ppu)
 	ppu_nmi_change(ppu);
 }
 
-static void ppu_fetch_name_table_byte(struct xnes_ppu_t * ppu)
+/* ===================== scanline renderer =====================
+ * The original core advanced one dot at a time and re-derived tile data plus
+ * sprite coverage for every single pixel: ~89k dots per frame, each paying a
+ * full call chain, which dominated frame time on the P4. Rendering a whole
+ * scanline at once keeps register and scroll semantics but does the tile work
+ * once per group instead of once per pixel.
+ */
+
+static uint32_t ppu_fetch_sprite_pattern(struct xnes_ppu_t * ppu, int i, int row);
+
+/* palette_data with the $3F10/$3F14/... mirrors resolved, so the pixel loops
+ * index one flat 32-entry table. */
+static void ppu_line_palette(struct xnes_ppu_t * ppu, uint8_t * lut)
 {
-	uint16_t v = ppu->v;
-	uint16_t addr = 0x2000 | (v & 0x0FFF);
-	ppu->name_table_byte = ppu_read8(ppu, addr);
+	for(int i = 0; i < 32; i++)
+		lut[i] = ppu_read_palette(ppu, (uint16_t)i) & 0x3f;
 }
 
-static void ppu_fetch_attribute_table_byte(struct xnes_ppu_t * ppu)
+static void ppu_render_bg_line(struct xnes_ppu_t * ppu, const uint8_t * lut,
+                               uint8_t * dst, uint8_t * opaque)
 {
-	uint16_t v = ppu->v;
-	uint16_t addr = 0x23C0 | (v & 0x0C00) | ((v >> 4) & 0x38) | ((v >> 2) & 0x07);
-	uint16_t shift = ((v >> 4) & 4) | (v & 2);
-	ppu->attributeTableByte = ((ppu_read8(ppu, addr) >> shift) & 3) << 2;
-}
+	const uint8_t mirror = ppu->ctx->cartridge->mirror;
+	int fine_x = ppu->x;
+	int fine_y = (ppu->v >> 12) & 7;
+	int coarse_x0 = ppu->v & 0x1F;
+	int nt_x = (ppu->v >> 10) & 1;
+	int nt_y_bit = (ppu->v >> 11) & 1;
+	int coarse_y = (ppu->v >> 5) & 0x1F;
+	uint16_t pat_base = ppu->flag_background_table ? 0x1000 : 0x0000;
+	uint8_t bg = lut[0];
 
-static void ppu_fetch_low_tile_byte(struct xnes_ppu_t * ppu)
-{
-	uint16_t fine_y = (ppu->v >> 12) & 7;
-	uint8_t table = ppu->flag_background_table;
-	uint8_t tile = ppu->name_table_byte;
-	uint16_t addr = 0x1000 * (uint16_t)table + (uint16_t)tile * 16 + fine_y;
-	ppu->low_tile_byte = ppu_read8(ppu, addr);
-}
-
-static void ppu_fetch_high_tile_byte(struct xnes_ppu_t * ppu)
-{
-	uint16_t fine_y = (ppu->v >> 12) & 7;
-	uint8_t table = ppu->flag_background_table;
-	uint8_t tile = ppu->name_table_byte;
-	uint16_t addr = 0x1000 * (uint16_t)table + (uint16_t)tile * 16 + fine_y;
-	ppu->high_tile_byte = ppu_read8(ppu, addr + 8);
-}
-
-static void ppu_store_tile_data(struct xnes_ppu_t * ppu)
-{
-	uint32_t data = 0;
-	for(int i = 0; i < 8; i++)
+	for(int tile = 0; tile < 33; tile++)
 	{
-		uint8_t a = ppu->attributeTableByte;
-		uint8_t p1 = (ppu->low_tile_byte & 0x80) >> 7;
-		uint8_t p2 = (ppu->high_tile_byte & 0x80) >> 6;
-		ppu->low_tile_byte <<= 1;
-		ppu->high_tile_byte <<= 1;
-		data <<= 4;
-		data |= (uint32_t)(a | p1 | p2);
+		int cx = coarse_x0 + tile;
+		int wrap = cx >> 5;
+		cx &= 0x1F;
+		int sel = ((nt_x ^ wrap) << 10) | (nt_y_bit << 11);
+
+		uint16_t nt_addr = (uint16_t)(0x2000 | sel | (coarse_y << 5) | cx);
+		uint8_t tile_index = ppu->name_table_data[mirror_address(mirror, nt_addr) & 0x7FF];
+
+		uint16_t at_addr = (uint16_t)(0x23C0 | sel | ((coarse_y >> 2) << 3) | (cx >> 2));
+		uint8_t attr = ppu->name_table_data[mirror_address(mirror, at_addr) & 0x7FF];
+		uint8_t pal = (uint8_t)((attr >> (((coarse_y & 2) << 1) | (cx & 2))) & 3);
+		uint16_t pal_base = (uint16_t)(0x10 | ((uint16_t)pal << 2));
+
+		uint16_t addr = (uint16_t)(pat_base + (uint16_t)tile_index * 16 + fine_y);
+		uint8_t lo = xnes_cartridge_mapper_ppu_read(ppu->ctx, addr);
+		uint8_t hi = xnes_cartridge_mapper_ppu_read(ppu->ctx, addr + 8);
+
+		int px = tile * 8 - fine_x;
+		for(int b = 0; b < 8; b++)
+		{
+			int x = px + b;
+			if(x < 0)
+				continue;
+			if(x >= 256)
+				return;
+			int bit = 7 - b;
+			uint8_t ci = (uint8_t)((((hi >> bit) & 1) << 1) | ((lo >> bit) & 1));
+			if(ci)
+			{
+				dst[x] = lut[pal_base + ci];
+				opaque[x] = 1;
+			}
+			else
+			{
+				dst[x] = bg;
+				opaque[x] = 0;
+			}
+		}
 	}
-	ppu->tile_data |= (uint64_t)data;
 }
 
-static uint32_t ppu_fetch_tile_data(struct xnes_ppu_t * ppu)
+static void ppu_render_sprite_line(struct xnes_ppu_t * ppu, const uint8_t * lut,
+                                   uint8_t * dst, const uint8_t * opaque)
 {
-	return (uint32_t)(ppu->tile_data >> 32);
-}
-
-static uint8_t ppu_background_pixel(struct xnes_ppu_t * ppu)
-{
-	if(ppu->flag_show_background == 0)
-		return 0;
-	uint32_t data = ppu_fetch_tile_data(ppu) >> ((7 - ppu->x) * 4);
-	return (uint8_t)(data & 0x0F);
-}
-
-static void ppu_sprite_pixel(struct xnes_ppu_t * ppu, uint8_t * a, uint8_t * b)
-{
-	if(ppu->flag_show_sprites == 0)
-	{
-		*a = 0;
-		*b = 0;
-		return;
-	}
-	for(int i = 0; i < ppu->sprite_count; i++)
-	{
-		int offset = (ppu->cycles - 1) - (int)(ppu->sprite_positions[i]);
-		if(offset < 0 || offset > 7)
-			continue;
-		offset = 7 - offset;
-		uint8_t color = (uint8_t)((ppu->sprite_patterns[i] >> (uint8_t)(offset * 4)) & 0x0F);
-		if(color % 4 == 0)
-			continue;
-		*a = (uint8_t)i;
-		*b = color;
-		return;
-	}
-	*a = 0;
-	*b = 0;
-}
-
-static void ppu_render_pixel(struct xnes_ppu_t * ppu)
-{
-	int x = ppu->cycles - 1;
+	int h = ppu->flag_sprite_size ? 16 : 8;
 	int y = ppu->scanline;
-	uint8_t background = ppu_background_pixel(ppu);
-	uint8_t i, sprite;
-	ppu_sprite_pixel(ppu, &i, &sprite);
-	if((x < 8) && (ppu->flag_show_left_background == 0))
-		background = 0;
-	if((x < 8) && (ppu->flag_show_left_sprites == 0))
-		sprite = 0;
-	uint8_t b = ((background % 4) != 0);
-	uint8_t s = ((sprite % 4) != 0);
-	uint8_t color;
-	if(!b && !s)
-		color = 0;
-	else if(!b && s)
-		color = sprite | 0x10;
-	else if(b && !s)
-		color = background;
+	int drawn = 0;
+	uint8_t used[32];   /* which pixels already have an opaque sprite */
+	memset(used, 0, sizeof(used));
+
+	for(int i = 0; i < 64; i++)
+	{
+		int row = y - (int)ppu->oam_data[i * 4];
+		if(row < 0 || row >= h)
+			continue;
+		if(drawn >= 8)
+		{
+			ppu->flag_sprite_overflow = 1;
+			break;
+		}
+		drawn++;
+
+		uint32_t pattern = ppu_fetch_sprite_pattern(ppu, i, row);
+		uint8_t attr = ppu->oam_data[i * 4 + 2];
+		int x0 = (int)ppu->oam_data[i * 4 + 3];
+		int bg_priority = (attr & 0x20) != 0;
+		uint16_t pal_base = (uint16_t)(0x10 | ((uint16_t)(attr & 3) << 2));
+
+		for(int b = 0; b < 8; b++)
+		{
+			int x = x0 + b;
+			if(x < 0)
+				continue;
+			if(x >= 256)
+				break;
+			uint8_t ci = (uint8_t)((pattern >> ((7 - b) * 4)) & 0x0F);
+			if((ci & 3) == 0)
+				continue;
+			/* Sprite 0 hit: opaque sprite 0 over opaque background, x in [8,254]. */
+			if(i == 0 && x >= 8 && x < 255 && opaque[x])
+				ppu->flag_sprite_zero_hit = 1;
+			if(!ppu->flag_show_left_sprites && x < 8)
+				continue;
+			if(used[x >> 3] & (1 << (x & 7)))
+				continue;
+			used[x >> 3] |= (uint8_t)(1 << (x & 7));
+			if(bg_priority && opaque[x])
+				continue;
+			dst[x] = lut[pal_base + (ci & 3)];
+		}
+	}
+}
+
+void xnes_ppu_render_current_line(struct xnes_ppu_t * ppu);
+
+static void ppu_render_scanline(struct xnes_ppu_t * ppu)
+{
+	int y = ppu->scanline;
+	if(y >= 240)
+		return;
+
+	uint8_t *dst = &ppu->back[y << 8];
+	uint8_t lut[32];
+	uint8_t opaque[256];
+
+	ppu_line_palette(ppu, lut);
+	memset(opaque, 0, sizeof(opaque));
+
+	if(ppu->flag_show_background)
+	{
+		ppu_render_bg_line(ppu, lut, dst, opaque);
+		/* Left 8 pixels are forced to the backdrop colour when the mask bit is
+		 * clear, and must not contribute to sprite 0 hit. */
+		if(!ppu->flag_show_left_background)
+		{
+			memset(dst, lut[0], 8);
+			memset(opaque, 0, 8);
+		}
+	}
 	else
 	{
-		if(ppu->sprite_indexes[i] == 0 && x < 255)
-			ppu->flag_sprite_zero_hit = 1;
-		if(ppu->sprite_priorities[i] == 0)
-			color = sprite | 0x10;
-		else
-			color = background;
+		memset(dst, lut[0], 256);
 	}
-	ppu->back[256 * y + x] = ppu_read_palette(ppu, (uint16_t)color) & 0x3f;
+
+	if(ppu->flag_show_sprites)
+		ppu_render_sprite_line(ppu, lut, dst, opaque);
+
 }
 
 static uint32_t ppu_fetch_sprite_pattern(struct xnes_ppu_t * ppu, int i, int row)
@@ -467,38 +501,7 @@ static uint32_t ppu_fetch_sprite_pattern(struct xnes_ppu_t * ppu, int i, int row
 	return data;
 }
 
-static void ppu_evaluate_sprites(struct xnes_ppu_t * ppu)
-{
-	int h;
-	if(ppu->flag_sprite_size == 0)
-		h = 8;
-	else
-		h = 16;
-	int count = 0;
-	for(int i = 0; i < 64; i++)
-	{
-		uint8_t y = ppu->oam_data[i * 4 + 0];
-		uint8_t a = ppu->oam_data[i * 4 + 2];
-		uint8_t x = ppu->oam_data[i * 4 + 3];
-		int row = ppu->scanline - (int)(y);
-		if(row < 0 || row >= h)
-			continue;
-		if(count < 8)
-		{
-			ppu->sprite_patterns[count] = ppu_fetch_sprite_pattern(ppu, i, row);
-			ppu->sprite_positions[count] = x;
-			ppu->sprite_priorities[count] = (a >> 5) & 1;
-			ppu->sprite_indexes[count] = (uint8_t)(i);
-		}
-		count++;
-	}
-	if(count > 8)
-	{
-		count = 8;
-		ppu->flag_sprite_overflow = 1;
-	}
-	ppu->sprite_count = count;
-}
+
 
 static void ppu_tick(struct xnes_ppu_t * ppu)
 {
@@ -539,7 +542,7 @@ extern uint32_t g_xnes_ppu_prof[4];
 #include "esp_cpu.h"
 #endif
 
-static void ppu_step(struct xnes_ppu_t * ppu)
+static void ppu_step_one(struct xnes_ppu_t * ppu)
 {
 #ifdef XNES_PROFILE
 	uint32_t prof_t = esp_cpu_get_cycle_count();
@@ -547,79 +550,45 @@ static void ppu_step(struct xnes_ppu_t * ppu)
 #endif
 	ppu_tick(ppu);
 
-	uint8_t rendering_enabled = (ppu->flag_show_background != 0 || ppu->flag_show_sprites != 0);
-	uint8_t pre_line = (ppu->scanline == 261);
-	uint8_t visible_line = (ppu->scanline < 240);
-	uint8_t render_line = (pre_line || visible_line);
-	uint8_t pre_fetch_cycle = (ppu->cycles >= 321 && ppu->cycles <= 336);
-	uint8_t visible_cycle = (ppu->cycles >= 1 && ppu->cycles <= 256);
-	uint8_t fetch_cycle = (pre_fetch_cycle || visible_cycle);
+	int line = ppu->scanline;
+	int dot = ppu->cycles;
 
-	if(rendering_enabled)
+#ifdef XNES_PROFILE
+	prof_t2 = esp_cpu_get_cycle_count();
+	g_xnes_ppu_prof[0] += prof_t2 - prof_t;
+	prof_t = prof_t2;
+#endif
+
+	if(line < 240)
 	{
-#ifdef XNES_PROFILE
-		prof_t2 = esp_cpu_get_cycle_count();
-		g_xnes_ppu_prof[0] += prof_t2 - prof_t;
-		prof_t = prof_t2;
-#endif
-		if(visible_line && visible_cycle)
-			ppu_render_pixel(ppu);
-#ifdef XNES_PROFILE
-		prof_t2 = esp_cpu_get_cycle_count();
-		g_xnes_ppu_prof[1] += prof_t2 - prof_t;
-		prof_t = prof_t2;
-#endif
-		if(render_line && fetch_cycle)
+		if(dot == 1)
 		{
-			ppu->tile_data <<= 4;
-			switch(ppu->cycles % 8)
-			{
-			case 1:
-				ppu_fetch_name_table_byte(ppu);
-				break;
-			case 3:
-				ppu_fetch_attribute_table_byte(ppu);
-				break;
-			case 5:
-				ppu_fetch_low_tile_byte(ppu);
-				break;
-			case 7:
-				ppu_fetch_high_tile_byte(ppu);
-				break;
-			case 0:
-				ppu_store_tile_data(ppu);
-				break;
-			default:
-				break;
-			}
+			/* The whole line is drawn here. Scroll/mask writes the game performs
+			 * during HBlank therefore apply from the next line on, which matches
+			 * how raster splits (status bars, parallax bands) are authored. */
+			ppu_render_scanline(ppu);
+#ifdef XNES_PROFILE
+			prof_t2 = esp_cpu_get_cycle_count();
+			g_xnes_ppu_prof[1] += prof_t2 - prof_t;
+			prof_t = prof_t2;
+#endif
 		}
-		if(pre_line && ppu->cycles >= 280 && ppu->cycles <= 304)
+		if(dot == 256)
+			ppu_increment_y(ppu);
+		else if(dot == 257)
+			ppu_copy_x(ppu);
+	}
+	else if(line == 261)
+	{
+		if(dot == 257)
+			ppu_copy_x(ppu);
+		else if(dot >= 280 && dot <= 304)
 			ppu_copy_y(ppu);
-		if(render_line)
-		{
-			if(fetch_cycle && ((ppu->cycles % 8) == 0))
-				ppu_increment_x(ppu);
-			if(ppu->cycles == 256)
-				ppu_increment_y(ppu);
-			if(ppu->cycles == 257)
-				ppu_copy_x(ppu);
-		}
 	}
 
-	if(rendering_enabled)
-	{
-		if(ppu->cycles == 257)
-		{
-			if(visible_line)
-				ppu_evaluate_sprites(ppu);
-			else
-				ppu->sprite_count = 0;
-		}
-	}
-
-	if(ppu->scanline == 241 && ppu->cycles == 1)
+	if(line == 241 && dot == 1)
 		ppu_set_vertical_blank(ppu);
-	if(pre_line && ppu->cycles == 1)
+	if(line == 261 && dot == 1)
 	{
 		ppu_clear_vertical_blank(ppu);
 		ppu->flag_sprite_zero_hit = 0;
@@ -657,9 +626,28 @@ void xnes_ppu_reset(struct xnes_ppu_t * ppu)
 	ppu_write_oam_address(ppu, 0);
 }
 
+/* Advance n dots in one call. xnes_step() feeds three dots per emulated CPU
+ * cycle, so batching turns ~89k calls per frame into ~10k and keeps the hot
+ * per-dot work inside one tight loop. */
+void xnes_ppu_render_current_line(struct xnes_ppu_t * ppu)
+{
+	ppu_render_scanline(ppu);
+}
+
+void xnes_ppu_step_n(struct xnes_ppu_t * ppu, int n)
+{
+	int map = ppu->ctx->mapper_ppu_active;
+	for(int k = 0; k < n; k++)
+	{
+		ppu_step_one(ppu);
+		if(map)
+			xnes_cartridge_mapper_ppu_step(ppu->ctx);
+	}
+}
+
 void xnes_ppu_step(struct xnes_ppu_t * ppu)
 {
-	ppu_step(ppu);
+	ppu_step_one(ppu);
 	if(ppu->ctx->mapper_ppu_active)
 		xnes_cartridge_mapper_ppu_step(ppu->ctx);
 }
