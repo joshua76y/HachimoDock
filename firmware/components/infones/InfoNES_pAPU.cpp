@@ -18,7 +18,14 @@
 /*   APU Event resources                                             */
 /*-------------------------------------------------------------------*/
 
+#ifdef ESP_PLATFORM
+#include "esp_heap_caps.h"
+/* 15000 events x 8 B = 120 KiB. It must not sit in internal RAM: this board has
+ * ~1 MiB of PSRAM but only a few dozen KiB of internal heap left. */
+struct ApuEvent_t *ApuEventQueue;
+#else
 struct ApuEvent_t ApuEventQueue[ APU_EVENT_MAX ];
+#endif
 int  cur_event;
 WORD entertime;
 
@@ -987,6 +994,11 @@ void InfoNES_pAPUVsync(void)
 
 void InfoNES_pAPUInit(void)
 {
+#ifdef ESP_PLATFORM
+  if ( !ApuEventQueue )
+    ApuEventQueue = (struct ApuEvent_t *)heap_caps_malloc(
+        APU_EVENT_MAX * sizeof( struct ApuEvent_t ), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT );
+#endif
   /* Sound Hardware Init */
   InfoNES_SoundInit();
 

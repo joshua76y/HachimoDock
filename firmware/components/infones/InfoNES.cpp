@@ -37,6 +37,7 @@
 
 #ifdef ESP_PLATFORM
 #include "esp_attr.h"
+#include "esp_heap_caps.h"
 /* Only the two 100 KiB-class buffers go to PSRAM; everything else is hot and
  * small enough for internal RAM. */
 #define INFONES_PSRAM_BSS EXT_RAM_BSS_ATTR
@@ -57,7 +58,7 @@
 BYTE RAM[ RAM_SIZE ];
 
 /* SRAM */
-BYTE SRAM[ SRAM_SIZE ];
+BYTE *SRAM;
 
 /* ROM */
 BYTE *ROM;
@@ -76,7 +77,7 @@ BYTE *ROMBANK3;
 /*-------------------------------------------------------------------*/
 
 /* PPU RAM */
-BYTE PPURAM[ PPURAM_SIZE ];
+BYTE *PPURAM;
 
 /* VROM */
 BYTE *VROM;
@@ -167,11 +168,11 @@ WORD DoubleFrame[ 2 ][ NES_DISP_WIDTH * NES_DISP_HEIGHT ];
 WORD *WorkFrame;
 WORD WorkFrameIdx;
 #else
-INFONES_PSRAM_BSS WORD WorkFrame[ NES_DISP_WIDTH * NES_DISP_HEIGHT ];
+WORD *WorkFrame;
 #endif
 
 /* Character Buffer */
-INFONES_PSRAM_BSS BYTE ChrBuf[ 256 * 2 * 8 * 8 ];
+BYTE *ChrBuf;
 
 /* Update flag for ChrBuf */
 BYTE ChrBufUpdate;
@@ -263,6 +264,34 @@ void InfoNES_Init()
  *    Initialize K6502 and Scanline Table.
  */
   int nIdx;
+
+  /* The work frame (122 KiB) and CHR buffer (32 KiB) must live in PSRAM: as
+   * static arrays they would consume the whole internal-RAM budget. */
+  if ( !WorkFrame )
+  {
+    WorkFrame = (WORD *)heap_caps_malloc( NES_DISP_WIDTH * NES_DISP_HEIGHT * sizeof( WORD ),
+                                          MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT );
+    InfoNES_MemorySet( WorkFrame, 0, NES_DISP_WIDTH * NES_DISP_HEIGHT * sizeof( WORD ) );
+  }
+  if ( !ChrBuf )
+  {
+    ChrBuf = (BYTE *)heap_caps_malloc( 256 * 2 * 8 * 8, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT );
+    InfoNES_MemorySet( ChrBuf, 0, 256 * 2 * 8 * 8 );
+  }
+
+  /* PPU RAM (16 KiB) and battery SRAM (8 KiB) also go to PSRAM: internal RAM is
+   * the scarce resource here, and both are large sequential regions that the
+   * L2 cache covers comfortably. */
+  if ( !PPURAM )
+  {
+    PPURAM = (BYTE *)heap_caps_malloc( PPURAM_SIZE, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT );
+    InfoNES_MemorySet( PPURAM, 0, PPURAM_SIZE );
+  }
+  if ( !SRAM )
+  {
+    SRAM = (BYTE *)heap_caps_malloc( SRAM_SIZE, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT );
+    InfoNES_MemorySet( SRAM, 0, SRAM_SIZE );
+  }
 
   // Initialize 6502
   K6502_Init();
@@ -591,9 +620,15 @@ void InfoNES_Main()
 void InfoNES_Cycle()
 {
 /*
- *  The loop of emulation
+ *  Run exactly one video frame, then return.
+ *
+ *  Upstream loops forever here; the firmware needs frame granularity so the
+ *  60 Hz stepper stays in control. PPU_Scanline wraps to 0 only after a full
+ *  263-line frame (vblank included), which keeps NMI and APU timing intact.
  *
  */
+
+  static int s_started = 0;
 
 #if 0
   // Set the PPU adress to the buffered value
@@ -648,6 +683,11 @@ void InfoNES_Cycle()
     // A function in H-Sync
     if ( InfoNES_HSync() == -1 )
       return;  // To the menu screen
+
+    /* A full frame has been produced once the scanline counter wraps. */
+    if ( s_started && PPU_Scanline == SCAN_TOP_OFF_SCREEN )
+      return;
+    s_started = 1;
 
     // HSYNC Wait
     InfoNES_Wait();

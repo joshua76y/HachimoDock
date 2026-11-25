@@ -15,7 +15,16 @@
 
 #include "pet_p4_nes.h"
 #include "pet_p4_audio.h"
-#include "xnes.h"
+/* ---- InfoNES core (component: infones) --------------------------------
+ * Flat C entry points; the core itself is C++. WorkFrame is 256x240 RGB565,
+ * the same pixel format the renderer consumes. */
+void pet_infones_init(void);
+int  pet_infones_load(const char *pszPath);
+void pet_infones_cycle(void);
+void pet_infones_release(void);
+const unsigned short *pet_infones_frame(void);
+void pet_infones_set_pad(unsigned int mask);
+void pet_infones_set_audio_sink(void (*sink)(short));
 
 #include "esp_heap_caps.h"
 #include "esp_log.h"
@@ -35,12 +44,8 @@
 static const char *TAG = "pet_nes";
 
 /* Filled by the vendored core when built with XNES_PROFILE. */
-extern uint32_t g_xnes_prof_cycles[4];
-extern uint32_t g_xnes_ppu_prof[4];
 
 /* Filled by the vendored core when built with XNES_PROFILE. */
-extern uint32_t g_xnes_prof_cycles[4];
-extern uint32_t g_xnes_ppu_prof[4];
 
 #define PET_NES_ROM_DIR   "/sdcard/hachimo/NES"
 #define PET_NES_MAX_ROMS  64
@@ -54,8 +59,6 @@ typedef struct {
 } nes_rom_list_t;
 
 static nes_rom_list_t *s_roms;              /* PSRAM */
-static struct xnes_ctx_t *s_ctx;            /* PSRAM (libxnes allocator) */
-static uint8_t *s_rom_buf;                  /* PSRAM, ROM image for xnes_ctx_alloc */
 static uint8_t s_buttons;                   /* player-1 mask (tiny, internal is fine) */
 static uint8_t s_pulse_mask;                /* bits currently pulsing */
 static uint8_t s_pulse_left[8];             /* frames remaining per bit index */
@@ -84,14 +87,13 @@ static unsigned s_picker_cursor;
 #define NES_SNAP_BUFS 3
 
 static uint16_t *s_snap[NES_SNAP_BUFS];   /* PSRAM: 120 KiB each */
-static uint16_t s_pal565[64];             /* RGB888 palette -> RGB565 LUT */
 static volatile int s_snap_latest = -1;   /* index of newest ready snapshot */
 static volatile unsigned s_snap_seq;      /* publish counter (diagnostics) */
 static bool s_need_clear = true;          /* full-screen clear pending */
 
 /* Performance counters, printed every 2 s while playing. */
 static uint32_t s_perf_frames;        /* emulated frames in this window */
-static uint64_t s_perf_step_us;       /* sum of xnes_step_frame() time */
+static uint64_t s_perf_step_us;       /* sum of core frame time */
 static uint64_t s_perf_step_cycles;   /* CPU cycles burned inside step */
 static uint32_t s_perf_step_max_us;
 static uint32_t s_perf_conv_us;       /* sum of snapshot conversion time */
@@ -112,6 +114,16 @@ static void nes_emulation_task(void *arg);
  * caller today, but the mutex keeps this safe if a scan is triggered from a
  * protocol task later. */
 static SemaphoreHandle_t s_lock;
+
+/* Our input mask is MSB-first (A=bit7 .. Right=bit0); InfoNES shifts its pad
+ * latch out LSB-first (A=bit0 .. Right=bit7), so the byte must be mirrored. */
+static uint8_t nes_pad_bits(uint8_t m)
+{
+    uint8_t r = 0;
+    for (int i = 0; i < 8; i++)
+        if (m & (1u << i)) r |= (uint8_t)(1u << (7 - i));
+    return r;
+}
 
 static inline uint16_t rgb888_to_rgb565(uint32_t c)
 {
@@ -214,17 +226,13 @@ static void nes_audio_reset(void)
     if (s_audio_ring) memset(s_audio_ring, 0, NES_AUDIO_RING_FRAMES * sizeof(int16_t));
 }
 
-static void nes_audio_cb(void *data, float sample)
+static void nes_audio_sink(short sample)
 {
-    (void)data;
     if (!s_audio_ring) return;
-    if (sample > 1.0f) sample = 1.0f;
-    if (sample < -1.0f) sample = -1.0f;
-    int32_t v = (int32_t)(sample * 32767.0f);
     unsigned wr = s_audio_wr;
     unsigned next = (wr + 1) % NES_AUDIO_RING_FRAMES;
     if (next != s_audio_rd) {
-        s_audio_ring[wr] = (int16_t)v;
+        s_audio_ring[wr] = (int16_t)sample;
         s_audio_wr = next;
     }
 }
@@ -398,55 +406,14 @@ bool pet_p4_nes_open(unsigned index)
     s_last_error[0] = '\0';
     const pet_nes_rom_entry_t *rom = pet_p4_nes_rom_at(index);
     if (!rom) {
-        snprintf(s_last_error, sizeof(s_last_error), "no ROM at index %u (count=%u)", index, pet_p4_nes_rom_count());
-        lock_give(); return false;
+        snprintf(s_last_error, sizeof(s_last_error), "no ROM at index %u (count=%u)",
+                 index, pet_p4_nes_rom_count());
+        lock_give();
+        return false;
     }
 
-    if (s_ctx) { xnes_ctx_free(s_ctx); s_ctx = NULL; }
-    if (s_rom_buf) { heap_caps_free(s_rom_buf); s_rom_buf = NULL; }
-
-    FILE *f = fopen(rom->path, "rb");
-    if (!f) {
-        snprintf(s_last_error, sizeof(s_last_error), "fopen failed: %s", rom->path);
-        ESP_LOGE(TAG, "%s", s_last_error);
-        lock_give(); return false;
-    }
-    if (fseek(f, 0, SEEK_END) != 0) {
-        snprintf(s_last_error, sizeof(s_last_error), "fseek failed: %s", rom->path);
-        fclose(f); lock_give(); return false;
-    }
-    long size = ftell(f);
-    if (size < 16 || size > PET_NES_ROM_MAX) {
-        snprintf(s_last_error, sizeof(s_last_error), "bad ROM size %ld: %s", size, rom->name);
-        fclose(f); lock_give(); return false;
-    }
-    rewind(f);
-
-    s_rom_buf = (uint8_t *)heap_caps_malloc((size_t)size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (!s_rom_buf) {
-        snprintf(s_last_error, sizeof(s_last_error), "PSRAM alloc failed (%ld bytes, free=%u)", size,
-                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
-        fclose(f); lock_give(); return false;
-    }
-    size_t got = fread(s_rom_buf, 1, (size_t)size, f);
-    fclose(f);
-    if (got != (size_t)size) {
-        snprintf(s_last_error, sizeof(s_last_error), "short read %u/%ld", (unsigned)got, size);
-        heap_caps_free(s_rom_buf); s_rom_buf = NULL; lock_give(); return false;
-    }
-
-    s_ctx = xnes_ctx_alloc(s_rom_buf, got);
-    if (!s_ctx) {
-        snprintf(s_last_error, sizeof(s_last_error), "xnes_ctx_alloc rejected %s (bad iNES header or mapper?)", rom->name);
-        ESP_LOGE(TAG, "%s", s_last_error);
-        heap_caps_free(s_rom_buf); s_rom_buf = NULL; lock_give(); return false;
-    }
-    xnes_reset(s_ctx);
-    /* Build the RGB565 palette LUT once: the stepper converts a whole NES
-     * frame with a single lookup per pixel instead of per-pixel float math. */
-    for (unsigned i = 0; i < 64; i++) s_pal565[i] = rgb888_to_rgb565(s_ctx->palette[i]);
-    /* Triple-buffer snapshots (PSRAM); allocated lazily and kept across games
-     * so ROM switching does not fragment the heap. */
+    /* Snapshot ring lives in PSRAM and is reused across games. InfoNES renders
+     * 256x240 RGB565 into WorkFrame, i.e. the format the UI blitter reads. */
     if (!s_snap[0]) {
         for (int i = 0; i < NES_SNAP_BUFS; i++) {
             s_snap[i] = (uint16_t *)heap_caps_malloc(NES_SNAP_PIX * sizeof(uint16_t),
@@ -455,14 +422,13 @@ bool pet_p4_nes_open(unsigned index)
         }
         if (!s_snap[NES_SNAP_BUFS - 1]) {
             snprintf(s_last_error, sizeof(s_last_error), "snapshot buffers not allocated");
-            xnes_ctx_free(s_ctx); s_ctx = NULL;
-            heap_caps_free(s_rom_buf); s_rom_buf = NULL;
-            lock_give(); return false;
+            lock_give();
+            return false;
         }
-        for (int i = 0; i < NES_SNAP_BUFS; i++) {
+        for (int i = 0; i < NES_SNAP_BUFS; i++)
             memset(s_snap[i], 0, NES_SNAP_PIX * sizeof(uint16_t));
-        }
     }
+
     s_snap_latest = 0;
     s_snap_seq = 0;
     s_need_clear = true;
@@ -476,11 +442,23 @@ bool pet_p4_nes_open(unsigned index)
     s_perf_draw_us = 0;
     s_perf_draw_max_us = 0;
     s_perf_draw_count = 0;
-    /* Audio: libxnes emits one float sample per callback at the requested rate.
-     * We collect them in a PSRAM ring (see nes_audio_cb) and drain to the
-     * existing I2S/ES8311 path from pet_p4_nes_tick(). */
+
+    /* Initialise the core once, then load the cartridge. InfoNES parses the
+     * iNES header and installs the mapper inside InfoNES_Load(). */
+    static bool core_ready;
+    if (!core_ready) {
+        pet_infones_init();
+        core_ready = true;
+    }
     nes_audio_reset();
-    xnes_set_audio(s_ctx, NULL, nes_audio_cb, PET_P4_AUDIO_SAMPLE_RATE);
+    pet_infones_set_audio_sink(nes_audio_sink);
+    if (pet_infones_load(rom->path) != 0) {
+        snprintf(s_last_error, sizeof(s_last_error),
+                 "InfoNES rejected %s (unsupported mapper or bad iNES header)", rom->name);
+        ESP_LOGE(TAG, "%s", s_last_error);
+        lock_give();
+        return false;
+    }
 
     s_buttons = 0;
     s_pulse_mask = 0;
@@ -491,21 +469,14 @@ bool pet_p4_nes_open(unsigned index)
     s_mode = NES_MODE_PLAY;
     s_active = true;
 
-    ESP_LOGI(TAG, "started %s (%u bytes) [build %s %s]", s_loaded_name, (unsigned)got, __DATE__, __TIME__);
-    ESP_LOGI(TAG,
-             "placement ctx=%s (%uB) front=%s back=%s chr=%s | free internal=%uK psram=%uK",
-             esp_ptr_internal(s_ctx) ? "IRAM" : "PSRAM",
-             (unsigned)sizeof(struct xnes_ctx_t),
-             s_ctx->ppu.front_buf && esp_ptr_internal(s_ctx->ppu.front_buf) ? "IRAM" : "PSRAM",
-             s_ctx->ppu.back_buf && esp_ptr_internal(s_ctx->ppu.back_buf) ? "IRAM" : "PSRAM",
-             (s_ctx->cartridge && s_ctx->cartridge->chr_rom && esp_ptr_internal(s_ctx->cartridge->chr_rom)) ? "IRAM" : "PSRAM",
+    ESP_LOGI(TAG, "started %s [infones %s %s] internal=%uK psram=%uK",
+             s_loaded_name, __DATE__, __TIME__,
              (unsigned)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) / 1024),
              (unsigned)(heap_caps_get_free_size(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) / 1024));
     lock_give();
 
-    /* Start the steady-cadence emulation task once. */
     if (!s_emu_task) {
-        xTaskCreate(nes_emulation_task, "nes-emu", 4096, NULL, tskIDLE_PRIORITY + 5, &s_emu_task);
+        xTaskCreate(nes_emulation_task, "nes-emu", 8192, NULL, tskIDLE_PRIORITY + 5, &s_emu_task);
     }
     return true;
 }
@@ -518,7 +489,7 @@ const char *pet_p4_nes_loaded_name(void) { return s_active ? s_loaded_name : "";
 /* Step one emulated frame. Called only by the dedicated 60 Hz task. */
 static void nes_step_frame(void)
 {
-    if (!s_active || s_mode != NES_MODE_PLAY || !s_ctx) return;
+    if (!s_active || s_mode != NES_MODE_PLAY) return;
 
     /* Advance pulse countdowns and merge into the effective button mask. */
     uint8_t effective = s_buttons;
@@ -528,11 +499,11 @@ static void nes_step_frame(void)
         if (--s_pulse_left[i] == 0) s_pulse_mask &= (uint8_t)~(1u << i);
     }
 
-    xnes_controller_joystick_p1(&s_ctx->ctl, effective, ~effective & 0xFFu);
+    pet_infones_set_pad(nes_pad_bits(effective));
 
     int64_t t0 = esp_timer_get_time();
     uint32_t cycle0 = (uint32_t)esp_cpu_get_cycle_count();
-    xnes_step_frame(s_ctx);
+    pet_infones_cycle();
     uint32_t cycle1 = (uint32_t)esp_cpu_get_cycle_count();
     int64_t t1 = esp_timer_get_time();
     s_frame_index++;
@@ -551,9 +522,7 @@ static void nes_step_frame(void)
      * ever taking s_lock. */
     if (s_snap[0]) {
         int wr = (s_snap_latest < 0) ? 0 : (s_snap_latest + 1) % NES_SNAP_BUFS;
-        const uint8_t *src = s_ctx->ppu.front;
-        uint16_t *dst = s_snap[wr];
-        for (int i = 0; i < NES_SNAP_PIX; i++) dst[i] = s_pal565[src[i] & 0x3Fu];
+        memcpy(s_snap[wr], pet_infones_frame(), NES_SNAP_PIX * sizeof(uint16_t));
         int64_t t2 = esp_timer_get_time();
         uint32_t conv_us = (uint32_t)(t2 - t1);
         s_perf_conv_us += conv_us;
@@ -644,7 +613,7 @@ static void nes_emulation_task(void *arg)
     int64_t next_us = 0;
     while (1) {
         int64_t now = esp_timer_get_time();
-        if (s_mode != NES_MODE_PLAY || !s_ctx) {
+        if (s_mode != NES_MODE_PLAY) {
             next_us = 0;
             vTaskDelay(pdMS_TO_TICKS(20));
             continue;
@@ -655,10 +624,13 @@ static void nes_emulation_task(void *arg)
             nes_step_frame();
             lock_give();
             next_us += frame_us;
-            /* Fell behind by a whole frame (load spike): resync rather than
-             * sprinting to catch up, which would garble audio and inputs. */
+            /* Only resync when we fell behind by a *whole* frame (load spike).
+             * The previous check compared against the post-step time, which
+             * fires whenever a frame takes ~16.6 ms - exactly our case - and
+             * silently halved the frame rate by parking a full period. */
             int64_t after = esp_timer_get_time();
-            if (next_us < after) next_us = after + frame_us;
+            if (after - next_us > frame_us)
+                next_us = after;
             nes_perf_log();
         }
         int64_t wait = next_us - esp_timer_get_time();
@@ -811,8 +783,7 @@ void pet_p4_nes_close(void)
     lock_take();
     s_active = false;
     s_exit_pending = false;
-    if (s_ctx) { xnes_ctx_free(s_ctx); s_ctx = NULL; }
-    if (s_rom_buf) { heap_caps_free(s_rom_buf); s_rom_buf = NULL; }
+    pet_infones_release();
     if (s_audio_session_open) {
         pet_p4_audio_stream_flush();
         pet_p4_audio_stream_end();
@@ -827,7 +798,7 @@ pet_nes_diag_t pet_p4_nes_diagnostics(void)
 {
     pet_nes_diag_t d;
     d.rom_count = pet_p4_nes_rom_count();
-    d.opened = s_active && s_ctx != NULL;
+    d.opened = s_active;
     d.loaded_name = s_loaded_name;
     d.last_error = s_last_error;
     d.frames = s_frame_index;

@@ -6,7 +6,10 @@ import subprocess
 import re
 
 MIN_OTA_HEADROOM = 128 * 1024
-MAX_INTERNAL_STATIC = 384 * 1024
+# Raised from 384 KiB to 420 KiB when the NES page moved to the InfoNES core:
+# its CPU + PPU RAM + mapper state need ~33 KiB that cannot go to PSRAM (the
+# 6502 address space is touched per instruction). Approved by the project owner.
+MAX_INTERNAL_STATIC = 420 * 1024
 MEMORY_ACCOUNTING = 'p4-allocated-ram-v2'
 # ESP-IDF esp32p4/include/soc/soc.h: TCM, shared IRAM/DRAM, LP SRAM.
 # Count every nonempty section in these ranges, not only a list of old names.

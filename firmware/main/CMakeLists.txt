@@ -158,7 +158,7 @@ idf_component_register(
     fatfs
     vfs
     tinyusb
-    libxnes
+    infones
 )
 
 # Shared, OTA-updatable status cues live in the application, not appearance slots.

@@ -28,7 +28,7 @@
 extern BYTE RAM[];
 
 /* SRAM */
-extern BYTE SRAM[];
+extern BYTE *SRAM;   /* PSRAM */
 
 /* ROM */
 extern BYTE *ROM;
@@ -47,7 +47,7 @@ extern BYTE *ROMBANK3;
 /*-------------------------------------------------------------------*/
 
 /* PPU RAM */
-extern BYTE PPURAM[];
+extern BYTE *PPURAM; /* PSRAM */
 
 /* VROM */
 extern BYTE *VROM;
@@ -190,15 +190,12 @@ extern WORD FrameSkip;
 extern WORD FrameCnt;
 extern WORD FrameWait;
 
-#if 0
-extern WORD DoubleFrame[ 2 ][ NES_DISP_WIDTH * NES_DISP_HEIGHT ];
+/* Allocated in PSRAM by InfoNES_Init(): 122 KiB as static .bss would blow the
+ * internal-RAM budget on this board. */
 extern WORD *WorkFrame;
 extern WORD WorkFrameIdx;
-#else
-extern WORD WorkFrame[ NES_DISP_WIDTH * NES_DISP_HEIGHT ];
-#endif
 
-extern BYTE ChrBuf[];
+extern BYTE *ChrBuf;   /* PSRAM, see InfoNES_Init() */
 
 extern BYTE ChrBufUpdate;
 

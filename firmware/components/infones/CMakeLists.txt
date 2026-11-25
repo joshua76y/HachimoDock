@@ -13,5 +13,10 @@ idf_component_register(
     LDFRAGMENTS "linker.lf"
 )
 
+# Mapper dispatch and platform glue are cold: optimise them for size to keep
+# the OTA slot inside its headroom. K6502/InfoNES stay at the global -O2.
+set_source_files_properties("InfoNES_Mapper.cpp" "pet_infones_glue.cpp" "InfoNES_pAPU.cpp"
+    PROPERTIES COMPILE_OPTIONS "-Os")
+
 # The hot core must not run from QSPI flash: ~30k K6502 steps and a full PPU
 # scanline render per frame would spend most of their time on I-cache misses.

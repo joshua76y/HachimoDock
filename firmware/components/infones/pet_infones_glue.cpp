@@ -26,6 +26,10 @@ infones_audio_sink_t g_infones_audio_sink;
 
 static const char *TAG = "infones";
 
+/* Defined in InfoNES_pAPU.cpp but not exposed by its header. */
+extern unsigned int ApuSampleRate;
+extern unsigned int ApuSamplesPerSync;
+
 /* NES 2C02 palette in RGB565 (the same table InfoNES ships). */
 WORD NesPalette[64] = {
     0x39ce, 0x1071, 0x0015, 0x2013, 0x440e, 0x5402, 0x5000, 0x3c20,
@@ -38,9 +42,26 @@ WORD NesPalette[64] = {
     0x7f94, 0x73f4, 0x57d7, 0x5bf9, 0x4ffe, 0x0000, 0x0000, 0x0000
 };
 
+/* The host registers a sink so this component stays independent of main. */
+typedef void (*infones_audio_sink_t)(short sample);
+
 /* Frame handoff: bumped from InfoNES_LoadFrame(), consumed by the stepper. */
 volatile unsigned int g_infones_frames;
 volatile unsigned int g_infones_pad1;
+
+/* ---- flat C interface: the core is C++, the firmware page is C ---- */
+extern "C" {
+
+void pet_infones_init(void) { InfoNES_Init(); }
+int pet_infones_load(const char *pszPath) { return InfoNES_Load(pszPath); }
+void pet_infones_cycle(void) { InfoNES_Cycle(); }
+void pet_infones_release(void) { InfoNES_ReleaseRom(); }
+const unsigned short *pet_infones_frame(void) { return WorkFrame; }
+void pet_infones_set_pad(unsigned int mask) { g_infones_pad1 = mask; }
+unsigned int pet_infones_frame_count(void) { return g_infones_frames; }
+void pet_infones_set_audio_sink(void (*sink)(short)) { g_infones_audio_sink = sink; }
+
+}
 
 /* ---------------------------------------------------------------- ROM ---- */
 
@@ -135,7 +156,8 @@ static unsigned int s_resample_acc;
 void InfoNES_SoundInit(void) {}
 int InfoNES_SoundOpen(int samples_per_sync, int sample_rate)
 {
-    ESP_LOGI(TAG, "sound open: %d samples/sync @ %d Hz", samples_per_sync, sample_rate);
+    (void)samples_per_sync;
+    (void)sample_rate;
     s_resample_acc = 0;
     return 0;
 }
