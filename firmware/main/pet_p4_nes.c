@@ -287,8 +287,11 @@ unsigned pet_p4_nes_rom_count(void)
 
 bool pet_p4_nes_enter(void)
 {
-    lock_take();
+    /* scan_roms() takes s_lock internally. s_lock is a NON-recursive mutex,
+     * so it must NOT be held here while calling it - that deadlocks the main
+     * task and freezes the whole pet UI. Scan first, then lock for state. */
     unsigned count = pet_p4_nes_scan_roms();
+    lock_take();
     if (count == 0) {
         s_mode = NES_MODE_IDLE;
         s_active = false;
