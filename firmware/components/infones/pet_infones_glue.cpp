@@ -153,12 +153,9 @@ void InfoNES_Wait(void) {}
 
 void InfoNES_MessageBox(char *pszMsg, ...)
 {
-    va_list ap;
-    va_start(ap, pszMsg);
-    char buf[128];
-    vsnprintf(buf, sizeof(buf), pszMsg, ap);
-    va_end(ap);
-    ESP_LOGW(TAG, "%s", buf);
+    /* Flash budget is at its limit; the caller already reports the reason
+     * through s_last_error, so skip the formatted copy here. */
+    (void)pszMsg;
 }
 
 /* -------------------------------------------------------------- audio ---- */

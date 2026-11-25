@@ -1108,6 +1108,17 @@ void InfoNES_DrawLine()
     if ( nSprCnt >= 8 )
       PPU_R2 |= R2_MAX_SP;  // Set a flag of maximum sprites on scanline
   }
+
+  /* Strip the internal sprite-priority marker from the finished line.
+   * PalTable marks a few entries with 0x8000 so the sprite pass knows the
+   * background pixel under it is "transparent"; but 0x8000 is bit 15 of an
+   * RGB565 word (the top bit of red), so leaving it in paints those pixels
+   * bright red - which is what made the backdrop look wrong. */
+  {
+    WORD *pLine = &WorkFrame[ PPU_Scanline * NES_DISP_WIDTH ];
+    for ( int nX = 0; nX < NES_DISP_WIDTH; ++nX )
+      pLine[ nX ] &= 0x7FFF;
+  }
 }
 
 /*===================================================================*/

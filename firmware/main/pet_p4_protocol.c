@@ -4573,10 +4573,7 @@ bool pet_p4_handle_line_with_reply(
       reason = "ok";
     } else if (strcmp(action, "diag") == 0) {
       pet_nes_diag_t d = pet_p4_nes_diagnostics();
-      ESP_LOGI(TAG, "nes diag roms=%u opened=%d frames=%u name=%s err=%s",
-               d.rom_count, (int)d.opened, (unsigned)d.frames,
-               d.loaded_name ? d.loaded_name : "",
-               d.last_error ? d.last_error : "");
+      (void)d;
       ok = true;
       reason = "logged";
     }

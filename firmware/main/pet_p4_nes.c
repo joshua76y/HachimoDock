@@ -29,6 +29,7 @@ void pet_infones_set_audio_sink(void (*sink)(short));
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_cpu.h"
+#include "esp_wifi.h"
 #include "esp_memory_utils.h"
 #include "esp_timer.h"
 #include "esp_vfs_fat.h"
@@ -469,6 +470,13 @@ bool pet_p4_nes_open(unsigned index)
     s_mode = NES_MODE_PLAY;
     s_active = true;
 
+    /* The P4 reaches its companion C6 over SDIO, and that DMA competes with the
+     * emulator for PSRAM bandwidth: with WiFi running, the same build drops
+     * from 60 fps to ~12 fps because every frame touches 122 KiB of WorkFrame
+     * plus CHR. Gameplay does not need the network, so park the radio while the
+     * NES page is active and bring it back on exit. */
+    (void)esp_wifi_stop();
+
     ESP_LOGI(TAG, "started %s [infones %s %s] internal=%uK psram=%uK",
              s_loaded_name, __DATE__, __TIME__,
              (unsigned)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) / 1024),
@@ -781,6 +789,9 @@ void pet_p4_nes_close(void)
     s_active = false;
     s_exit_pending = false;
     pet_infones_release();
+    /* Restore the network after leaving the emulator. */
+    if (esp_wifi_start() == ESP_OK)
+        esp_wifi_connect();
     if (s_audio_session_open) {
         pet_p4_audio_stream_flush();
         pet_p4_audio_stream_end();
