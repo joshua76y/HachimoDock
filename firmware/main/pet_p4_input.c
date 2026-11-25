@@ -1360,11 +1360,10 @@ static bool apply_local_action(
   if (!binding || strcmp(binding->action, "disabled") == 0) return true;
   if (!state) return false;
   if (strcmp(binding->action, "nes_emulator") == 0) {
-    /* Launch the native NES page from a PC-configured button. Scan the TF card
-     * and open the first ROM; only take over the screen on success. */
-    unsigned count = pet_p4_nes_scan_roms();
-    if (count == 0 || !pet_p4_nes_open(0)) {
-      ESP_LOGW(TAG, "nes launch failed: no playable ROM (count=%u)", count);
+    /* Launch the native NES page from a PC-configured button. Enter the ROM
+     * picker; only take over the screen when at least one ROM was found. */
+    if (!pet_p4_nes_enter()) {
+      ESP_LOGW(TAG, "nes launch failed: no ROM found");
       state->last_update_ms = ts_ms;
       return true;
     }
@@ -1744,6 +1743,20 @@ static bool dispatch_nes_input(
     if (strcmp(gesture, "hold_start") == 0 || strcmp(gesture, "long_press") == 0) {
       pet_p4_nes_request_exit();
     }
+    return true;
+  }
+
+  /* ROM picker: four-way cursor, A/Start loads the highlighted game. */
+  if (pet_p4_nes_picker_active()) {
+    if (strcmp(event_name, "joystick.up") == 0) { pet_p4_nes_picker_move(0, -1); return true; }
+    if (strcmp(event_name, "joystick.down") == 0) { pet_p4_nes_picker_move(0, 1); return true; }
+    if (strcmp(event_name, "knob.rotate_ccw") == 0) { pet_p4_nes_picker_move(-1, 0); return true; }
+    if (strcmp(event_name, "knob.rotate_cw") == 0) { pet_p4_nes_picker_move(1, 0); return true; }
+    if (strcmp(event_name, "button.1.short_press") == 0
+        || strcmp(event_name, "button.3.short_press") == 0) {
+      pet_p4_nes_picker_confirm(); return true;
+    }
+    /* Other keys ignored in the picker. */
     return true;
   }
 

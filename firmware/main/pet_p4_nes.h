@@ -35,9 +35,23 @@ unsigned pet_p4_nes_scan_roms(void);
 const pet_nes_rom_entry_t *pet_p4_nes_rom_at(unsigned index);
 unsigned pet_p4_nes_rom_count(void);
 
-/* Load a ROM into the emulator and start the page. index refers to the scan
+/* Enter the NES page: scan ROMs and show the ROM picker. Returns true if at
+ * least one ROM was found (picker shown). Call scan/open path from the input
+ * action, then the user picks a game with the directional keys. */
+bool pet_p4_nes_enter(void);
+
+/* Load a ROM into the emulator and start playing. index refers to the scan
  * result. Returns true on success. */
 bool pet_p4_nes_open(unsigned index);
+
+/* ROM picker controls (only meaningful while the picker is shown). */
+bool pet_p4_nes_picker_active(void);
+void pet_p4_nes_picker_move(int dx, int dy);
+unsigned pet_p4_nes_picker_cursor(void);
+/* Confirm the highlighted ROM. Returns true if a game started. */
+bool pet_p4_nes_picker_confirm(void);
+/* Leave the running game and return to the ROM picker. */
+void pet_p4_nes_back_to_picker(void);
 
 /* True while the NES page owns the framebuffer and audio. */
 bool pet_p4_nes_active(void);
@@ -64,6 +78,16 @@ bool pet_p4_nes_exit_pending(void);
 
 /* Release the emulator and its PSRAM. Safe to call repeatedly. */
 void pet_p4_nes_close(void);
+
+/* Diagnostics: last scan/open result for the control/nes protocol. */
+typedef struct {
+    unsigned rom_count;
+    bool opened;
+    const char *loaded_name;
+    const char *last_error;
+    uint32_t frames;
+} pet_nes_diag_t;
+pet_nes_diag_t pet_p4_nes_diagnostics(void);
 
 #ifdef __cplusplus
 }

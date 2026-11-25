@@ -52,6 +52,12 @@ static volatile bool s_exit_pending;
 static volatile bool s_active;
 static uint32_t s_frame_index;
 static char s_loaded_name[13];
+static char s_last_error[96];
+
+/* UI mode: ROM picker vs. running game. */
+typedef enum { NES_MODE_IDLE = 0, NES_MODE_PICKER, NES_MODE_PLAY } nes_mode_t;
+static nes_mode_t s_mode;
+static unsigned s_picker_cursor;
 
 /* Serialise ROM list refresh against ROM open. The main loop is the only
  * caller today, but the mutex keeps this safe if a scan is triggered from a
@@ -64,6 +70,68 @@ static inline uint16_t rgb888_to_rgb565(uint32_t c)
     uint16_t g = (uint16_t)((c >> 8) & 0xFCu);
     uint16_t b = (uint16_t)((c >> 0) & 0xF8u);
     return (uint16_t)((r << 8) | (g << 3) | (b >> 3));
+}
+
+/* ------------------------------ tiny bitmap font (5x7 ASCII) ------------- */
+/* ROM names are 8.3 short names (A-Z, 0-9, '.', '_', '-'), so a compact glyph
+ * table is enough for the picker and keeps this module self-contained. */
+static const uint8_t nes_font[][5] = {
+  ['A']={0x7E,0x11,0x11,0x11,0x7E}, ['B']={0x7F,0x49,0x49,0x49,0x36},
+  ['C']={0x3E,0x41,0x41,0x41,0x22}, ['D']={0x7F,0x41,0x41,0x22,0x1C},
+  ['E']={0x7F,0x49,0x49,0x49,0x41}, ['F']={0x7F,0x09,0x09,0x09,0x01},
+  ['G']={0x3E,0x41,0x49,0x49,0x7A}, ['H']={0x7F,0x08,0x08,0x08,0x7F},
+  ['I']={0x00,0x41,0x7F,0x41,0x00}, ['J']={0x20,0x40,0x41,0x3F,0x01},
+  ['K']={0x7F,0x08,0x14,0x22,0x41}, ['L']={0x7F,0x40,0x40,0x40,0x40},
+  ['M']={0x7F,0x02,0x0C,0x02,0x7F}, ['N']={0x7F,0x04,0x08,0x10,0x7F},
+  ['O']={0x3E,0x41,0x41,0x41,0x3E}, ['P']={0x7F,0x09,0x09,0x09,0x06},
+  ['Q']={0x3E,0x41,0x51,0x21,0x5E}, ['R']={0x7F,0x09,0x19,0x29,0x46},
+  ['S']={0x46,0x49,0x49,0x49,0x31}, ['T']={0x01,0x01,0x7F,0x01,0x01},
+  ['U']={0x3F,0x40,0x40,0x40,0x3F}, ['V']={0x1F,0x20,0x40,0x20,0x1F},
+  ['W']={0x7F,0x20,0x18,0x20,0x7F}, ['X']={0x63,0x14,0x08,0x14,0x63},
+  ['Y']={0x07,0x08,0x70,0x08,0x07}, ['Z']={0x61,0x51,0x49,0x45,0x43},
+  ['0']={0x3E,0x51,0x49,0x45,0x3E}, ['1']={0x00,0x42,0x7F,0x40,0x00},
+  ['2']={0x42,0x61,0x51,0x49,0x46}, ['3']={0x21,0x41,0x45,0x4B,0x31},
+  ['4']={0x18,0x14,0x12,0x7F,0x10}, ['5']={0x27,0x45,0x45,0x45,0x39},
+  ['6']={0x3C,0x4A,0x49,0x49,0x30}, ['7']={0x01,0x71,0x09,0x05,0x03},
+  ['8']={0x36,0x49,0x49,0x49,0x36}, ['9']={0x06,0x49,0x49,0x29,0x1E},
+  ['.']={0x00,0x60,0x60,0x00,0x00}, ['_']={0x40,0x40,0x40,0x40,0x40},
+  ['-']={0x08,0x08,0x08,0x08,0x08},
+};
+#define NES_FONT_SLOTS 48
+
+static void nes_fill_rect(uint16_t *fb, int w, int h, int x, int y, int rw, int rh, uint16_t c)
+{
+    for (int yy = y; yy < y + rh && yy < h; yy++) {
+        if (yy < 0) continue;
+        uint16_t *row = fb + (size_t)yy * w;
+        for (int xx = x; xx < x + rw && xx < w; xx++) {
+            if (xx >= 0) row[xx] = c;
+        }
+    }
+}
+
+static void nes_draw_char(uint16_t *fb, int w, int h, int x, int y, char ch, uint16_t c, int scale)
+{
+    unsigned char k = (unsigned char)ch;
+    if (ch >= 'a' && ch <= 'z') k = (unsigned char)(ch - 'a' + 'A');
+    if (k >= NES_FONT_SLOTS) return;
+    const uint8_t *g = nes_font[k];
+    for (int col = 0; col < 5; col++) {
+        for (int row = 0; row < 7; row++) {
+            if (g[col] & (1u << row)) {
+                nes_fill_rect(fb, w, h, x + col * scale, y + row * scale, scale, scale, c);
+            }
+        }
+    }
+}
+
+static void nes_draw_text(uint16_t *fb, int w, int h, int x, int y, const char *s, uint16_t c, int scale)
+{
+    int cx = x;
+    for (const char *p = s; *p; p++) {
+        nes_draw_char(fb, w, h, cx, y, *p, c, scale);
+        cx += 6 * scale;
+    }
 }
 
 /* ------------------------------ audio ring ------------------------------- */
@@ -157,7 +225,8 @@ unsigned pet_p4_nes_scan_roms(void)
 
     DIR *dir = opendir(PET_NES_ROM_DIR);
     if (!dir) {
-        ESP_LOGW(TAG, "ROM dir missing: %s", PET_NES_ROM_DIR);
+        snprintf(s_last_error, sizeof(s_last_error), "cannot open dir %s (check TF mount)", PET_NES_ROM_DIR);
+        ESP_LOGW(TAG, "%s", s_last_error);
         lock_give();
         return 0;
     }
@@ -165,6 +234,7 @@ unsigned pet_p4_nes_scan_roms(void)
     pet_nes_rom_entry_t *table = (pet_nes_rom_entry_t *)heap_caps_malloc(
         sizeof(pet_nes_rom_entry_t) * PET_NES_MAX_ROMS, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (!table) {
+        snprintf(s_last_error, sizeof(s_last_error), "ROM table alloc failed");
         closedir(dir);
         lock_give();
         return 0;
@@ -172,13 +242,16 @@ unsigned pet_p4_nes_scan_roms(void)
 
     struct dirent *ent;
     unsigned count = 0;
+    unsigned skipped = 0;
     while ((ent = readdir(dir)) != NULL && count < PET_NES_MAX_ROMS) {
         if (!is_nes_ext(ent->d_name)) continue;
         char full[96];
         snprintf(full, sizeof(full), "%s/%s", PET_NES_ROM_DIR, ent->d_name);
         struct stat st;
-        if (stat(full, &st) != 0 || st.st_size < 16 || st.st_size > PET_NES_ROM_MAX) continue;
-
+        if (stat(full, &st) != 0 || st.st_size < 16 || st.st_size > PET_NES_ROM_MAX) {
+            skipped++;
+            continue;
+        }
         snprintf(table[count].name, sizeof(table[count].name), "%s", ent->d_name);
         snprintf(table[count].path, sizeof(table[count].path), "%s", full);
         table[count].bytes = (uint32_t)st.st_size;
@@ -188,7 +261,13 @@ unsigned pet_p4_nes_scan_roms(void)
 
     s_roms->entries = table;
     s_roms->count = count;
-    ESP_LOGI(TAG, "found %u NES ROM(s)", count);
+    if (count == 0) {
+        snprintf(s_last_error, sizeof(s_last_error),
+                 "0 ROMs in %s (skipped=%u)", PET_NES_ROM_DIR, skipped);
+    } else {
+        s_last_error[0] = '\0';
+    }
+    ESP_LOGI(TAG, "found %u NES ROM(s) (skipped %u)", count, skipped);
     lock_give();
     return count;
 }
@@ -204,45 +283,110 @@ unsigned pet_p4_nes_rom_count(void)
     return s_roms ? s_roms->count : 0;
 }
 
+/* ------------------------------ ROM picker ------------------------------- */
+
+bool pet_p4_nes_enter(void)
+{
+    lock_take();
+    unsigned count = pet_p4_nes_scan_roms();
+    if (count == 0) {
+        s_mode = NES_MODE_IDLE;
+        s_active = false;
+        lock_give();
+        return false;
+    }
+    /* Keep any previous game loaded, but show the picker first. */
+    s_mode = NES_MODE_PICKER;
+    s_picker_cursor = 0;
+    s_exit_pending = false;
+    s_active = true;
+    lock_give();
+    return true;
+}
+
+bool pet_p4_nes_picker_active(void) { return s_mode == NES_MODE_PICKER; }
+unsigned pet_p4_nes_picker_cursor(void) { return s_picker_cursor; }
+
+void pet_p4_nes_picker_move(int dx, int dy)
+{
+    if (s_mode != NES_MODE_PICKER) return;
+    unsigned count = pet_p4_nes_rom_count();
+    if (count == 0) return;
+    /* Two columns; up/down moves by 2, left/right by 1. Clamp to valid range. */
+    int cur = (int)s_picker_cursor;
+    if (dy < 0) cur -= 2;
+    else if (dy > 0) cur += 2;
+    else if (dx < 0) cur -= 1;
+    else if (dx > 0) cur += 1;
+    if (cur < 0) cur = 0;
+    if (cur >= (int)count) cur = (int)count - 1;
+    s_picker_cursor = (unsigned)cur;
+}
+
+bool pet_p4_nes_picker_confirm(void)
+{
+    if (s_mode != NES_MODE_PICKER) return false;
+    return pet_p4_nes_open(s_picker_cursor);
+}
+
+void pet_p4_nes_back_to_picker(void)
+{
+    lock_take();
+    s_mode = NES_MODE_PICKER;
+    s_active = true;
+    s_exit_pending = false;
+    lock_give();
+}
+
 /* ------------------------------ ROM loading ------------------------------ */
 
 bool pet_p4_nes_open(unsigned index)
 {
     lock_take();
+    s_last_error[0] = '\0';
     const pet_nes_rom_entry_t *rom = pet_p4_nes_rom_at(index);
-    if (!rom) { lock_give(); return false; }
+    if (!rom) {
+        snprintf(s_last_error, sizeof(s_last_error), "no ROM at index %u (count=%u)", index, pet_p4_nes_rom_count());
+        lock_give(); return false;
+    }
 
-    if (s_ctx) {
-        xnes_ctx_free(s_ctx);
-        s_ctx = NULL;
-    }
-    if (s_rom_buf) {
-        heap_caps_free(s_rom_buf);
-        s_rom_buf = NULL;
-    }
+    if (s_ctx) { xnes_ctx_free(s_ctx); s_ctx = NULL; }
+    if (s_rom_buf) { heap_caps_free(s_rom_buf); s_rom_buf = NULL; }
 
     FILE *f = fopen(rom->path, "rb");
     if (!f) {
-        ESP_LOGE(TAG, "open ROM failed: %s", rom->path);
-        lock_give();
-        return false;
+        snprintf(s_last_error, sizeof(s_last_error), "fopen failed: %s", rom->path);
+        ESP_LOGE(TAG, "%s", s_last_error);
+        lock_give(); return false;
     }
-    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); lock_give(); return false; }
+    if (fseek(f, 0, SEEK_END) != 0) {
+        snprintf(s_last_error, sizeof(s_last_error), "fseek failed: %s", rom->path);
+        fclose(f); lock_give(); return false;
+    }
     long size = ftell(f);
-    if (size < 16 || size > PET_NES_ROM_MAX) { fclose(f); lock_give(); return false; }
+    if (size < 16 || size > PET_NES_ROM_MAX) {
+        snprintf(s_last_error, sizeof(s_last_error), "bad ROM size %ld: %s", size, rom->name);
+        fclose(f); lock_give(); return false;
+    }
     rewind(f);
 
     s_rom_buf = (uint8_t *)heap_caps_malloc((size_t)size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (!s_rom_buf) { fclose(f); lock_give(); return false; }
+    if (!s_rom_buf) {
+        snprintf(s_last_error, sizeof(s_last_error), "PSRAM alloc failed (%ld bytes, free=%u)", size,
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
+        fclose(f); lock_give(); return false;
+    }
     size_t got = fread(s_rom_buf, 1, (size_t)size, f);
     fclose(f);
     if (got != (size_t)size) {
+        snprintf(s_last_error, sizeof(s_last_error), "short read %u/%ld", (unsigned)got, size);
         heap_caps_free(s_rom_buf); s_rom_buf = NULL; lock_give(); return false;
     }
 
     s_ctx = xnes_ctx_alloc(s_rom_buf, got);
     if (!s_ctx) {
-        ESP_LOGE(TAG, "xnes_ctx_alloc failed for %s", rom->name);
+        snprintf(s_last_error, sizeof(s_last_error), "xnes_ctx_alloc rejected %s (bad iNES header or mapper?)", rom->name);
+        ESP_LOGE(TAG, "%s", s_last_error);
         heap_caps_free(s_rom_buf); s_rom_buf = NULL; lock_give(); return false;
     }
     xnes_reset(s_ctx);
@@ -258,6 +402,7 @@ bool pet_p4_nes_open(unsigned index)
     s_frame_index = 0;
     s_exit_pending = false;
     snprintf(s_loaded_name, sizeof(s_loaded_name), "%s", rom->name);
+    s_mode = NES_MODE_PLAY;
     s_active = true;
 
     ESP_LOGI(TAG, "started %s (%u bytes)", s_loaded_name, (unsigned)got);
@@ -272,7 +417,7 @@ const char *pet_p4_nes_loaded_name(void) { return s_active ? s_loaded_name : "";
 
 void pet_p4_nes_tick(void)
 {
-    if (!s_active || !s_ctx) return;
+    if (!s_active || s_mode != NES_MODE_PLAY || !s_ctx) return;
 
     /* Advance pulse countdowns and merge into the effective button mask. */
     uint8_t effective = s_buttons;
@@ -316,7 +461,60 @@ void pet_p4_nes_tick(void)
 
 bool pet_p4_nes_draw(uint16_t *fb, int fb_width, int fb_height)
 {
-    if (!s_active || !s_ctx || !fb) return false;
+    if (!s_active || !fb) return false;
+
+    const uint16_t C_BG   = 0x0000;               /* black */
+    const uint16_t C_TEXT = ((0x1Fu << 11) | (0x3Fu << 5) | 0x1Fu); /* white */
+    const uint16_t C_HI   = ((0x1Fu << 11) | (0x20u << 5) | 0x00u); /* yellow */
+    const uint16_t C_BOX  = 0x4208;               /* dim panel */
+
+    if (s_mode == NES_MODE_PICKER) {
+        /* Clear */
+        nes_fill_rect(fb, fb_width, fb_height, 0, 0, fb_width, fb_height, C_BG);
+        nes_draw_text(fb, fb_width, fb_height, 24, 20, "NES GAMES", C_TEXT, 3);
+        unsigned count = pet_p4_nes_rom_count();
+        char buf[16];
+        snprintf(buf, sizeof(buf), "%u GAMES", count);
+        nes_draw_text(fb, fb_width, fb_height, 400, 24, buf, C_TEXT, 2);
+
+        if (count == 0) {
+            nes_draw_text(fb, fb_width, fb_height, 24, 120,
+                          s_last_error[0] ? s_last_error : "NO ROM FOUND", C_HI, 2);
+            nes_draw_text(fb, fb_width, fb_height, 24, 160,
+                          "/sdcard/hachimo/NES/", C_TEXT, 1);
+            return true;
+        }
+
+        /* Two-column grid, 8 rows. Each row: [idx] NAME (8.3). */
+        const int rows = 8;
+        const int col_w = 300;
+        const int row_h = 44;
+        const int start_y = 80;
+        for (unsigned i = 0; i < count && i < rows * 2; i++) {
+            int col = (int)(i / rows);
+            int row = (int)(i % rows);
+            int x = 24 + col * col_w;
+            int y = start_y + row * row_h;
+            bool selected = (i == s_picker_cursor);
+            nes_fill_rect(fb, fb_width, fb_height, x - 4, y - 4, col_w - 12, row_h - 4,
+                          selected ? C_BOX : C_BG);
+            if (selected) {
+                nes_fill_rect(fb, fb_width, fb_height, x - 4, y - 4, col_w - 12, 2, C_HI);
+                nes_fill_rect(fb, fb_width, fb_height, x - 4, y + row_h - 8, col_w - 12, 2, C_HI);
+            }
+            snprintf(buf, sizeof(buf), "%u.", i + 1);
+            nes_draw_text(fb, fb_width, fb_height, x, y, buf,
+                          selected ? C_HI : C_TEXT, 2);
+            const pet_nes_rom_entry_t *rom = pet_p4_nes_rom_at(i);
+            if (rom) nes_draw_text(fb, fb_width, fb_height, x + 60, y, rom->name,
+                                   selected ? C_HI : C_TEXT, 2);
+        }
+        nes_draw_text(fb, fb_width, fb_height, 24, 448,
+                      "MOVE: D-PAD   LOAD: A/START   EXIT: HOLD K", C_TEXT, 1);
+        return true;
+    }
+
+    if (!s_ctx) return false;
 
     /* 256x240 -> 2x = 512x480, centred horizontally in the 640x480 buffer. */
     const int src_w = 256, src_h = 240;
@@ -384,5 +582,17 @@ void pet_p4_nes_close(void)
         s_audio_session_open = false;
     }
     s_loaded_name[0] = '\0';
+    s_last_error[0] = '\0';
     lock_give();
+}
+
+pet_nes_diag_t pet_p4_nes_diagnostics(void)
+{
+    pet_nes_diag_t d;
+    d.rom_count = pet_p4_nes_rom_count();
+    d.opened = s_active && s_ctx != NULL;
+    d.loaded_name = s_loaded_name;
+    d.last_error = s_last_error;
+    d.frames = s_frame_index;
+    return d;
 }
