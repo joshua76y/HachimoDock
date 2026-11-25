@@ -28,6 +28,7 @@
 #define PET_P4_H264_PREFETCH 0
 #endif
 #include "pet_p4_bubble_pixels.h"
+#include "pet_p4_approval_geometry.h"
 
 #include <limits.h>
 #include <errno.h>
@@ -171,8 +172,8 @@ _Static_assert(CONFIG_ESP_H264_DUAL_TASK_CORE == 1,
 #define PET_P4_APPROVAL_CARD_WIDTH 520
 #define PET_P4_APPROVAL_CARD_HEIGHT 352
 #define PET_P4_APPROVAL_CARD_RADIUS 20
-#define PET_P4_APPROVAL_CARD_X ((PET_P4_UI_WIDTH - PET_P4_APPROVAL_CARD_WIDTH) / 2)
-#define PET_P4_APPROVAL_CARD_Y ((PET_P4_UI_HEIGHT - PET_P4_APPROVAL_CARD_HEIGHT) / 2)
+#define PET_P4_APPROVAL_CARD_X PET_APPROVAL_X
+#define PET_P4_APPROVAL_CARD_Y PET_APPROVAL_Y
 #define PET_P4_PAGE_INDICATOR_X 294
 #define PET_P4_PAGE_INDICATOR_Y 16
 #define PET_P4_PAGE_INDICATOR_WIDTH 52
@@ -189,6 +190,10 @@ _Static_assert(CONFIG_ESP_H264_DUAL_TASK_CORE == 1,
 #define PET_P4_NATIVE_OUTPUT_BUFFER_COUNT 2
 
 static const char *TAG = "pet-p4-renderer";
+static unsigned int g_message_page_count = 1;
+unsigned int pet_p4_renderer_message_page_count(void) {
+  return __atomic_load_n(&g_message_page_count, __ATOMIC_RELAXED);
+}
 
 extern const lv_font_t pet_p4_font_cn_16_a4;
 /* 二级汉字二级字库（GB2312 二级 3008 字，A2 灰度）。与主字库同为 16px，
@@ -3549,8 +3554,7 @@ static void draw_bubble(const pet_p4_runtime_state_t *state,
     state ? (view && view->realtime_conversation ? state->conversation_id : state->current_session_id) : "");
   const char *requested_title = view && view->title ? view->title : "";
   const char *requested_body = view && view->body ? view->body : "";
-  renderer_bubble_select(owner, compact ? PET_BUBBLE_COMPACT
-      : view && view->realtime_conversation ? PET_BUBBLE_BODY : PET_BUBBLE_BODY_CLIPPED,
+  renderer_bubble_select(owner, compact ? PET_BUBBLE_COMPACT : PET_BUBBLE_BODY,
     compact ? "" : requested_title, compact && !requested_body[0] ? requested_title : requested_body,
     now_ms, &text);
   if (!compact) {
@@ -3574,16 +3578,18 @@ static void draw_bubble(const pet_p4_runtime_state_t *state,
       fill_round_rect(x + 4, y + 4, w - 8, h - 8, PET_P4_SESSION_CARD_RADIUS - 4, rgb565(237, 249, 242));
     }
     fill_round_rect(x + 10, y + 14, 7, h - 28, 2, selection);
-    unsigned host_pages = realtime ? pet_bubble_pixels_pages(PET_BUBBLE_BODY, body) : 0;
+    unsigned host_pages = pet_bubble_pixels_pages(PET_BUBBLE_BODY, body);
+    if (!realtime && host_pages) __atomic_store_n(&g_message_page_count, host_pages, __ATOMIC_RELAXED);
     uint64_t caption_since = text.since_ms > view->caption_since_ms ? text.since_ms : view->caption_since_ms;
-    unsigned host_page = host_pages ? (unsigned)(((now_ms >= caption_since ? now_ms-caption_since : 0)/2800ULL)%host_pages) : 0;
-    if (realtime && host_pages) pet_bubble_pixels_pin_page(&text,host_page);
+    unsigned host_page = realtime && host_pages ? (unsigned)(((now_ms >= caption_since ? now_ms-caption_since : 0)/2800ULL)%host_pages) : 0;
+    if (!realtime && host_pages) host_page = state->message_page < host_pages ? state->message_page : host_pages - 1;
+    if (host_pages) pet_bubble_pixels_pin_page(&text,host_page);
     if (!(text.pixels && renderer_bubble_draw_pinned(&text, PET_BUBBLE_TITLE, 0, g_framebuffer,
         x + 30, y + 10, w - 82, ink)))
       draw_text_line_vcenter(title, x + 30, y + 10, 38, w - 82, ink, 2, true);
     draw_draft_glyphs(x, y, 46, w);
     if (body[0]) {
-      if (realtime) {
+      {
         bool host_drawn = host_pages && text.pixels && renderer_bubble_draw_pinned(&text,
           PET_BUBBLE_BODY, host_page, g_framebuffer, x + 30, y + 50, w - 60, muted);
         if (!host_drawn) {
@@ -3608,11 +3614,22 @@ static void draw_bubble(const pet_p4_runtime_state_t *state,
               if (cursor == start) { utf8_next(&cursor); }
             }
           }
+          if (!realtime) __atomic_store_n(&g_message_page_count, count ? count : 1, __ATOMIC_RELAXED);
           unsigned long long elapsed = now_ms >= view->caption_since_ms ? now_ms - view->caption_since_ms : 0;
-          unsigned int page = count > 0 ? (unsigned int) ((elapsed / 2800ULL) % count) : 0;
+          unsigned int page = count > 0 ? (realtime ? (unsigned int) ((elapsed / 2800ULL) % count)
+            : (state->message_page < count ? state->message_page : count - 1)) : 0;
           draw_card_body_lines(count ? pages[page] : body, x + 30, y + 50, w - 60, muted, NULL);
         }
-      } else draw_card_body_lines(body, x + 30, y + 50, w - 60, muted, &text);
+        if (!realtime && (host_pages > 1 || state->message_chunk_count > 1)) {
+          char indicator[40];
+          unsigned shown_page = host_pages ? host_page + 1 : 1;
+          if (state->message_chunk_count > 1)
+            snprintf(indicator, sizeof(indicator), "%u/%u  %u/%u", state->message_chunk_index + 1,
+              state->message_chunk_count, shown_page, host_pages ? host_pages : 1);
+          else snprintf(indicator, sizeof(indicator), "%u/%u", shown_page, host_pages ? host_pages : 1);
+          draw_text_line_vcenter(indicator, x + w - 140, y + h - 20, 18, 125, muted, 1, false);
+        }
+      }
     }
     if (realtime) draw_text_line_vcenter(view->conversation_history ? "回看" : "对话", x + w - 78, y + 14, 30, 64, selection, 1, true);
     else draw_status_marker(status, now_ms, x + w - 26, y + 26);

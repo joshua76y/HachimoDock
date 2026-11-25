@@ -58,6 +58,7 @@ static struct {
   int bars;
   int host;            /* 主机（PC）在线 0/1 */
   unsigned int keys;   /* 按键实时电平位图：bit i = 第 i 个键按下（低电平有效） */
+  unsigned int unread;
 } s_shown = {.batt = -999, .bars = -1, .keys = 0xFFFFFFFFu};
 
 /* ── 基础绘制 ─────────────────────────────────────────────────────── */
@@ -203,11 +204,16 @@ static const char *followed_agent_for_badge(const pet_p4_runtime_state_t *state)
 
 /* A compact neutral robot mark makes the followed channel scannable without
  * pretending to reproduce third-party product logos. */
-static void draw_agent_badge(const char *agent) {
+static void draw_agent_badge(const char *agent, unsigned int unread) {
   const int x = 14, y = 442;
   const uint16_t accent = agent_accent(agent);
   fill(14, 414, W - 28, 1, C_LINE);
   text("AGENT", x, 423, C_DIM, 1);
+  if (unread) {
+    /* Envelope: a quiet indicator that another Agent has unseen activity. */
+    frame(120, 423, 20, 13, C_ACCENT);
+    for (int i = 0; i < 8; i++) { put(121 + i, 424 + i / 2, C_ACCENT); put(138 - i, 424 + i / 2, C_ACCENT); }
+  }
   frame(x + 1, y + 3, 25, 19, accent);
   fill(x + 12, y, 3, 4, accent);       /* antenna */
   fill(x + 5, y + 9, 4, 4, accent);    /* left eye */
@@ -316,7 +322,7 @@ static const char *page_word(const pet_p4_runtime_state_t *st) {
 
 static void redraw(const char *clock, const char *date, const char *net,
                    const char *state, const char *page, int batt, int bars,
-                   int host_online, unsigned int keys, const char *agent) {
+                   int host_online, unsigned int keys, const char *agent, unsigned int unread) {
   fill(0, 0, W, H, C_BG);
 
   /* 精简版：只留时间/日期/网络/电量/按键。
@@ -398,7 +404,7 @@ static void redraw(const char *clock, const char *date, const char *net,
                  (keys & (1u << bits[i])) != 0);
   }
 
-  draw_agent_badge(agent);
+  draw_agent_badge(agent, unread);
   fill(0, H - 1, W, 1, C_LINE);
 }
 
@@ -464,7 +470,7 @@ void pet_p4_panel_chrome_tick(const pet_p4_runtime_state_t *state, unsigned long
   if (strcmp(s_shown.clock, clock) == 0 && strcmp(s_shown.date, date) == 0 &&
       strcmp(s_shown.net, net) == 0 && strcmp(s_shown.state, word) == 0 &&
       strcmp(s_shown.page, page) == 0 && s_shown.batt == batt && s_shown.bars == bars &&
-      strcmp(s_shown.agent, agent) == 0 && s_shown.host == host_online && s_shown.keys == keys) {
+      strcmp(s_shown.agent, agent) == 0 && s_shown.host == host_online && s_shown.keys == keys && s_shown.unread == state->unread_other_agents) {
     return;
   }
 
@@ -478,8 +484,9 @@ void pet_p4_panel_chrome_tick(const pet_p4_runtime_state_t *state, unsigned long
   s_shown.bars = bars;
   s_shown.host = host_online;
   s_shown.keys = keys;
+  s_shown.unread = state->unread_other_agents;
 
-  redraw(clock, date, net, word, page, batt, bars, host_online, keys, agent);
+  redraw(clock, date, net, word, page, batt, bars, host_online, keys, agent, state->unread_other_agents);
   s_dirty = true;
 }
 

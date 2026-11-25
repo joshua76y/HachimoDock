@@ -39,6 +39,8 @@ typedef struct {
 
 esp_err_t pet_p4_input_init(void);
 esp_err_t pet_p4_input_reset_config(void);
+bool pet_p4_input_approval_decide(pet_p4_runtime_state_t *state, pet_p4_send_line_fn send_line,
+    void *ctx, bool allow, unsigned long long now_ms);
 void pet_p4_input_process(
   pet_p4_runtime_state_t *state,
   pet_p4_send_line_fn send_line,

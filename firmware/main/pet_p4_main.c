@@ -1814,7 +1814,14 @@ static esp_err_t init_storage(void) {
 static void sd_boot_task(void *arg) {
   (void) arg;
   vTaskDelay(pdMS_TO_TICKS(1500));
-  pet_p4_sd_init();
+  if (pet_p4_sd_init() && g_state_mutex
+      && xSemaphoreTake(g_state_mutex, portMAX_DELAY) == pdTRUE) {
+    /* Flash/built-in assets remain visible during the delayed mount.  Only
+     * after SDMMC is ready may a persisted TF appearance replace that safe
+     * boot fallback. */
+    (void) pet_p4_protocol_restore_active_tf_asset(&g_state);
+    xSemaphoreGive(g_state_mutex);
+  }
   vTaskDelete(NULL);
 }
 

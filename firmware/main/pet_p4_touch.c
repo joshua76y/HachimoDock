@@ -1,5 +1,7 @@
 #include "pet_p4_touch.h"
 #include "pet_p4_conversation.h"
+#include "pet_p4_input.h"
+#include "pet_p4_approval_geometry.h"
 
 #include <stdatomic.h>
 #include <stdio.h>
@@ -58,6 +60,9 @@ typedef struct {
 static bool g_test_stroke;
 static bool g_component_stroke;
 static bool g_app_stroke;
+static bool g_approval_stroke;
+static int g_approval_choice;
+static char g_approval_request[PET_P4_APPROVAL_REQUEST_ID_MAX];
 
 void pet_p4_touch_health(pet_p4_touch_health_t *out) {
   if (!out) return;
@@ -511,6 +516,33 @@ void pet_p4_touch_process(
   touch_sample_t sample;
   if (!g_touch_queue) return;
   while (xQueueReceive(g_touch_queue, &sample, 0) == pdTRUE) {
+    /* The modal owns the entire touch stroke, even over a running component.
+     * Require a fresh down and up in the same button for the same request. */
+    if ((state && state->approval_active) || g_approval_stroke) {
+      if (sample.has_pointer && sample.pointer.kind == PET_P4_POINTER_DOWN) {
+        g_approval_stroke = state && state->approval_active;
+        g_approval_choice = 0;
+        g_approval_request[0] = '\0';
+        if (g_approval_stroke && sample.pointer.ts_ms >= state->approval_started_ms
+            && monotonic_ms() - sample.pointer.ts_ms <= 150) {
+          g_approval_choice = pet_approval_button_hit(sample.pointer.x, sample.pointer.y);
+          snprintf(g_approval_request, sizeof(g_approval_request), "%s", state->approval_request_id);
+        }
+      }
+      if (sample.has_gesture && sample.gesture.gesture == PET_P4_TOUCH_TAP
+          && g_approval_stroke && g_approval_choice && state && state->approval_active
+          && !strcmp(g_approval_request, state->approval_request_id)
+          && pet_approval_button_hit(sample.gesture.x, sample.gesture.y) == g_approval_choice
+          && monotonic_ms() - sample.gesture.ts_ms <= 150) {
+        (void)pet_p4_input_approval_decide(state, send_line, ctx, g_approval_choice == 1, monotonic_ms());
+      }
+      if (sample.has_pointer && (sample.pointer.kind == PET_P4_POINTER_UP
+          || sample.pointer.kind == PET_P4_POINTER_CANCEL)) {
+        g_approval_stroke = false; g_approval_choice = 0; g_approval_request[0] = '\0';
+      }
+      g_test_stroke = g_component_stroke = g_app_stroke = false;
+      continue;
+    }
     bool test = state && !pet_p4_conversation_active(state) && !strcmp(state->screen_page, "touch_test");
     bool component = state && !pet_p4_conversation_active(state) && !strcmp(state->screen_page,"app")
       && pet_p4_miniapp_slicing_active();

@@ -1,3 +1,4 @@
+#include <limits.h>
 /*
  * [Input] JSON-line control/state envelopes from USB-UART and native USB.
  * [Output] validated runtime updates, ACK/NACK responses, persisted input
@@ -88,6 +89,7 @@
 #define PET_P4_ASSET_BEGIN_GC_SLICE_BYTES (4 * 1024)
 #define PET_P4_JSON_SAFE_INTEGER_MAX 9007199254740991ULL
 #define PET_P4_ASSET_SLOT_MARKER PET_P4_SPIFFS_PREFIX "/p4slot.txt"
+#define PET_P4_ASSET_TF_MARKER PET_P4_SPIFFS_PREFIX "/p4tf.txt"
 #define PET_P4_SESSION_NOTICE_MS 2200ULL
 /* DSH approval deadlines: the plugin/PC bridge use Unix epoch milliseconds,
  * while the device only has a boot-relative monotonic clock. 2020-01-01 is far
@@ -690,6 +692,50 @@ static void read_active_slot_marker(void) {
   }
 }
 
+/* A card pack is an independent asset source, not an alternative encoding of
+ * flash slot 1.  Keep its durable selection in a separate, self-describing
+ * marker so boot never combines a card manifest with unrelated SPIFFS bytes. */
+static bool pack_id_is_valid(const char *pack_id) {
+  if (!pack_id || strlen(pack_id) != PET_P4_PACK_ID_MAX - 1) return false;
+  for (size_t index = 0; pack_id[index]; index++) {
+    char value = pack_id[index];
+    if (!((value >= '0' && value <= '9') || (value >= 'a' && value <= 'f'))) return false;
+  }
+  return true;
+}
+
+static bool read_active_tf_marker(char *pack_id, size_t pack_id_size) {
+  char marker[PET_P4_PACK_ID_MAX + 4] = {0};
+  FILE *file;
+  size_t bytes;
+  if (!pack_id || pack_id_size < PET_P4_PACK_ID_MAX) return false;
+  file = fopen(PET_P4_ASSET_TF_MARKER, "rb");
+  if (!file) return false;
+  bytes = fread(marker, 1, sizeof(marker) - 1, file);
+  bool closed = fclose(file) == 0;
+  if (!closed || bytes != PET_P4_PACK_ID_MAX + 3 || memcmp(marker, "tf:", 3) != 0
+      || marker[PET_P4_PACK_ID_MAX + 2] != '\n') return false;
+  marker[PET_P4_PACK_ID_MAX + 2] = '\0';
+  if (!pack_id_is_valid(marker + 3)) return false;
+  memcpy(pack_id, marker + 3, PET_P4_PACK_ID_MAX);
+  return true;
+}
+
+static bool write_asset_tf_activation_marker(const char *pack_id) {
+  char observed[PET_P4_PACK_ID_MAX] = {0};
+  FILE *file;
+  if (!pack_id_is_valid(pack_id)) return false;
+  file = fopen(PET_P4_ASSET_TF_MARKER, "wb");
+  if (!file) return false;
+  bool written = fprintf(file, "tf:%s\n", pack_id) == PET_P4_PACK_ID_MAX + 3;
+  if (fclose(file) != 0) written = false;
+  return written && read_active_tf_marker(observed, sizeof(observed)) && !strcmp(observed, pack_id);
+}
+
+static bool clear_active_tf_marker(void) {
+  return remove(PET_P4_ASSET_TF_MARKER) == 0 || errno == ENOENT;
+}
+
 bool pet_p4_asset_set_active_slot(int slot) {
   FILE *file;
   if (!slot_is_valid(slot)) return false;
@@ -1233,6 +1279,10 @@ static void send_asset_slot_query_ack(pet_p4_runtime_state_t *state,const cJSON 
   }
   appearance_io_observation_t before=appearance_io_observe(state);
   int slot=atomic_load_explicit(&g_asset_active_slot,memory_order_acquire);
+  char tf_pack[PET_P4_PACK_ID_MAX]={0};
+  bool tf_source=slot==PET_P4_RAW_APPEARANCE_SLOT
+    && pet_p4_raw_assets_tf_active()
+    && pet_p4_raw_assets_tf_pack_id(tf_pack,sizeof(tf_pack));
   unsigned revision=state->asset_revision;uint64_t generation=g_appearance_session.generation;
   bool video_snapshot=slot==PET_P4_RAW_APPEARANCE_SLOT&&asset_query_snapshot_videos(&state->asset_catalog);
   /* The read owns exclusion too; it is not an active appearance mutation and
@@ -1243,8 +1293,8 @@ static void send_asset_slot_query_ack(pet_p4_runtime_state_t *state,const cJSON 
     g_appearance_session.operation_active=false;state->asset_transfer_active=false;
     (void)pet_resources_device_finish(lease);pet_resources_device_revoke(owner);return;
   }
-  cJSON *payload=cJSON_CreateObject(),*slots=cJSON_CreateArray();
-  bool ok=payload&&slots;
+  cJSON *payload=cJSON_CreateObject(),*slots=cJSON_CreateArray(),*tf_packs=cJSON_CreateArray();
+  bool ok=payload&&slots&&tf_packs;
   if(ok){
     ok=cJSON_AddStringToObject(payload,"transferId",id?id:"")
       &&cJSON_AddStringToObject(payload,"phase","slot-query")
@@ -1252,6 +1302,24 @@ static void send_asset_slot_query_ack(pet_p4_runtime_state_t *state,const cJSON 
       &&cJSON_AddBoolToObject(payload,"systemCues",true)
       &&cJSON_AddBoolToObject(payload,"ok",true);
     if(ok&&slot_is_valid(slot))ok=cJSON_AddNumberToObject(payload,"activeSlot",slot)!=NULL;
+    if(ok&&tf_source)ok=cJSON_AddStringToObject(payload,"activeSource","tf")
+      &&cJSON_AddStringToObject(payload,"activePackId",tf_pack);
+    else if(ok&&slot_is_valid(slot)){
+      char active_pack[PET_P4_PACK_ID_MAX]={0};
+      if(read_ready_slot_pack_id(slot,active_pack,sizeof(active_pack))){
+        ok=cJSON_AddStringToObject(payload,"activeSource",
+            slot==PET_P4_BUILTIN_APPEARANCE_SLOT?"builtin":"flash")
+          &&cJSON_AddStringToObject(payload,"activePackId",active_pack);
+      }
+    }
+    if(ok&&tf_source){
+      cJSON *entry=cJSON_CreateObject();
+      ok=entry&&cJSON_AddStringToObject(entry,"packId",tf_pack)
+        &&cJSON_AddBoolToObject(entry,"complete",true)
+        &&cJSON_AddItemToArray(tf_packs,entry);
+      if(ok)entry=NULL;
+      cJSON_Delete(entry);
+    }
     for(int i=0;ok&&i<PET_P4_ASSET_SLOT_COUNT;i++){
       char pack[PET_P4_PACK_ID_MAX];bool valid=read_ready_slot_pack_id(i,pack,sizeof(pack));
       cJSON *entry=cJSON_CreateObject();
@@ -1266,6 +1334,7 @@ static void send_asset_slot_query_ack(pet_p4_runtime_state_t *state,const cJSON 
       cJSON_Delete(entry);
     }
     if(ok&&cJSON_AddItemToObject(payload,"slots",slots))slots=NULL;else ok=false;
+    if(ok&&cJSON_AddItemToObject(payload,"tfPacks",tf_packs))tf_packs=NULL;else ok=false;
   }
   g_asset_query_io_end(g_asset_query_io_context);
   bool current=g_appearance_session.generation==generation&&g_appearance_session.operation_active
@@ -1296,7 +1365,7 @@ static void send_asset_slot_query_ack(pet_p4_runtime_state_t *state,const cJSON 
 #undef OBS
     if(ok)ok=cJSON_AddNumberToObject(payload,"nativeIoEpoch",after.native_epoch)!=NULL;
   }
-  cJSON_Delete(slots);
+  cJSON_Delete(slots);cJSON_Delete(tf_packs);
   if(ok&&current){send_topic_payload(send,route,"asset/ack",payload);payload=NULL;}
   else if(payload)send_asset_ack(send,route,id,"slot-query",NULL,false,"appearance read snapshot unavailable");
   cJSON_Delete(payload);g_asset_query_io_end(g_asset_query_io_context);
@@ -1327,6 +1396,53 @@ static bool read_file_stat(const char *fs_path, unsigned long long *size, unsign
   if (size) *size = local_size;
   if (checksum) *checksum = local_checksum;
   return true;
+}
+
+static bool load_active_tf_asset_manifest(pet_p4_runtime_state_t *state) {
+  char pack_id[PET_P4_PACK_ID_MAX] = {0};
+  char open_error[64] = {0};
+  static EXT_RAM_BSS_ATTR char manifest[PET_P4_TF_MANIFEST_MAX];
+  /* The catalogue is tens of KiB; the SD boot task has only a 4 KiB stack.
+   * This restore is serialized by the state mutex and is run once at boot. */
+  static EXT_RAM_BSS_ATTR pet_p4_asset_catalog_t catalog;
+  cJSON *root;
+  const cJSON *manifest_pack;
+
+  if (!state || !read_active_tf_marker(pack_id, sizeof(pack_id))) return false;
+  if (!pet_p4_raw_assets_tf_manifest_read(pack_id, manifest, sizeof(manifest))) goto invalid;
+  root = cJSON_ParseWithOpts(manifest, NULL, true);
+  manifest_pack = root ? cJSON_GetObjectItemCaseSensitive(root, "packId") : NULL;
+  bool valid = cJSON_IsObject(root) && cJSON_IsString(manifest_pack)
+    && manifest_pack->valuestring && !strcmp(manifest_pack->valuestring, pack_id)
+    && pet_p4_protocol_source_valid(manifest);
+  cJSON_Delete(root);
+  if (!valid) goto invalid;
+  pet_p4_asset_catalog_init(&catalog);
+  if (!pet_p4_asset_catalog_parse(&catalog, manifest) || catalog.count == 0) goto invalid;
+  if (!pet_p4_raw_assets_open_tf(pack_id, open_error, sizeof(open_error))) goto invalid;
+
+  copy_text(state->asset_manifest_json, sizeof(state->asset_manifest_json), manifest);
+  state->asset_catalog = catalog;
+  state->asset_family_count = catalog.count;
+  state->asset_revision += 1;
+  g_asset_active_slot = PET_P4_RAW_APPEARANCE_SLOT;
+  ESP_LOGI(TAG, "restored TF appearance %.8s families=%u", pack_id, catalog.count);
+  return true;
+
+invalid:
+  /* The card changed or is incomplete.  Forget only its selection and retain
+   * every flash slot so normal flash/built-in fallback remains available. */
+  (void)clear_active_tf_marker();
+  ESP_LOGW(TAG, "startup TF appearance unavailable; falling back to flash");
+  return false;
+}
+
+bool pet_p4_protocol_restore_active_tf_asset(pet_p4_runtime_state_t *state) {
+  /* SDMMC is deliberately initialized by a later background task.  The
+   * remembered TF marker is allowed to survive early boot, but card IO is not:
+   * probing FATFS before that task owns and initializes the bus panics P4. */
+  if (!pet_p4_sd_mounted()) return false;
+  return load_active_tf_asset_manifest(state);
 }
 
 void pet_p4_load_asset_manifest(pet_p4_runtime_state_t *state) {
@@ -1725,7 +1841,10 @@ static void handle_asset_activate(
   const char *expected = json_string(payload, "packId");
   const cJSON *slot_item = cJSON_GetObjectItemCaseSensitive(payload, "slot");
   uint32_t number = 0;
-  const char *error = "appearance activation unavailable";
+  /* This buffer is also used by the TF fallback failure path.  A card image
+   * without its sidecar manifest is recoverable and must return a negative
+   * ACK; it must never format through a pointer to a string literal. */
+  char error[128] = "appearance activation unavailable";
   if (!state || !g_asset_query_io_begin || !g_asset_query_io_end
       || !asset_phase_send_current(send_line, ctx)) return;
   if (!pet_appearance_size(cJSON_IsNumber(slot_item) ? slot_item->valuedouble : -1, &number)
@@ -1760,68 +1879,52 @@ static void handle_asset_activate(
   const int slot = (int)number, old_slot = g_asset_active_slot;
   const unsigned revision = state->asset_revision;
   asset_activation_snapshot_t *next = NULL;
-  bool ok = false, marker_attempted = false, unlocked = false, same = false;
+  bool ok = false, marker_attempted = false, unlocked = false, same = false, tf_source = false;
   if (!g_asset_query_io_begin(g_asset_query_io_context)) goto done;
   unlocked = true;
   next = calloc(1, sizeof(*next));
-  if (!next) {error = "appearance activation workspace unavailable"; goto relock;}
-  /* 命中顺序：flash 槽位优先，其次 TF 卡，两者都没有才让桌面端重传。
-   * 先关闭已有的卡源，保证同 pack 在 flash 里时不会被卡的旧句柄顶掉。 */
-  if (pet_p4_raw_assets_tf_active()) pet_p4_raw_assets_close_tf();
-  bool prepared = prepare_asset_activation(slot, expected, next);
+  if (!next) {snprintf(error, sizeof(error), "%s", "appearance activation workspace unavailable"); goto relock;}
+  /* Flash is checked first. A TF pack remains an independent source: unlike
+   * a flash slot it must never publish SPIFFS manifest/ready/active markers.
+   * In particular, do not close the currently rendered card source before a
+   * replacement pack has passed both manifest and raw-header validation. */
+  char flash_pack[PET_P4_PACK_ID_MAX];
+  bool flash_matches = pet_p4_raw_assets_committed_pack_id_for_slot(slot, flash_pack, sizeof(flash_pack))
+    && strcmp(flash_pack, expected) == 0;
+  bool prepared = flash_matches && prepare_asset_activation(slot, expected, next);
   if (!prepared && slot == PET_P4_RAW_APPEARANCE_SLOT) {
     char tf_error[64] = {0};
-    if (pet_p4_raw_assets_open_tf(expected, tf_error, sizeof(tf_error))) {
-      /* The card copy is not the pack the SPIFFS manifest/ready-marker last
-       * described. A desktop-written card image carries its manifest as
-       * <pack8>.MAN on the card: publish it so the activation checks pass
-       * (same files the wire transfer would have written). The buffer is
-       * static because the protocol task stack cannot hold 12 KiB — a stack
-       * copy here overflows and reboots the board mid-activation. */
-      static EXT_RAM_BSS_ATTR char card_manifest[PET_P4_TF_MANIFEST_MAX];
-      char manifest_path[PET_P4_FS_PATH_MAX];
-      char marker_path[PET_P4_FS_PATH_MAX];
-      bool have_manifest = pet_p4_raw_assets_tf_manifest_read(expected, card_manifest, sizeof(card_manifest));
-      ESP_LOGI("pet-p4-proto", "TF activate: open ok, manifest read=%d", have_manifest);
-      bool published = false;
-      if (have_manifest
-          && p4_asset_manifest_path_for_candidate(slot, manifest_path, sizeof(manifest_path))
-          && p4_asset_ready_marker_path(slot, marker_path, sizeof(marker_path))) {
-        FILE *out = fopen(manifest_path, "wb");
-        published = false;
-        if (out) {
-          size_t len = strlen(card_manifest);
-          published = fwrite(card_manifest, 1, len, out) == len;
-          if (fclose(out) != 0) published = false;
-        }
-        if (published) {
-          out = fopen(marker_path, "wb");
-          if (out) {
-            size_t len = strlen(expected);
-            published = fwrite(expected, 1, len, out) == len;
-            if (fclose(out) != 0) published = false;
-          }
-        }
-        ESP_LOGI("pet-p4-proto", "TF activate: manifest publish=%d", published);
-        if (!published) pet_p4_raw_assets_close_tf();
-      } else {
-        pet_p4_raw_assets_close_tf();
-      }
-      memset(next, 0, sizeof(*next));
-      prepared = prepare_asset_activation(slot, expected, next);
-      ESP_LOGI("pet-p4-proto", "TF activate: retry prepare=%d", prepared);
-      if (!prepared) {
-        char actual_pack[PET_P4_PACK_ID_MAX];
-        bool ready = read_ready_slot_pack_id(slot, actual_pack, sizeof(actual_pack));
-        snprintf(error, sizeof(error), "TF card activation failed: published=%d ready=%d slot_pack=%.12s",
-                 published, ready, ready ? actual_pack : "");
-        pet_p4_raw_assets_close_tf();
-      }
+    /* Static external RAM avoids overflowing the protocol worker stack. */
+    static EXT_RAM_BSS_ATTR char card_manifest[PET_P4_TF_MANIFEST_MAX];
+    bool have_manifest = pet_p4_raw_assets_tf_manifest_read(expected, card_manifest, sizeof(card_manifest));
+    cJSON *root = have_manifest ? cJSON_ParseWithOpts(card_manifest, NULL, true) : NULL;
+    const cJSON *pack = root ? cJSON_GetObjectItemCaseSensitive(root, "packId") : NULL;
+    bool manifest_matches = cJSON_IsObject(root) && cJSON_IsString(pack)
+      && pack->valuestring && !strcmp(pack->valuestring, expected)
+      && pet_p4_protocol_source_valid(card_manifest)
+      && pet_p4_asset_catalog_parse(&next->catalog, card_manifest)
+      && next->catalog.count > 0;
+    cJSON_Delete(root);
+    if (manifest_matches && pet_p4_raw_assets_open_tf(expected, tf_error, sizeof(tf_error))) {
+      copy_text(next->manifest, sizeof(next->manifest), card_manifest);
+      copy_text(next->pack_id, sizeof(next->pack_id), expected);
+      prepared = true;
+      tf_source = true;
+    } else {
+      snprintf(error, sizeof(error), "TF card activation failed: %s",
+               tf_error[0] ? tf_error : "manifest missing or invalid");
     }
   }
-  if (!pet_resources_device_current(lease)
-      || !prepared) {
-    error = "appearance pack is not present in requested slot or failed verification"; goto relock;
+  if (!pet_resources_device_current(lease) || !prepared) {
+    /* Keep the TF diagnostic when one exists. Replacing it with the generic
+     * verification error made incomplete card sidecars impossible for the
+     * desktop to distinguish from an ordinary cache miss. */
+    if (!pet_resources_device_current(lease)) {
+      snprintf(error, sizeof(error), "%s", "appearance activation storage lease expired");
+    } else if (!error[0] || !strcmp(error, "appearance activation unavailable")) {
+      snprintf(error, sizeof(error), "%s", "appearance pack is not present in requested slot or failed verification");
+    }
+    goto relock;
   }
   /* Reacquire before granting the only persistent write. Payload and physical
    * resources have not changed, even while main/input remained runnable. */
@@ -1831,7 +1934,7 @@ static void handle_asset_activate(
       || !pet_p4_appearance_owned(send_line, ctx, id, PET_APPEARANCE_SERIAL)
       || g_asset_active_slot != old_slot || state->asset_revision != revision
       || !pet_resources_device_current(lease)) {
-    error = "appearance activation ownership changed"; goto done;
+    snprintf(error, sizeof(error), "%s", "appearance activation ownership changed"); goto done;
   }
   same = slot == old_slot && state->asset_family_count == next->catalog.count
     && !strcmp(state->asset_manifest_json, next->manifest);
@@ -1840,10 +1943,13 @@ static void handle_asset_activate(
   /* Same-slot activation still verifies disk bytes, but need not rewrite an
    * already published exact snapshot. Local/cache IDs alone never admit it. */
   if (!same) {
-    if (!asset_phase_send_current(send_line, ctx)) {error = "appearance route retired before marker"; goto relock;}
+    if (!asset_phase_send_current(send_line, ctx)) {snprintf(error, sizeof(error), "%s", "appearance route retired before marker"); goto relock;}
     marker_attempted = true;
-    if (!write_asset_activation_marker(slot)) {
-      error = "appearance marker outcome unknown; do not replay"; goto relock;
+    bool marker_ok = tf_source
+      ? write_asset_tf_activation_marker(expected)
+      : clear_active_tf_marker() && write_asset_activation_marker(slot);
+    if (!marker_ok) {
+      snprintf(error, sizeof(error), "%s", "appearance marker outcome unknown; do not replay"); goto relock;
     }
   }
   g_asset_query_io_end(g_asset_query_io_context); unlocked = false;
@@ -1852,7 +1958,7 @@ static void handle_asset_activate(
       || !pet_p4_appearance_owned(send_line, ctx, id, PET_APPEARANCE_SERIAL)
       || g_asset_active_slot != old_slot || state->asset_revision != revision
       || !pet_resources_device_current(lease)) {
-    error = "appearance publication outcome unknown; do not replay"; goto done;
+    snprintf(error, sizeof(error), "%s", "appearance publication outcome unknown; do not replay"); goto done;
   }
   /* Publication is only a bounded RAM snapshot; no parser, IO, free or TX. */
   g_asset_active_slot = slot;
@@ -1869,7 +1975,7 @@ done:
    * generation's owner or replaying a write is never a recovery strategy. */
   if (!ok && marker_attempted) {
     g_appearance_session.recovery_blocked = true;
-    error = "appearance activation outcome unknown; do not replay";
+    snprintf(error, sizeof(error), "%s", "appearance activation outcome unknown; do not replay");
   }
   if (ok || !marker_attempted) (void)pet_p4_appearance_end(send_line, ctx, id, PET_APPEARANCE_SERIAL);
   (void)pet_resources_device_finish(lease); pet_resources_device_revoke(owner);
@@ -2406,6 +2512,7 @@ void pet_p4_state_clear_approval(pet_p4_runtime_state_t *state) {
   state->approval_tool[0] = '\0';
   state->approval_reason[0] = '\0';
   state->approval_expires_ms = 0;
+  state->approval_started_ms = 0;
 }
 
 bool pet_p4_state_approval_pending(
@@ -2434,6 +2541,7 @@ bool pet_p4_state_begin_approval(
   copy_text(state->approval_tool, sizeof(state->approval_tool), tool);
   copy_text(state->approval_reason, sizeof(state->approval_reason), reason);
   state->approval_expires_ms = expires_ms;
+  state->approval_started_ms = (unsigned long long)(esp_timer_get_time() / 1000ULL);
   state->approval_active = true;
   return true;
 }
@@ -3770,6 +3878,9 @@ static char g_last_stopped_cue_session[PET_P4_SESSION_QUEUE_ID_MAX];
 static unsigned long long g_last_stopped_cue_revision;
 
 static void handle_session_current(pet_p4_runtime_state_t *state, const cJSON *payload) {
+  const cJSON *unread = cJSON_GetObjectItemCaseSensitive(payload, "unreadOtherAgents");
+  if (cJSON_IsNumber(unread) && unread->valuedouble >= 0 && unread->valuedouble <= 99)
+    state->unread_other_agents = (unsigned int) unread->valuedouble;
   const char *session_id = json_string(payload, "sessionId");
   const char *agent_id = json_string(payload, "agentId");
   const char *title = json_string(payload, "title");
@@ -3786,6 +3897,19 @@ static void handle_session_current(pet_p4_runtime_state_t *state, const cJSON *p
   unsigned long long count = json_u64(payload, "count", 0);
   unsigned long long now_ms = (unsigned long long) (esp_timer_get_time() / 1000ULL);
   bool agent_changed = strcmp(state->current_session_agent, agent_id) != 0;
+  bool message_session_changed = agent_changed || strcmp(state->current_session_id, session_id) != 0;
+  unsigned int revision = (unsigned int) json_u64(payload, "messageRevision", 0);
+  unsigned int chunk_index = (unsigned int) json_u64(payload, "messageChunkIndex", 0);
+  unsigned int chunk_count = (unsigned int) json_u64(payload, "messageChunkCount", 1);
+  if (message_session_changed || revision != state->message_revision) state->message_page = 0;
+  else if (chunk_index != state->message_chunk_index) {
+    const cJSON *tail = cJSON_GetObjectItemCaseSensitive(payload, "messageChunkTail");
+    state->message_page = cJSON_IsTrue(tail) ? UINT_MAX : 0;
+  }
+  state->message_revision = revision;
+  state->message_chunk_index = chunk_index;
+  state->message_chunk_count = chunk_count ? chunk_count : 1;
+  state->message_truncated = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(payload, "messageTruncated"));
 
   state->session_snapshot_last_seen_ms = now_ms;
 

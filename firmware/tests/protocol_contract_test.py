@@ -1745,7 +1745,7 @@ def test_p4_rgb565_output_uses_matching_rgb_panel_order():
     assert "rgb565(184, 97, 49)" in component_center
     assert "rgb565(31, 163, 255)" not in component_center
     assert "Pre-swap red/blue" not in renderer
-    assert re.search(r'set\(PROJECT_VER "0\.7\.103-p4-r[0-9]+"\)',project)
+    assert re.search(r'set\(PROJECT_VER "0\.7\.105-p4-r[0-9]+"\)',project)
 
 
 def test_p4_renderer_keeps_screen_visible_when_assets_are_unusable():
@@ -1830,7 +1830,7 @@ def test_p4_ab_firmware_ota_is_verified_acknowledged_and_exposed_by_pc():
     tauri_config = read_workspace("pc/src-tauri/tauri.conf.json")
     resource_preflight = read_workspace("pc/scripts/prepare-desktop-resources.mjs")
 
-    assert re.search(r'set\(PROJECT_VER "0\.7\.103-p4-r[0-9]+"\)',project)
+    assert re.search(r'set\(PROJECT_VER "0\.7\.105-p4-r[0-9]+"\)',project)
     assert "esp_app_get_description()" in protocol
     assert "PET_P4_FW_VERSION" not in protocol
     assert '"pet_p4_ota.c"' in cmake
@@ -2875,6 +2875,253 @@ def test_p4_gallery_writes_direct_raw_images_to_tf_without_flash_slots():
                       gallery.index("const requestAppearanceDelete")]
     assert "usb_sync_appearance\"" not in handler
     assert "appearance-tf" not in handler
+
+
+def test_p4_tf_gallery_retries_a_lost_chunk_ack_and_never_closes_a_marker_pointer():
+    """A lost UART ACK is recoverable; retry cleanup must never reset the board."""
+    raw = read("main/pet_p4_raw_assets.c")
+    desktop = read_workspace("pc/src-tauri/src/lib.rs")
+
+    assert "g_tf_write_active" in raw
+    assert "(FILE *) &g_tf_write_data" not in raw
+    assert "fclose(g_tf_writer)" not in raw
+    gallery_write = desktop[desktop.index("async fn usb_sync_appearance_to_tf"):
+                            desktop.index("async fn dispatch_remote_cli_binding")]
+    assert "for attempt in 1..=4" in gallery_write
+    assert "tf_chunk_retry" in gallery_write
+
+
+def test_p4_tf_activation_never_decodes_a_stale_flash_pack():
+    """A card manifest/ready marker is not evidence that slot 1 has its bytes.
+
+    Re-activating an appearance stored only on the card used to trust the old
+    marker, combine that manifest with a different flash image, and reset the
+    renderer.  Keep both the activation-time and reboot-time source checks
+    explicit: this is a device-safety boundary, not a cache optimisation.
+    """
+    source = read("main/pet_p4_protocol.c")
+    activate = ''.join(function(source, "handle_asset_activate").split())
+    startup = ''.join(function(source, "load_active_tf_asset_manifest").split())
+
+    assert "charflash_pack[PET_P4_PACK_ID_MAX];" in activate
+    assert "pet_p4_raw_assets_committed_pack_id_for_slot(slot,flash_pack,sizeof(flash_pack))" in activate
+    assert "strcmp(flash_pack,expected)==0" in activate
+    assert "boolprepared=flash_matches&&prepare_asset_activation(slot,expected,next);" in activate
+    assert activate.index("boolprepared=flash_matches&&prepare_asset_activation(slot,expected,next);") \
+        < activate.index("pet_p4_raw_assets_open_tf(expected,tf_error,sizeof(tf_error))")
+
+    # TF selection is now recorded separately rather than smuggling a card
+    # manifest through a flash-slot marker.  Startup must validate that exact
+    # card pack and never inspect slot-1 flash bytes as its evidence.
+    assert "read_active_tf_marker(pack_id,sizeof(pack_id))" in startup
+    assert "pet_p4_raw_assets_tf_manifest_read(pack_id,manifest,sizeof(manifest))" in startup
+    assert "pet_p4_raw_assets_open_tf(pack_id,open_error,sizeof(open_error))" in startup
+    assert "pet_p4_raw_assets_committed_pack_id_for_slot" not in startup
+
+
+def test_p4_tf_open_keeps_raw_header_off_the_protocol_stack():
+    """TF activation is dispatched by the protocol worker.
+
+    It validates a 4 KiB raw-image header before every activation.  Keeping
+    that header automatic overflows the worker stack and turns a failed card
+    probe into a white-screen reset; it must share the bounded PSRAM workspace
+    used by the card inventory endpoint instead.
+    """
+    source = read("main/pet_p4_raw_assets.c")
+    opener = function(source, "pet_p4_raw_assets_open_tf")
+    assert "static EXT_RAM_BSS_ATTR unsigned char header[PET_P4_RAW_HEADER_BYTES];" in opener
+    assert "unsigned char header[PET_P4_RAW_HEADER_BYTES];" not in opener.replace(
+        "static EXT_RAM_BSS_ATTR unsigned char header[PET_P4_RAW_HEADER_BYTES];", ""
+    )
+
+
+def test_p4_tf_activation_reports_missing_manifest_without_writing_a_literal():
+    """A missing card-side manifest is a normal activation failure, not a reset.
+
+    A TF pack can be present while its accompanying .MAN file is absent (for
+    example after an interrupted card copy).  The failure path must format its
+    diagnostic into writable storage before returning its negative ACK; writing
+    through a ``const char *`` faults Core 0 and causes a white-screen reboot.
+    """
+    source = read("main/pet_p4_protocol.c")
+    activate = function(source, "handle_asset_activate")
+
+    assert 'char error[128] = "appearance activation unavailable";' in activate
+    assert 'snprintf(error, sizeof(error), "TF card activation failed:' in activate
+    assert 'const char *error = "appearance activation unavailable";' not in activate
+
+
+def test_p4_follow_sync_repairs_a_rejected_tf_pack_without_flash_fallback():
+    """A stale card copy is repaired in place; an uncertain outcome is never replayed."""
+    usb = read_workspace("pc/src-tauri/src/usb_serial.rs")
+    ui = read_workspace("pc/src/lib/desktop-pet-assignment.js")
+    start = usb.index('Ok(P4CachedPackActivation::NotFound) => {')
+    end = usb.index('if !force_full_sync', start)
+    tf_branch = usb[start:end]
+
+    assert 'Err(error) if self.appearance_submitted() => return Err(error)' in tf_branch
+    assert 'self.write_prepared_p4_appearance_to_tf(' in tf_branch
+    assert '"control/appearance-tf"' in usb
+    assert '"tf-write-begin"' in usb
+    assert '"tf-write-commit"' in usb
+    assert 'stage("repairing_tf")' in tf_branch
+    assert 'stage("activating_tf")' in tf_branch
+    assert 'repairing_tf: "正在修复 TF 卡上的形象副本…"' in ui
+    assert 'activating_tf: "正在启用 TF 卡上的形象…"' in ui
+
+
+def test_p4_hosted_sdio_guard_handles_stream_buffer_oom_without_asserting():
+    """The Wi-Fi SDIO stream buffer is another recoverable allocation path.
+
+    ESP-Hosted asserted in ``sdio_rx_get_buffer`` when a burst could not get
+    DMA-capable RAM.  It must return NULL and its caller must unlock/yield,
+    rather than reset the P4 and present as a white-screen Agent switch.
+    """
+    patcher = read_workspace("firmware/tools/patch_hosted_sdio.py")
+    assert "SDIO stream buffer exhausted; dropping frame" in patcher
+    assert "if (!*buf)" in patcher
+    assert "SDIO RX stream buffer unavailable; dropping frame" in patcher
+    assert "return NULL;" in patcher
+    assert "SDIO_DRV_UNLOCK();" in patcher
+    assert ".replace(STREAM_ALLOC_OLD, STREAM_ALLOC_NEW, 1)" in patcher
+    assert ".replace(RX_BUFFER_OLD, RX_BUFFER_NEW, 1)" in patcher
+
+
+def test_desktop_refuses_p4_json_base64_appearance_fallback():
+    """A P4 cache miss must use raw chunks or fail before any mutation.
+
+    JSON/base64 fallback over the CH343 UART can make zero write progress,
+    retire the connection, and leave follow selection appearing to run forever.
+    It is not a valid fallback for a P4 appearance transfer.
+    """
+    source = read_workspace("pc/src-tauri/src/usb_serial.rs")
+    marker = "let use_raw_slot = use_raw_chunks && self.supports_p4_raw_appearance_slot();"
+    assert marker in source
+    suffix = source[source.index(marker):source.index(marker) + 900]
+    assert '"P4 raw appearance transfer unavailable: rawChunks={} rawSlot={} port={}"' in suffix
+    assert 'if !use_raw_chunks || !use_raw_slot' in suffix
+
+
+def test_p4_tf_stream_reads_are_bounded_and_yield_between_blocks():
+    """A card-backed H.264 stream must not monopolise SDMMC for a whole file.
+
+    Reading a 500+ KiB H.264 blob with one FATFS `fread` can hold the P4 long
+    enough for the 300 ms interrupt watchdog to reset the display.  Raw flash
+    reads are short, but the TF branch must explicitly bound and yield its IO.
+    """
+    source = read("main/pet_p4_raw_assets.c")
+    reader = function(source, "source_read")
+    assert "#define PET_P4_TF_READ_SLICE" in source
+    assert "while (ok && done < len)" in reader
+    assert "if (want > PET_P4_TF_READ_SLICE) want = PET_P4_TF_READ_SLICE;" in reader
+    assert "vTaskDelay(1);" in reader
+
+
+def test_p4_tf_activation_is_not_published_as_a_flash_slot():
+    """A verified TF pack is an independent source, never a fake slot-1 pack."""
+    source = read("main/pet_p4_protocol.c")
+    activate = function(source, "handle_asset_activate")
+    tf_start = activate.index("if (!prepared && slot == PET_P4_RAW_APPEARANCE_SLOT)")
+    tf_end = activate.index("if (!pet_resources_device_current(lease) || !prepared)", tf_start)
+    tf_branch = activate[tf_start:tf_end]
+
+    assert "pet_p4_asset_catalog_parse(&next->catalog, card_manifest)" in tf_branch
+    assert "p4_asset_manifest_path_for_candidate" not in tf_branch
+    assert "p4_asset_ready_marker_path" not in tf_branch
+    assert "write_asset_activation_marker" not in tf_branch
+
+
+def test_p4_slot_query_reports_the_active_tf_source_explicitly():
+    """Clients must not infer a TF source from the overloaded slot-1 number."""
+    source = read("main/pet_p4_protocol.c")
+    query = function(source, "send_asset_slot_query_ack")
+
+    assert 'cJSON_AddStringToObject(payload,"activeSource","tf")' in query
+    assert 'cJSON_AddStringToObject(payload,"activePackId",tf_pack)' in query
+
+
+def test_p4_tf_activation_has_a_dedicated_restart_marker():
+    source = read("main/pet_p4_protocol.c")
+    startup = ''.join(function(source, "load_active_tf_asset_manifest").split())
+    activate = ''.join(function(source, "handle_asset_activate").split())
+
+    # TF is not slot 1 flash.  Its durable selection must name the card pack
+    # directly, so a restart can validate and reopen it without ever pairing a
+    # card manifest with unrelated SPIFFS bytes.
+    assert "PET_P4_ASSET_TF_MARKER" in source
+    assert "read_active_tf_marker" in startup
+    assert "pet_p4_raw_assets_tf_manifest_read" in startup
+    assert "write_asset_tf_activation_marker(expected)" in activate
+
+
+def test_p4_tf_write_of_another_pack_keeps_the_current_card_source_open():
+    """A failed staging write for a different Agent cannot blank the current pet."""
+    source = read("main/pet_p4_raw_assets.c")
+    commit = function(source, "pet_p4_raw_assets_tf_write_commit")
+
+    assert 'if (g_tf_active && strcmp(g_tf_pack, g_tf_write_pack) == 0)' in commit
+    assert 'pet_p4_raw_assets_close_tf();' in commit
+
+
+def test_p4_ota_health_accepts_one_live_transport_without_requiring_both():
+    main = read("main/pet_p4_main.c")
+    health = ''.join(function(main, "rx_tasks_healthy").split())
+
+    # A board can use either the UART control channel or the native USB
+    # channel. Requiring traffic on both makes every freshly OTA-booted image
+    # fail its health window and roll back despite the active transport working.
+    assert "usb_seen&&uart_seen" in health
+
+
+def test_p4_ota_validation_does_not_require_continuous_host_traffic():
+    """An OTA boot may be idle while the desktop waits for the serial port to reappear.
+
+    RX task creation is checked during startup.  Incoming host commands are not a
+    device-health signal: treating a quiet USB/UART link as a fault makes every
+    otherwise healthy update roll back before the desktop can reconnect.
+    """
+    main = read("main/pet_p4_main.c")
+    loop = main[main.index("bool transports_healthy = rx_tasks_healthy();"):]
+
+    assert "if (lcd_err == ESP_OK && runtime_render_healthy && transports_healthy)" in loop
+
+
+def test_p4_tf_boot_restore_waits_for_the_deferred_sd_mount():
+    """The TF card is mounted by sd_boot_task 1.5 seconds after early boot.
+
+    Loading a persisted card pack before that task has initialised SDMMC faults
+    on this board.  Early manifest loading must use the flash fallback; only
+    the SD task may ask the protocol to restore the remembered card pack.
+    """
+    main = read("main/pet_p4_main.c")
+    protocol = read("main/pet_p4_protocol.c")
+    sd_task = function(main, "sd_boot_task")
+    early = function(protocol, "pet_p4_load_asset_manifest")
+
+    assert "pet_p4_sd_init()" in sd_task
+    assert "pet_p4_protocol_restore_active_tf_asset" in sd_task
+    assert "load_active_tf_asset_manifest(state)" not in early
+    assert "bool pet_p4_protocol_restore_active_tf_asset" in protocol
+    assert "static EXT_RAM_BSS_ATTR pet_p4_asset_catalog_t catalog;" in function(protocol, "load_active_tf_asset_manifest")
+
+
+def test_p4_message_paging_actions_are_available_without_rebinding_existing_keys():
+    source = read("main/pet_p4_input.c")
+    renderer = read("main/pet_p4_renderer.c")
+    dashboard = read_workspace("pc/src/DeviceDashboard.jsx")
+    for action in ("message_page_previous", "message_page_next"):
+        assert action in source
+        assert action in dashboard
+    assert "state->message_page" in renderer
+    assert "PET_BUBBLE_BODY, host_page" in renderer
+
+
+def test_p4_approval_modal_intercepts_touch_before_underlying_pages():
+    touch = read("main/pet_p4_touch.c")
+    process = function(touch, "pet_p4_touch_process")
+    assert "g_approval_stroke" in process
+    assert "pet_p4_input_approval_decide" in process
+    assert process.index("g_approval_stroke") < process.index("pet_p4_miniapp_pointer(")
 
 
 if __name__ == "__main__":

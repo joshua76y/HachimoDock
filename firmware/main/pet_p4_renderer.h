@@ -23,6 +23,7 @@ extern "C" {
 #endif
 
 esp_err_t pet_p4_renderer_init(void);
+unsigned int pet_p4_renderer_message_page_count(void);
 typedef struct {
   uint32_t last_us, p95_us, max_us, last_decode_us;
   uint32_t window_samples, submitted_frames, unchanged_frames;

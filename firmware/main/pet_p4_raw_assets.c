@@ -16,6 +16,7 @@
 #include <strings.h>
 #include <unistd.h>
 
+#include "esp_attr.h"
 #include "esp_partition.h"
 #include "esp_heap_caps.h"
 #include "freertos/FreeRTOS.h"
@@ -172,6 +173,10 @@ static const esp_partition_t *raw_partition(void) {
 #define PET_P4_TF_APP_DIR "/sdcard/hachimo/APPEAR"
 #define PET_P4_TF_NAME_BYTES 8U   /* 8.3 FAT: pack id truncated to 8 hex */
 #define PET_P4_TF_IO_CHUNK 32768U
+/* FATFS/SDMMC can keep the current core in one large read long enough to miss
+ * the P4's 300 ms interrupt-watchdog rendezvous.  This is deliberately below
+ * the renderer's 16 KiB raw-read contract and yields between physical reads. */
+#define PET_P4_TF_READ_SLICE 16384U
 /* Staged writes cache the whole image in PSRAM; bound it like a flash slot. */
 #define PET_P4_TF_WRITE_MAX_BYTES (8U * 1024U * 1024U)
 #define PET_P4_TF_MANIFEST_MAX 12288U
@@ -189,13 +194,17 @@ static SemaphoreHandle_t g_tf_mux;
  * the commit does ONE sequential large-block write (the only write mode these
  * cards survive; interleaved small writes wedge them after a few hundred KiB). */
 static unsigned char *g_tf_write_data;
-static FILE *g_tf_writer;
+/* Staging is RAM-only until commit.  Do not use a fake FILE* as a liveness
+ * marker: abort paths legitimately call cleanup, and fclose() on that marker
+ * turns a recoverable lost UART ACK into a board reset. */
+static bool g_tf_write_active;
 static char g_tf_write_final[96];
 static char g_tf_write_tmp[96];
 static char g_tf_write_pack[PET_P4_RAW_PACK_ID_BYTES + 1U];
 static uint32_t g_tf_write_total;
 static uint32_t g_tf_write_received;
 static uint32_t g_tf_write_next_index;
+static uint32_t g_tf_write_last_len;
 static unsigned long long g_tf_write_checksum;
 /* 12 KiB staging buffers live in external RAM: internal static memory is
  * budgeted to 384 KiB and the protocol stack cannot spare it. */
@@ -233,8 +242,18 @@ static bool source_read(int slot, uint32_t offset, void *out, size_t len) {
   if (tf_slot_active(slot)) {
     if (!tf_lock()) return false;
     bool ok = g_tf && (uint64_t) offset + len <= (uint64_t) g_tf_size
-      && fseek(g_tf, (long) offset, SEEK_SET) == 0
-      && fread(out, 1, len, g_tf) == len;
+      && fseek(g_tf, (long) offset, SEEK_SET) == 0;
+    size_t done = 0;
+    while (ok && done < len) {
+      size_t want = len - done;
+      if (want > PET_P4_TF_READ_SLICE) want = PET_P4_TF_READ_SLICE;
+      if (fread((unsigned char *) out + done, 1, want, g_tf) != want) {
+        ok = false;
+        break;
+      }
+      done += want;
+      if (done < len) vTaskDelay(1);
+    }
     tf_unlock();
     return ok;
   }
@@ -883,7 +902,10 @@ bool pet_p4_raw_assets_open_tf(const char *pack_id, char *error, size_t error_si
     set_error(error, error_size, "TF image is too small");
     return false;
   }
-  unsigned char header[PET_P4_RAW_HEADER_BYTES];
+  /* `asset/activate` runs on the protocol worker.  A 4 KiB automatic header
+   * exhausts that worker's stack and resets the board while switching from an
+   * internal appearance to a card-backed pack. */
+  static EXT_RAM_BSS_ATTR unsigned char header[PET_P4_RAW_HEADER_BYTES];
   rewind(file);
   if (fread(header, 1, sizeof(header), file) != sizeof(header)
       || memcmp(header, PET_P4_RAW_MAGIC, sizeof(PET_P4_RAW_MAGIC)) != 0
@@ -989,6 +1011,8 @@ bool pet_p4_raw_assets_export_to_tf(int from_slot, const char *pack_id,
       break;
     }
     done += (uint32_t) want;
+    /* Same WiFi-SDIO starvation guard as the staged-write commit loop. */
+    vTaskDelay(1);
   }
   if (fclose(file) != 0) ok = false;
   if (!ok) {
@@ -1006,7 +1030,7 @@ bool pet_p4_raw_assets_export_to_tf(int from_slot, const char *pack_id,
 bool pet_p4_raw_assets_tf_write_begin(const char *pack_id, uint32_t bytes,
                                       char *error, size_t error_size) {
   char name[16];
-  if (g_tf_writer) pet_p4_raw_assets_tf_write_abort();
+  if (pet_p4_raw_assets_tf_write_active()) pet_p4_raw_assets_tf_write_abort();
   if (!pet_p4_sd_mounted()) {
     set_error(error, error_size, "TF card is not mounted");
     tf_record(false, "TF card is not mounted");
@@ -1044,15 +1068,24 @@ bool pet_p4_raw_assets_tf_write_begin(const char *pack_id, uint32_t bytes,
   g_tf_write_total = bytes;
   g_tf_write_received = 0;
   g_tf_write_next_index = 0;
+  g_tf_write_last_len = 0;
   g_tf_write_checksum = 0xcbf29ce484222325ULL;
   g_tf_write_manifest[0] = '\0';
-  g_tf_writer = (FILE *) &g_tf_write_data;  /* non-NULL activity marker */
+  g_tf_write_active = true;
   tf_record(true, NULL);
   return true;
 }
 
 bool pet_p4_raw_assets_tf_write_chunk(uint32_t index, const unsigned char *data,
                                       size_t len, char *error, size_t error_size) {
+  /* A lost chunk ack makes the sender resend the SAME chunk while the write
+   * cursor has already advanced: accept it idempotently (same index+length),
+   * matching the OTA channel's duplicate semantics. */
+  if (g_tf_write_data && len && index + 1U == g_tf_write_next_index
+      && len == g_tf_write_last_len) {
+    tf_record(true, NULL);
+    return true;
+  }
   if (!g_tf_write_data || !data || !len || index != g_tf_write_next_index
       || (uint64_t) g_tf_write_received + len > (uint64_t) g_tf_write_total) {
     set_error(error, error_size, "TF write chunk is out of sequence");
@@ -1063,6 +1096,7 @@ bool pet_p4_raw_assets_tf_write_chunk(uint32_t index, const unsigned char *data,
   g_tf_write_checksum = fnv1a64_update(g_tf_write_checksum, data, len);
   g_tf_write_received += (uint32_t) len;
   g_tf_write_next_index += 1U;
+  g_tf_write_last_len = (uint32_t) len;
   tf_record(true, NULL);
   return true;
 }
@@ -1081,7 +1115,7 @@ bool pet_p4_raw_assets_tf_write_commit(uint32_t bytes,
   /* Take ownership before the one sequential card write so a failure frees
    * the buffer exactly once; abort() no longer sees an active staging. */
   g_tf_write_data = NULL;
-  g_tf_writer = NULL;
+  g_tf_write_active = false;
   if (g_tf_active && strcmp(g_tf_pack, g_tf_write_pack) == 0) {
     pet_p4_raw_assets_close_tf();
   }
@@ -1094,7 +1128,10 @@ bool pet_p4_raw_assets_tf_write_commit(uint32_t bytes,
   }
   /* SDMMC DMA cannot source from PSRAM: stage every block through internal
    * RAM exactly like export_to_tf does. Writing the PSRAM pointer directly
-   * crashes the board (white screen reboot) mid-commit. */
+   * crashes the board (white screen reboot) mid-commit. The same controller
+   * also serves the C6 WiFi co-processor (slot 1): yield between blocks so
+   * the WiFi SDIO RX path is not starved — without this the hosted driver's
+   * double-buffer allocation asserts (sdio_rx_get_buffer) and reboots. */
   static unsigned char block[PET_P4_TF_IO_CHUNK];  /* internal RAM */
   uint32_t done = 0;
   bool ok = true;
@@ -1107,6 +1144,7 @@ bool pet_p4_raw_assets_tf_write_commit(uint32_t bytes,
       break;
     }
     done += (uint32_t) want;
+    vTaskDelay(1);
   }
   if (fclose(file) != 0) ok = false;
   free(data);
@@ -1141,6 +1179,7 @@ bool pet_p4_raw_assets_tf_write_commit(uint32_t bytes,
   g_tf_write_total = 0;
   g_tf_write_received = 0;
   g_tf_write_next_index = 0;
+  g_tf_write_last_len = 0;
   g_tf_write_manifest[0] = '\0';
   (void) manifest_saved;
   tf_record(true, NULL);
@@ -1162,12 +1201,11 @@ void pet_p4_raw_assets_tf_write_manifest_store(const char *manifest) {
 }
 
 void pet_p4_raw_assets_tf_write_abort(void) {
-  if (!g_tf_writer && !g_tf_write_data) return;
-  if (g_tf_writer) {
-    fclose(g_tf_writer);
-    g_tf_writer = NULL;
-    unlink(g_tf_write_tmp);
-  }
+  if (!g_tf_write_active && !g_tf_write_data) return;
+  /* No FILE* exists before commit; this only removes a possible stale temp
+   * name. The active staged bytes are always the PSRAM allocation below. */
+  g_tf_write_active = false;
+  unlink(g_tf_write_tmp);
   if (g_tf_write_data) {
     free(g_tf_write_data);
     g_tf_write_data = NULL;
@@ -1177,11 +1215,12 @@ void pet_p4_raw_assets_tf_write_abort(void) {
   g_tf_write_total = 0;
   g_tf_write_received = 0;
   g_tf_write_next_index = 0;
+  g_tf_write_last_len = 0;
   tf_record(false, "TF write aborted");
 }
 
 bool pet_p4_raw_assets_tf_write_active(void) {
-  return g_tf_writer != NULL || g_tf_write_data != NULL;
+  return g_tf_write_active || g_tf_write_data != NULL;
 }
 
 bool pet_p4_raw_assets_tf_last_ok(void) {

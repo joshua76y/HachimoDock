@@ -24,6 +24,7 @@
 #include "pet_p4_audio.h"
 #include "pet_p4_voice_ptt.h"
 #include "pet_p4_conversation.h"
+#include "pet_p4_renderer.h"
 
 #include <stdio.h>
 #include <stdatomic.h>
@@ -243,6 +244,8 @@ static bool action_is_allowed(const char *action) {
     "session_next",
     "session_previous",
     "session_clear",
+    "message_page_previous",
+    "message_page_next",
     "dsh_interrupt",
     "miniapp_screen_tap",
     "miniapp_screen_long_press",
@@ -1216,6 +1219,13 @@ static void send_input_event(
     cJSON_AddNumberToObject(payload, "sessionIndex", state->current_session_index);
     cJSON_AddNumberToObject(payload, "sessionCount", state->session_queue_count);
   }
+  if (state && (strcmp(resolved_action, "message_page_previous") == 0
+      || strcmp(resolved_action, "message_page_next") == 0)) {
+    cJSON_AddStringToObject(payload, "sessionId", state->current_session_id);
+    cJSON_AddNumberToObject(payload, "messageRevision", state->message_revision);
+    cJSON_AddNumberToObject(payload, "messageChunkIndex", state->message_chunk_index);
+    cJSON_AddBoolToObject(payload, "messageBoundary", state->message_boundary);
+  }
   if (binding && binding->value[0]) cJSON_AddStringToObject(payload, "value", binding->value);
   cJSON_AddBoolToObject(payload, "handledLocally", handled_locally);
   cJSON_AddNumberToObject(payload, "tsMs", (double) event->ts_ms);
@@ -1255,6 +1265,16 @@ static void send_approval_decision(
   if (line && send_line) send_line(line, ctx);
   cJSON_free(line);
   cJSON_Delete(root);
+}
+
+bool pet_p4_input_approval_decide(pet_p4_runtime_state_t *state, pet_p4_send_line_fn send_line,
+    void *ctx, bool allow, unsigned long long now_ms) {
+  char request_id[PET_P4_APPROVAL_REQUEST_ID_MAX] = {0};
+  if (!pet_p4_state_decide_approval(state, now_ms, request_id, sizeof(request_id))) return false;
+  send_approval_decision(send_line, ctx, request_id, allow);
+  (void)pet_p4_audio_play_event_cue(allow ? "permission_approved" : "permission_denied");
+  state->last_update_ms = now_ms;
+  return true;
 }
 
 /* Resolve an approval decision from the configured button bindings rather than
@@ -1350,6 +1370,22 @@ static bool apply_local_action(
     state->last_update_ms = ts_ms;
     return true;
   }
+  if (strcmp(binding->action, "message_page_previous") == 0
+      || strcmp(binding->action, "message_page_next") == 0) {
+    if (strcmp(state->screen_page, "main") != 0) return false;
+    unsigned int pages = pet_p4_renderer_message_page_count();
+    if (pages == 0) pages = 1;
+    if (state->message_page >= pages) state->message_page = pages - 1;
+    state->message_boundary = strcmp(binding->action, "message_page_previous") == 0
+      ? state->message_page == 0 : state->message_page + 1 >= pages;
+    if (strcmp(binding->action, "message_page_previous") == 0) {
+      if (state->message_page > 0) state->message_page--;
+    } else if (state->message_page + 1 < pages) {
+      state->message_page++;
+    }
+    state->last_update_ms = ts_ms;
+    return true;
+  }
   if (strcmp(binding->action, "session_next") == 0
       || strcmp(binding->action, "session_previous") == 0) {
     const bool main_open = strcmp(state->screen_page, "main") == 0;
@@ -1373,6 +1409,7 @@ static bool apply_local_action(
       selected = (selected + 1) % state->session_queue_count;
     }
     state->current_session_index = selected + 1;
+    state->message_page = 0;
     state->current_session_count = state->session_queue_count;
     copy_text(
       state->current_session_id,

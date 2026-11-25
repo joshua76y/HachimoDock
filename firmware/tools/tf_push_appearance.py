@@ -46,7 +46,8 @@ def build_raw_image(appearance_id):
     if not subs:
         raise RuntimeError(f"no p4-ready pack for {appearance_id}")
     sub = sorted(subs)[-1]
-    manifest = json.loads((sub / "p4/manifest.json").read_text())
+    manifest_text = (sub / "p4/manifest.json").read_text()
+    manifest = json.loads(manifest_text)
     pack_id = manifest["packId"]
     videos = sorted(
         (fam["path"], sub / fam["path"])
@@ -80,7 +81,7 @@ def build_raw_image(appearance_id):
         struct.pack_into("<I", img, base + 12, size)
         struct.pack_into("<Q", img, base + 16, ck)
     img.extend(body)
-    return pack_id, bytes(img)
+    return pack_id, bytes(img), manifest_text
 
 
 class Device:
@@ -220,11 +221,12 @@ class Device:
 
 
 def push(dev, appearance_id, transfer_id):
-    pack_id, img = build_raw_image(appearance_id)
+    pack_id, img, manifest_text = build_raw_image(appearance_id)
     tid = f"tfpush-{appearance_id}-{transfer_id}"
     dev.send("control/appearance-tf", {
         "action": "write-begin", "transferId": tid,
         "packId": pack_id, "bytes": len(img),
+        "manifest": manifest_text,
     })
     m = dev.wait_for(lambda m: m.get("topic") == "asset/ack" and m["payload"].get("phase") == "tf-write-begin")
     if not m or not m["payload"].get("ok"):
@@ -277,7 +279,7 @@ def main():
     print("device " + str(raw0.get("payload", {}).get("buildId")), flush=True)
     done = []
     for appearance_id in ids:
-        pack_id, img = build_raw_image(appearance_id)  # build errors abort, no reboot
+        pack_id, img, _manifest = build_raw_image(appearance_id)  # build errors abort, no reboot
         ok = False
         for attempt in (1, 2, 3):
             try:

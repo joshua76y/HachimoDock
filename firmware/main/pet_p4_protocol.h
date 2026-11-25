@@ -85,6 +85,7 @@ typedef struct {
    * active_agent, which may temporarily belong to another Agent that has a
    * message or a foreground project card. */
   char followed_agent[PET_P4_AGENT_MAX];
+  unsigned int unread_other_agents;
   char current_state[PET_P4_STATE_MAX];
   char current_event[PET_P4_STATE_MAX];
   char current_title[PET_P4_TITLE_MAX];
@@ -93,6 +94,12 @@ typedef struct {
   char current_status_text[PET_P4_STATUS_TEXT_MAX];
   char current_session_title[PET_P4_SESSION_TITLE_MAX];
   char current_session_id[PET_P4_SESSION_QUEUE_ID_MAX];
+  unsigned int message_page;
+  unsigned int message_chunk_index;
+  unsigned int message_revision;
+  unsigned int message_chunk_count;
+  bool message_boundary;
+  bool message_truncated;
   char current_session_agent[PET_P4_AGENT_MAX];
   char current_session_notice[PET_P4_SESSION_NOTICE_MAX];
   unsigned int current_session_index;
@@ -119,6 +126,7 @@ typedef struct {
   char approval_tool[PET_P4_APPROVAL_TOOL_MAX];
   char approval_reason[PET_P4_APPROVAL_REASON_MAX];
   unsigned long long approval_expires_ms;
+  unsigned long long approval_started_ms;
   char approval_last_decided_id[PET_P4_APPROVAL_REQUEST_ID_MAX];
   /* Ephemeral native touch diagnostic; never persisted or advertised as PetUI. */
   pet_p4_slice_t touch_test;
@@ -221,6 +229,8 @@ bool pet_p4_state_host_connected(
   unsigned long long now_ms
 );
 void pet_p4_load_asset_manifest(pet_p4_runtime_state_t *state);
+/* Call only after the deferred SDMMC mount completes. */
+bool pet_p4_protocol_restore_active_tf_asset(pet_p4_runtime_state_t *state);
 bool pet_p4_asset_fs_path(const char *logical_path, char *out, size_t out_size);
 bool pet_p4_asset_read_all(
   const char *logical_path,
