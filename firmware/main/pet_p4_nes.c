@@ -1,34 +1,29 @@
-/* Hachimo P4 native NES emulator page - implementation.
- *
- * Design notes:
- *  - libxnes is vendored under components/libxnes (MIT). All its heap traffic
- *    is redirected to PSRAM, so no internal-static budget is consumed.
- *  - The ROM is read once from the TF card into a PSRAM buffer; xnes_ctx_alloc
- *    parses the iNES header and copies PRG/CHR into PSRAM as well.
- *  - Frame stepping happens on the main loop (pet_p4_nes_tick) at ~60 Hz,
- *    which keeps emulated frames and framebuffer writes in the same context.
- *  - Input is injected directly by the input layer via pet_p4_nes_set_buttons();
- *    the global binding table is bypassed entirely while this page is active.
- *  - A long press of the joystick centre key sets the exit flag; the main loop
- *    switches screen_page back to "main" and calls pet_p4_nes_close().
- */
+/* Hachimo P4 NES page: TF ROM picker, InfoNES core, dual-core frame
+ * handoff, game audio and a reversible background-work pause. */
 
 #include "pet_p4_nes.h"
+#include "pet_p4_nes_color.h"
+#include "pet_p4_nes_frame.h"
+#include "pet_p4_nes_controls.h"
 #include "pet_p4_audio.h"
+#include "pet_p4_audio_nes_rebuffer.h"
+#include "pet_p4_sd.h"
 /* ---- InfoNES core (component: infones) --------------------------------
- * Flat C entry points; the core itself is C++. WorkFrame is 256x240 RGB565,
- * the same pixel format the renderer consumes. */
-void pet_infones_init(void);
+ * Flat C entry points; WorkFrame is RGB555 plus a priority marker. The
+ * published snapshots convert it to the panel's RGB565 format. */
+bool pet_infones_init(void);
 int  pet_infones_load(const char *pszPath);
+int  pet_infones_failed_mapper(void);
 void pet_infones_cycle(void);
 void pet_infones_release(void);
+void pet_infones_deinit(void);
 const unsigned short *pet_infones_frame(void);
+const void *pet_infones_pattern_buffer(void);
 void pet_infones_set_pad(unsigned int mask);
 void pet_infones_set_audio_sink(void (*sink)(short));
 
 #include "esp_heap_caps.h"
 #include "esp_log.h"
-#include "esp_cpu.h"
 #include "esp_wifi.h"
 #include "esp_memory_utils.h"
 #include "esp_timer.h"
@@ -36,6 +31,7 @@ void pet_infones_set_audio_sink(void (*sink)(short));
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -59,19 +55,19 @@ typedef struct {
     unsigned count;
 } nes_rom_list_t;
 
+static bool s_core_ready;
 static nes_rom_list_t *s_roms;              /* PSRAM */
-static uint8_t s_buttons;                   /* player-1 mask (tiny, internal is fine) */
-static uint8_t s_pulse_mask;                /* bits currently pulsing */
+static atomic_uint s_buttons;                /* physical player-1 held state */
 static uint8_t s_pulse_left[8];             /* frames remaining per bit index */
-static volatile bool s_exit_pending;
-static volatile bool s_active;
+static atomic_bool s_exit_pending;
+static atomic_bool s_active;
 static uint32_t s_frame_index;
 static char s_loaded_name[13];
 static char s_last_error[96];
 
 /* UI mode: ROM picker vs. running game. */
 typedef enum { NES_MODE_IDLE = 0, NES_MODE_PICKER, NES_MODE_PLAY } nes_mode_t;
-static nes_mode_t s_mode;
+static _Atomic(nes_mode_t) s_mode;
 static unsigned s_picker_cursor;
 #define NES_PICKER_PAGE_SIZE 10   /* one column, 10 rows per page */
 
@@ -88,20 +84,20 @@ static unsigned s_picker_cursor;
 #define NES_SNAP_BUFS 3
 
 static uint16_t *s_snap[NES_SNAP_BUFS];   /* PSRAM: 120 KiB each */
+static portMUX_TYPE s_snap_mux = portMUX_INITIALIZER_UNLOCKED;
+static int s_snap_reading = -1;
 static volatile int s_snap_latest = -1;   /* index of newest ready snapshot */
-static volatile unsigned s_snap_seq;      /* publish counter (diagnostics) */
+static bool s_wifi_stopped_by_nes;
+static bool s_wifi_was_connected;
 static bool s_need_clear = true;          /* full-screen clear pending */
 
 /* Performance counters, printed every 2 s while playing. */
 static uint32_t s_perf_frames;        /* emulated frames in this window */
 static uint64_t s_perf_step_us;       /* sum of core frame time */
-static uint64_t s_perf_step_cycles;   /* CPU cycles burned inside step */
 static uint32_t s_perf_step_max_us;
 static uint32_t s_perf_conv_us;       /* sum of snapshot conversion time */
-static uint32_t s_perf_conv_max_us;
 static uint64_t s_perf_window_us;
 static volatile uint32_t s_perf_draw_us;      /* last full draw cost */
-static volatile uint32_t s_perf_draw_max_us;
 static volatile uint32_t s_perf_draw_count;
 
 /* The emulator must be stepped at a steady 60 Hz independent of the main
@@ -138,28 +134,47 @@ static inline uint16_t rgb888_to_rgb565(uint32_t c)
 /* ROM names are 8.3 short names (A-Z, 0-9, '.', '_', '-'), so a compact glyph
  * table is enough for the picker and keeps this module self-contained. */
 static const uint8_t nes_font[][5] = {
-  ['A']={0x7E,0x11,0x11,0x11,0x7E}, ['B']={0x7F,0x49,0x49,0x49,0x36},
-  ['C']={0x3E,0x41,0x41,0x41,0x22}, ['D']={0x7F,0x41,0x41,0x22,0x1C},
-  ['E']={0x7F,0x49,0x49,0x49,0x41}, ['F']={0x7F,0x09,0x09,0x09,0x01},
-  ['G']={0x3E,0x41,0x49,0x49,0x7A}, ['H']={0x7F,0x08,0x08,0x08,0x7F},
-  ['I']={0x00,0x41,0x7F,0x41,0x00}, ['J']={0x20,0x40,0x41,0x3F,0x01},
-  ['K']={0x7F,0x08,0x14,0x22,0x41}, ['L']={0x7F,0x40,0x40,0x40,0x40},
-  ['M']={0x7F,0x02,0x0C,0x02,0x7F}, ['N']={0x7F,0x04,0x08,0x10,0x7F},
-  ['O']={0x3E,0x41,0x41,0x41,0x3E}, ['P']={0x7F,0x09,0x09,0x09,0x06},
-  ['Q']={0x3E,0x41,0x51,0x21,0x5E}, ['R']={0x7F,0x09,0x19,0x29,0x46},
-  ['S']={0x46,0x49,0x49,0x49,0x31}, ['T']={0x01,0x01,0x7F,0x01,0x01},
-  ['U']={0x3F,0x40,0x40,0x40,0x3F}, ['V']={0x1F,0x20,0x40,0x20,0x1F},
-  ['W']={0x7F,0x20,0x18,0x20,0x7F}, ['X']={0x63,0x14,0x08,0x14,0x63},
-  ['Y']={0x07,0x08,0x70,0x08,0x07}, ['Z']={0x61,0x51,0x49,0x45,0x43},
-  ['0']={0x3E,0x51,0x49,0x45,0x3E}, ['1']={0x00,0x42,0x7F,0x40,0x00},
-  ['2']={0x42,0x61,0x51,0x49,0x46}, ['3']={0x21,0x41,0x45,0x4B,0x31},
-  ['4']={0x18,0x14,0x12,0x7F,0x10}, ['5']={0x27,0x45,0x45,0x45,0x39},
-  ['6']={0x3C,0x4A,0x49,0x49,0x30}, ['7']={0x01,0x71,0x09,0x05,0x03},
-  ['8']={0x36,0x49,0x49,0x49,0x36}, ['9']={0x06,0x49,0x49,0x29,0x1E},
-  ['.']={0x00,0x60,0x60,0x00,0x00}, ['_']={0x40,0x40,0x40,0x40,0x40},
-  ['-']={0x08,0x08,0x08,0x08,0x08},
+  {0x7E,0x11,0x11,0x11,0x7E}, /* A */
+  {0x7F,0x49,0x49,0x49,0x36}, /* B */
+  {0x3E,0x41,0x41,0x41,0x22}, /* C */
+  {0x7F,0x41,0x41,0x22,0x1C}, /* D */
+  {0x7F,0x49,0x49,0x49,0x41}, /* E */
+  {0x7F,0x09,0x09,0x09,0x01}, /* F */
+  {0x3E,0x41,0x49,0x49,0x7A}, /* G */
+  {0x7F,0x08,0x08,0x08,0x7F}, /* H */
+  {0x00,0x41,0x7F,0x41,0x00}, /* I */
+  {0x20,0x40,0x41,0x3F,0x01}, /* J */
+  {0x7F,0x08,0x14,0x22,0x41}, /* K */
+  {0x7F,0x40,0x40,0x40,0x40}, /* L */
+  {0x7F,0x02,0x0C,0x02,0x7F}, /* M */
+  {0x7F,0x04,0x08,0x10,0x7F}, /* N */
+  {0x3E,0x41,0x41,0x41,0x3E}, /* O */
+  {0x7F,0x09,0x09,0x09,0x06}, /* P */
+  {0x3E,0x41,0x51,0x21,0x5E}, /* Q */
+  {0x7F,0x09,0x19,0x29,0x46}, /* R */
+  {0x46,0x49,0x49,0x49,0x31}, /* S */
+  {0x01,0x01,0x7F,0x01,0x01}, /* T */
+  {0x3F,0x40,0x40,0x40,0x3F}, /* U */
+  {0x1F,0x20,0x40,0x20,0x1F}, /* V */
+  {0x7F,0x20,0x18,0x20,0x7F}, /* W */
+  {0x63,0x14,0x08,0x14,0x63}, /* X */
+  {0x07,0x08,0x70,0x08,0x07}, /* Y */
+  {0x61,0x51,0x49,0x45,0x43}, /* Z */
+  {0x3E,0x51,0x49,0x45,0x3E}, /* 0 */
+  {0x00,0x42,0x7F,0x40,0x00}, /* 1 */
+  {0x42,0x61,0x51,0x49,0x46}, /* 2 */
+  {0x21,0x41,0x45,0x4B,0x31}, /* 3 */
+  {0x18,0x14,0x12,0x7F,0x10}, /* 4 */
+  {0x27,0x45,0x45,0x45,0x39}, /* 5 */
+  {0x3C,0x4A,0x49,0x49,0x30}, /* 6 */
+  {0x01,0x71,0x09,0x05,0x03}, /* 7 */
+  {0x36,0x49,0x49,0x49,0x36}, /* 8 */
+  {0x06,0x49,0x49,0x29,0x1E}, /* 9 */
+  {0x00,0x60,0x60,0x00,0x00}, /* . */
+  {0x40,0x40,0x40,0x40,0x40}, /* _ */
+  {0x08,0x08,0x08,0x08,0x08}, /* - */
 };
-/* Glyph table is sparse (designated initialisers); derive its true size. */
+/* Alphabet, digits, and the three punctuation glyphs are stored compactly. */
 
 static void nes_fill_rect(uint16_t *fb, int w, int h, int x, int y, int rw, int rh, uint16_t c)
 {
@@ -176,8 +191,14 @@ static void nes_draw_char(uint16_t *fb, int w, int h, int x, int y, char ch, uin
 {
     unsigned char k = (unsigned char)ch;
     if (ch >= 'a' && ch <= 'z') k = (unsigned char)(ch - 'a' + 'A');
-    if (k >= sizeof(nes_font) / sizeof(nes_font[0])) return;
-    const uint8_t *g = nes_font[k];
+    unsigned glyph;
+    if (k >= 'A' && k <= 'Z') glyph = k - 'A';
+    else if (k >= '0' && k <= '9') glyph = 26u + k - '0';
+    else if (k == '.') glyph = 36;
+    else if (k == '_') glyph = 37;
+    else if (k == '-') glyph = 38;
+    else return;
+    const uint8_t *g = nes_font[glyph];
     for (int col = 0; col < 5; col++) {
         for (int row = 0; row < 7; row++) {
             if (g[col] & (1u << row)) {
@@ -197,11 +218,8 @@ static void nes_draw_text(uint16_t *fb, int w, int h, int x, int y, const char *
 }
 
 /* ------------------------------ audio ring ------------------------------- */
-/* libxnes calls nes_audio_cb() at PET_P4_AUDIO_SAMPLE_RATE (16 kHz) with a
- * single float in [-1,1]. We accumulate int16 mono samples in a PSRAM ring.
- * pet_p4_nes_tick() drains complete 20 ms frames to the shared I2S path via a
- * dedicated stream session. Audio is optional: if the stream session cannot be
- * acquired (e.g. a conversation is active) samples are dropped, never queued. */
+/* InfoNES emits mono samples at 16 kHz into a bounded ring. The emulation
+ * task sends one frame of audio to the shared I2S stream when available. */
 #define NES_AUDIO_RING_FRAMES  (PET_P4_AUDIO_SAMPLE_RATE / 10)  /* 100 ms */
 static int16_t *s_audio_ring;    /* PSRAM */
 static volatile unsigned s_audio_wr;
@@ -265,9 +283,14 @@ static bool is_nes_ext(const char *name)
 
 unsigned pet_p4_nes_scan_roms(void)
 {
+    if (!pet_p4_sd_mounted() && !pet_p4_sd_retry()) {
+        snprintf(s_last_error, sizeof(s_last_error), "TF card unavailable");
+        return 0;
+    }
     lock_take();
 
     if (s_roms) {
+        if (s_roms->entries) heap_caps_free(s_roms->entries);
         heap_caps_free(s_roms);
         s_roms = NULL;
     }
@@ -283,7 +306,7 @@ unsigned pet_p4_nes_scan_roms(void)
 
     DIR *dir = opendir(PET_NES_ROM_DIR);
     if (!dir) {
-        snprintf(s_last_error, sizeof(s_last_error), "cannot open dir %s (check TF mount)", PET_NES_ROM_DIR);
+        snprintf(s_last_error, sizeof(s_last_error), "cannot open %s", PET_NES_ROM_DIR);
         ESP_LOGW(TAG, "%s", s_last_error);
         lock_give();
         return 0;
@@ -303,8 +326,9 @@ unsigned pet_p4_nes_scan_roms(void)
     unsigned skipped = 0;
     while ((ent = readdir(dir)) != NULL && count < PET_NES_MAX_ROMS) {
         if (!is_nes_ext(ent->d_name)) continue;
-        char full[96];
-        snprintf(full, sizeof(full), "%s/%s", PET_NES_ROM_DIR, ent->d_name);
+        char full[288];
+        int path_len = snprintf(full, sizeof(full), "%s/%s", PET_NES_ROM_DIR, ent->d_name);
+        if (path_len < 0 || (size_t)path_len >= sizeof(full)) { skipped++; continue; }
         struct stat st;
         if (stat(full, &st) != 0 || st.st_size < 16 || st.st_size > PET_NES_ROM_MAX) {
             skipped++;
@@ -313,6 +337,7 @@ unsigned pet_p4_nes_scan_roms(void)
         snprintf(table[count].name, sizeof(table[count].name), "%s", ent->d_name);
         snprintf(table[count].path, sizeof(table[count].path), "%s", full);
         table[count].bytes = (uint32_t)st.st_size;
+        ESP_LOGI(TAG, "ROM[%u] %s (%u bytes)", count, table[count].name, (unsigned)table[count].bytes);
         count++;
     }
     closedir(dir);
@@ -325,7 +350,7 @@ unsigned pet_p4_nes_scan_roms(void)
     } else {
         s_last_error[0] = '\0';
     }
-    ESP_LOGI(TAG, "found %u NES ROM(s) (skipped %u)", count, skipped);
+    ESP_LOGI(TAG, "ROMs %u skipped %u", count, skipped);
     lock_give();
     return count;
 }
@@ -396,6 +421,10 @@ void pet_p4_nes_back_to_picker(void)
     s_mode = NES_MODE_PICKER;
     s_active = true;
     s_exit_pending = false;
+    if (s_audio_session_open) {
+        pet_p4_audio_stream_flush();
+        s_audio_session_open = false;
+    }
     lock_give();
 }
 
@@ -422,7 +451,11 @@ bool pet_p4_nes_open(unsigned index)
             if (!s_snap[i]) break;
         }
         if (!s_snap[NES_SNAP_BUFS - 1]) {
-            snprintf(s_last_error, sizeof(s_last_error), "snapshot buffers not allocated");
+            for (int i = 0; i < NES_SNAP_BUFS; ++i) {
+                if (s_snap[i]) heap_caps_free(s_snap[i]);
+                s_snap[i] = NULL;
+            }
+            snprintf(s_last_error, sizeof(s_last_error), "no frame buffers");
             lock_give();
             return false;
         }
@@ -430,62 +463,81 @@ bool pet_p4_nes_open(unsigned index)
             memset(s_snap[i], 0, NES_SNAP_PIX * sizeof(uint16_t));
     }
 
+    portENTER_CRITICAL(&s_snap_mux);
     s_snap_latest = 0;
-    s_snap_seq = 0;
+    portEXIT_CRITICAL(&s_snap_mux);
     s_need_clear = true;
     s_perf_frames = 0;
     s_perf_step_us = 0;
-    s_perf_step_cycles = 0;
     s_perf_step_max_us = 0;
     s_perf_conv_us = 0;
-    s_perf_conv_max_us = 0;
     s_perf_window_us = (uint64_t)esp_timer_get_time();
     s_perf_draw_us = 0;
-    s_perf_draw_max_us = 0;
     s_perf_draw_count = 0;
 
     /* Initialise the core once, then load the cartridge. InfoNES parses the
      * iNES header and installs the mapper inside InfoNES_Load(). */
-    static bool core_ready;
-    if (!core_ready) {
-        pet_infones_init();
-        core_ready = true;
+    if (!s_core_ready) {
+        if (!pet_infones_init()) {
+            snprintf(s_last_error, sizeof(s_last_error), "NES memory unavailable");
+            lock_give();
+            return false;
+        }
+        s_core_ready = true;
+    }
+    /* Stop the old core before InfoNES_Load releases its ROM banks. */
+    s_mode = NES_MODE_PICKER;
+    s_loaded_name[0] = '\0';
+    if (s_audio_session_open) {
+        pet_p4_audio_stream_flush();
+        s_audio_session_open = false;
     }
     nes_audio_reset();
     pet_infones_set_audio_sink(nes_audio_sink);
     if (pet_infones_load(rom->path) != 0) {
-        snprintf(s_last_error, sizeof(s_last_error),
-                 "InfoNES rejected %s (unsupported mapper or bad iNES header)", rom->name);
+        int mapper = pet_infones_failed_mapper();
+        if (mapper >= 0)
+            snprintf(s_last_error, sizeof(s_last_error), "MAPPER %d UNSUPPORTED", mapper);
+        else
+            snprintf(s_last_error, sizeof(s_last_error), "ROM LOAD FAILED: %s", rom->name);
         ESP_LOGE(TAG, "%s", s_last_error);
+        pet_infones_release();
+        lock_give();
+        return false;
+    }
+    /* Main UI and I2S workers are pinned to CPU0. Keep the emulator on the
+     * other core, without suspending any task while it might own a lock. */
+    if (!s_emu_task && xTaskCreatePinnedToCore(nes_emulation_task, "nes-emu", 8192,
+            NULL, tskIDLE_PRIORITY + 5, &s_emu_task, 1) != pdPASS) {
+        snprintf(s_last_error, sizeof(s_last_error), "NES task unavailable");
+        pet_infones_release();
         lock_give();
         return false;
     }
 
     s_buttons = 0;
-    s_pulse_mask = 0;
     memset(s_pulse_left, 0, sizeof(s_pulse_left));
     s_frame_index = 0;
     s_exit_pending = false;
     snprintf(s_loaded_name, sizeof(s_loaded_name), "%s", rom->name);
     s_mode = NES_MODE_PLAY;
     s_active = true;
+    xTaskNotifyGive(s_emu_task);
 
-    /* The P4 reaches its companion C6 over SDIO, and that DMA competes with the
-     * emulator for PSRAM bandwidth: with WiFi running, the same build drops
-     * from 60 fps to ~12 fps because every frame touches 122 KiB of WorkFrame
-     * plus CHR. Gameplay does not need the network, so park the radio while the
-     * NES page is active and bring it back on exit. */
-    (void)esp_wifi_stop();
+    /* Game mode temporarily parks the radio when it was running. */
+    if (!s_wifi_stopped_by_nes) {
+        wifi_ap_record_t previous_ap;
+        s_wifi_was_connected = esp_wifi_sta_get_ap_info(&previous_ap) == ESP_OK;
+        s_wifi_stopped_by_nes = esp_wifi_stop() == ESP_OK;
+    }
 
-    ESP_LOGI(TAG, "started %s [infones %s %s] internal=%uK psram=%uK",
-             s_loaded_name, __DATE__, __TIME__,
+    ESP_LOGI(TAG, "CHR buffer in %s", esp_ptr_internal(pet_infones_pattern_buffer()) ? "internal RAM" : "PSRAM");
+    ESP_LOGI(TAG, "game %s ram=%uK/%uK",
+             s_loaded_name,
              (unsigned)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) / 1024),
              (unsigned)(heap_caps_get_free_size(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) / 1024));
     lock_give();
 
-    if (!s_emu_task) {
-        xTaskCreate(nes_emulation_task, "nes-emu", 8192, NULL, tskIDLE_PRIORITY + 5, &s_emu_task);
-    }
     return true;
 }
 
@@ -495,7 +547,7 @@ bool pet_p4_nes_active(void) { return s_active; }
 const char *pet_p4_nes_loaded_name(void) { return s_active ? s_loaded_name : ""; }
 
 /* Step one emulated frame. Called only by the dedicated 60 Hz task. */
-static void nes_step_frame(void)
+static void __attribute__((optimize("O2"))) nes_step_frame(void)
 {
     if (!s_active || s_mode != NES_MODE_PLAY) return;
 
@@ -504,70 +556,60 @@ static void nes_step_frame(void)
     for (unsigned i = 0; i < 8; i++) {
         if (s_pulse_left[i] == 0) continue;
         effective |= (uint8_t)(1u << i);
-        if (--s_pulse_left[i] == 0) s_pulse_mask &= (uint8_t)~(1u << i);
+        --s_pulse_left[i];
     }
 
     pet_infones_set_pad(nes_pad_bits(effective));
 
     int64_t t0 = esp_timer_get_time();
-    uint32_t cycle0 = (uint32_t)esp_cpu_get_cycle_count();
     pet_infones_cycle();
-    uint32_t cycle1 = (uint32_t)esp_cpu_get_cycle_count();
     int64_t t1 = esp_timer_get_time();
     s_frame_index++;
 
     uint32_t step_us = (uint32_t)(t1 - t0);
-    /* Cycles actually burned vs. wall time tells apart "the core is slow" from
-     * "the core is being preempted": at 400 MHz the two should match. */
-    uint32_t step_cycles = cycle1 - cycle0;
     s_perf_step_us += step_us;
-    s_perf_step_cycles += step_cycles;
     if (step_us > s_perf_step_max_us) s_perf_step_max_us = step_us;
     s_perf_frames++;
 
     if (s_snap[0]) {
-        int wr = (s_snap_latest < 0) ? 0 : (s_snap_latest + 1) % NES_SNAP_BUFS;
-        memcpy(s_snap[wr], pet_infones_frame(), NES_SNAP_PIX * sizeof(uint16_t));
+        portENTER_CRITICAL(&s_snap_mux);
+        int wr = pet_nes_frame_next(s_snap_latest, s_snap_reading);
+        portEXIT_CRITICAL(&s_snap_mux);
+        const uint16_t *frame = pet_infones_frame();
+        for (size_t i = 0; i < NES_SNAP_PIX; ++i)
+            s_snap[wr][i] = pet_nes_rgb555_to_rgb565(frame[i]);
         int64_t t2 = esp_timer_get_time();
         uint32_t conv_us = (uint32_t)(t2 - t1);
         s_perf_conv_us += conv_us;
-        if (conv_us > s_perf_conv_max_us) s_perf_conv_max_us = conv_us;
+        portENTER_CRITICAL(&s_snap_mux);
         s_snap_latest = wr;
-        s_snap_seq++;
+        portEXIT_CRITICAL(&s_snap_mux);
     }
 
-    /* Drain exactly as many samples as one emulated frame produced, not a
-     * fixed 20 ms chunk: at 59.94 fps that is ~266.7 samples, and pushing a
-     * fixed 320 made audio burst/starve every few frames. */
-    static unsigned audio_frac;   /* 1/256 sample accumulator */
-    audio_frac += (unsigned)((PET_P4_AUDIO_SAMPLE_RATE * 256u) / 60u);
-    unsigned need = audio_frac >> 8;
-    audio_frac &= 0xFFu;
-    if (need == 0) return;
-
+    /* Never wait on codec I/O in the emulation task. Drain pending samples
+     * in bounded chunks and preserve ownership of other audio sessions. */
     unsigned avail = (s_audio_wr + NES_AUDIO_RING_FRAMES - s_audio_rd) % NES_AUDIO_RING_FRAMES;
-    if (avail < need) return;
-
+    if (!avail) return;
     if (!s_audio_session_open) {
         if (pet_p4_audio_stream_begin("nes-page") != ESP_OK) {
-            /* Could not acquire the shared audio path; drop to avoid growth. */
             s_audio_rd = s_audio_wr;
             return;
         }
         s_audio_session_open = true;
     }
-    if (!pet_p4_audio_stream_matches("nes-page")) {
+    if (!pet_p4_audio_stream_nes_owned()) {
         s_audio_rd = s_audio_wr;
         return;
     }
-
-    static int16_t chunk[PET_P4_AUDIO_SAMPLE_RATE / 50]; /* 640 B, internal static */
-    if (need > sizeof(chunk) / sizeof(chunk[0])) need = sizeof(chunk) / sizeof(chunk[0]);
+    static int16_t chunk[PET_P4_AUDIO_SAMPLE_RATE / 50];
+    unsigned need = (unsigned)pet_nes_audio_drain_count(avail, sizeof(chunk) / sizeof(chunk[0]));
+    unsigned next_rd = s_audio_rd;
     for (unsigned i = 0; i < need; i++) {
-        chunk[i] = s_audio_ring[s_audio_rd];
-        s_audio_rd = (s_audio_rd + 1) % NES_AUDIO_RING_FRAMES;
+        chunk[i] = s_audio_ring[next_rd];
+        next_rd = (next_rd + 1) % NES_AUDIO_RING_FRAMES;
     }
-    pet_p4_audio_stream_push((const uint8_t *)chunk, need * sizeof(int16_t));
+    if (pet_p4_audio_stream_push_nes((const uint8_t *)chunk, need * sizeof(int16_t)) == ESP_OK)
+        s_audio_rd = next_rd;
 }
 
 /* Emit a compact performance line every 2 s. This is the only honest way to
@@ -582,27 +624,22 @@ static void nes_perf_log(void)
     uint32_t n = s_perf_frames;
     if (n) {
         ESP_LOGI(TAG,
-                 "perf %.1f fps | step avg %.2f ms max %.2f (%u Mcyc/frame, %u MHz eff) | conv avg %.2f ms | draw avg %.1f ms (%u)",
+                 "perf %.1f fps | step %.2f max %.2f ms | copy %.2f | draw %.1f ms (%u)",
                  (double)n * 1000000.0 / (double)elapsed,
                  (double)s_perf_step_us / (double)n / 1000.0,
                  (double)s_perf_step_max_us / 1000.0,
-                 (unsigned)(s_perf_step_cycles / (uint64_t)n / 1000000ULL),
-                 (unsigned)((double)s_perf_step_cycles / ((double)s_perf_step_us > 0.0 ? (double)s_perf_step_us : 1.0)),
                  (double)s_perf_conv_us / (double)n / 1000.0,
                  s_perf_draw_count ? (double)s_perf_draw_us / (double)s_perf_draw_count / 1000.0 : 0.0,
                  s_perf_draw_count);
     } else {
-        ESP_LOGW(TAG, "perf: no frames emulated in last %u ms (stalled)",
+        ESP_LOGW(TAG, "stalled %u ms",
                  (unsigned)(elapsed / 1000ULL));
     }
     s_perf_frames = 0;
     s_perf_step_us = 0;
-    s_perf_step_cycles = 0;
     s_perf_step_max_us = 0;
     s_perf_conv_us = 0;
-    s_perf_conv_max_us = 0;
     s_perf_draw_us = 0;
-    s_perf_draw_max_us = 0;
     s_perf_draw_count = 0;
     s_perf_window_us = (uint64_t)now;
 }
@@ -620,7 +657,7 @@ static void nes_emulation_task(void *arg)
         int64_t now = esp_timer_get_time();
         if (s_mode != NES_MODE_PLAY) {
             next_us = 0;
-            vTaskDelay(pdMS_TO_TICKS(20));
+            (void)ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
             continue;
         }
         if (!next_us || next_us < now - frame_us) next_us = now;
@@ -649,6 +686,76 @@ static void nes_emulation_task(void *arg)
  * task, so this is intentionally a no-op. */
 void pet_p4_nes_tick(void)
 {
+}
+
+static bool nes_draw_frame(uint16_t *fb, int fb_width, int fb_height)
+{
+    /* Play mode: blit the newest published snapshot. No emulator lock is taken
+     * here on purpose - a 640x480 scale + panel rotation costs tens of ms and
+     * must never stall the 60 Hz stepper. */
+    portENTER_CRITICAL(&s_snap_mux);
+    int rd = s_snap_latest;
+    s_snap_reading = rd;
+    portEXIT_CRITICAL(&s_snap_mux);
+    if (!s_snap[0] || rd < 0) {
+        portENTER_CRITICAL(&s_snap_mux);
+        s_snap_reading = -1;
+        portEXIT_CRITICAL(&s_snap_mux);
+        return false;
+    }
+
+    int64_t draw_t0 = esp_timer_get_time();
+
+    /* 256x240 -> 2x = 512x480, centred horizontally in the 640x480 buffer. */
+    const int src_w = 256, src_h = 240;
+    int scale = 2;
+    int draw_w = src_w * scale;      /* 512 */
+    int draw_h = src_h * scale;      /* 480 */
+    if (draw_w > fb_width || draw_h > fb_height) {
+        scale = 1;
+        draw_w = src_w;
+        draw_h = src_h;
+    }
+    int ox = (fb_width - draw_w) / 2;
+    int oy = (fb_height - draw_h) / 2;
+    if (ox < 0) ox = 0;
+    if (oy < 0) oy = 0;
+
+    /* Clear the letterbox bars only when the page is (re)entered; the game
+     * area itself is rewritten every frame, so a per-frame full clear of
+     * 614 KiB was pure waste. */
+    if (s_need_clear) {
+        for (int y = 0; y < fb_height; y++) {
+            uint16_t *row = fb + (size_t)y * fb_width;
+            for (int x = 0; x < fb_width; x++) row[x] = 0x0000u;
+        }
+        s_need_clear = false;
+    }
+
+    const uint16_t *src = s_snap[rd];
+    for (int y = 0; y < src_h; y++) {
+        const uint16_t *s = src + (size_t)y * src_w;
+        uint16_t *dst0 = fb + (size_t)(oy + y * scale) * fb_width + ox;
+        uint16_t *dst1 = (scale == 2 && oy + y * 2 + 1 < fb_height) ? dst0 + fb_width : NULL;
+        if (scale == 1) {
+            for (int x = 0; x < src_w; x++) dst0[x] = s[x];
+        } else {
+            for (int x = 0; x < src_w; x++) {
+                uint16_t c = s[x];
+                dst0[x * 2] = c;
+                dst0[x * 2 + 1] = c;
+                if (dst1) { dst1[x * 2] = c; dst1[x * 2 + 1] = c; }
+            }
+        }
+    }
+
+    portENTER_CRITICAL(&s_snap_mux);
+    s_snap_reading = -1;
+    portEXIT_CRITICAL(&s_snap_mux);
+    uint32_t draw_us = (uint32_t)(esp_timer_get_time() - draw_t0);
+    s_perf_draw_us += draw_us;
+    s_perf_draw_count++;
+    return true;
 }
 
 bool pet_p4_nes_draw(uint16_t *fb, int fb_width, int fb_height)
@@ -706,77 +813,25 @@ bool pet_p4_nes_draw(uint16_t *fb, int fb_width, int fb_height)
             if (rom) nes_draw_text(fb, fb_width, fb_height, x + 66, y, rom->name,
                                    selected ? C_HI : C_TEXT, 2);
         }
+        if (s_last_error[0])
+            nes_draw_text(fb, fb_width, fb_height, 24, 430, s_last_error, C_HI, 1);
         nes_draw_text(fb, fb_width, fb_height, 24, 448,
                       "UP/DN: PICK  L/R: PAGE  A/START: LOAD  HOLD K: EXIT", C_TEXT, 1);
         return true;
     }
 
-    /* Play mode: blit the newest published snapshot. No emulator lock is taken
-     * here on purpose - a 640x480 scale + panel rotation costs tens of ms and
-     * must never stall the 60 Hz stepper. */
-    int rd = s_snap_latest;
-    if (!s_snap[0] || rd < 0) return false;
-
-    int64_t draw_t0 = esp_timer_get_time();
-
-    /* 256x240 -> 2x = 512x480, centred horizontally in the 640x480 buffer. */
-    const int src_w = 256, src_h = 240;
-    int scale = 2;
-    int draw_w = src_w * scale;      /* 512 */
-    int draw_h = src_h * scale;      /* 480 */
-    if (draw_w > fb_width || draw_h > fb_height) {
-        scale = 1;
-        draw_w = src_w;
-        draw_h = src_h;
-    }
-    int ox = (fb_width - draw_w) / 2;
-    int oy = (fb_height - draw_h) / 2;
-    if (ox < 0) ox = 0;
-    if (oy < 0) oy = 0;
-
-    /* Clear the letterbox bars only when the page is (re)entered; the game
-     * area itself is rewritten every frame, so a per-frame full clear of
-     * 614 KiB was pure waste. */
-    if (s_need_clear) {
-        for (int y = 0; y < fb_height; y++) {
-            uint16_t *row = fb + (size_t)y * fb_width;
-            for (int x = 0; x < fb_width; x++) row[x] = 0x0000u;
-        }
-        s_need_clear = false;
-    }
-
-    const uint16_t *src = s_snap[rd];
-    for (int y = 0; y < src_h; y++) {
-        const uint16_t *s = src + (size_t)y * src_w;
-        uint16_t *dst0 = fb + (size_t)(oy + y * scale) * fb_width + ox;
-        uint16_t *dst1 = (scale == 2 && oy + y * 2 + 1 < fb_height) ? dst0 + fb_width : NULL;
-        if (scale == 1) {
-            for (int x = 0; x < src_w; x++) dst0[x] = s[x];
-        } else {
-            for (int x = 0; x < src_w; x++) {
-                uint16_t c = s[x];
-                dst0[x * 2] = c;
-                dst0[x * 2 + 1] = c;
-                if (dst1) { dst1[x * 2] = c; dst1[x * 2 + 1] = c; }
-            }
-        }
-    }
-
-    uint32_t draw_us = (uint32_t)(esp_timer_get_time() - draw_t0);
-    s_perf_draw_us += draw_us;
-    if (draw_us > s_perf_draw_max_us) s_perf_draw_max_us = draw_us;
-    s_perf_draw_count++;
-    return true;
+    return nes_draw_frame(fb, fb_width, fb_height);
 }
 
-void pet_p4_nes_set_buttons(uint8_t mask) { s_buttons = mask & 0xFFu; }
+void pet_p4_nes_set_buttons(uint8_t mask) { atomic_store(&s_buttons, mask); }
+void pet_p4_nes_update_key(uint8_t mask, bool down) { pet_nes_control_key(&s_buttons, mask, down); }
+void pet_p4_nes_set_direction(uint8_t mask) { pet_nes_control_direction(&s_buttons, mask); }
 
 void pet_p4_nes_pulse_buttons(uint8_t mask, uint8_t frames)
 {
     for (unsigned i = 0; i < 8; i++) {
         if (!(mask & (1u << i))) continue;
         if (frames > s_pulse_left[i]) s_pulse_left[i] = frames;
-        s_pulse_mask |= (uint8_t)(1u << i);
     }
 }
 
@@ -787,11 +842,16 @@ void pet_p4_nes_close(void)
 {
     lock_take();
     s_active = false;
+    s_mode = NES_MODE_IDLE;
     s_exit_pending = false;
-    pet_infones_release();
-    /* Restore the network after leaving the emulator. */
-    if (esp_wifi_start() == ESP_OK)
-        esp_wifi_connect();
+    pet_infones_deinit();
+    s_core_ready = false;
+    /* Only undo a successful stop performed by this page. */
+    if (s_wifi_stopped_by_nes) {
+        if (esp_wifi_start() == ESP_OK && s_wifi_was_connected) (void)esp_wifi_connect();
+        s_wifi_stopped_by_nes = false;
+        s_wifi_was_connected = false;
+    }
     if (s_audio_session_open) {
         pet_p4_audio_stream_flush();
         pet_p4_audio_stream_end();

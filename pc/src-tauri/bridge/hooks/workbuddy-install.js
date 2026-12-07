@@ -36,6 +36,36 @@ function syncWorkBuddyHooks(options = {}) {
       changed = true;
     }
   }
+  // Separate from the observational hook: a device decision may take time.
+  // Install only on platforms where the private local socket relay exists.
+  if (platform !== "win32") {
+    const marker = "workbuddy-device-permission-hook.js";
+    const permissionCommand = `${quote(options.nodeBin || process.execPath, platform)} ${quote(path.join(__dirname, marker), platform)}`;
+    const entries = config.hooks.PermissionRequest;
+    const own = entries.flatMap(e => Array.isArray(e?.hooks) ? e.hooks : []).find(h => h?.type === "command" && typeof h.command === "string" && h.command.includes(marker));
+    if (own) {
+      if (own.command !== permissionCommand || own.timeout !== 100) { own.command = permissionCommand; own.timeout = 100; changed = true; }
+    } else {
+      entries.push({ matcher: "", hooks: [{ type: "command", command: permissionCommand, timeout: 100 }] });
+      changed = true;
+    }
+    const questionMarker = "workbuddy-device-question-hook.js";
+    const questionCommand = `${quote(options.nodeBin || process.execPath, platform)} ${quote(path.join(__dirname, questionMarker), platform)}`;
+    const questionEntries = config.hooks.PreToolUse;
+    const questionEntry = questionEntries.find(e => Array.isArray(e?.hooks) && e.hooks.some(h => h?.type === "command" && typeof h.command === "string" && h.command.includes(questionMarker)));
+    if (questionEntry) {
+      const questionHook = questionEntry.hooks.find(h => h?.type === "command" && typeof h.command === "string" && h.command.includes(questionMarker));
+      // Never change the matcher of an entry containing somebody else's hook.
+      if (questionEntry.matcher === "^AskUserQuestion$" || questionEntry.hooks.length === 1) {
+        if (questionEntry.matcher !== "^AskUserQuestion$" || questionHook.command !== questionCommand || questionHook.timeout !== 100) {
+          questionEntry.matcher = "^AskUserQuestion$"; questionHook.command = questionCommand; questionHook.timeout = 100; changed = true;
+        }
+      }
+    } else {
+      questionEntries.push({ matcher: "^AskUserQuestion$", hooks: [{ type: "command", command: questionCommand, timeout: 100 }] });
+      changed = true;
+    }
+  }
   if (!changed) return { updated: false };
   // Keep a first-install recovery copy. Do not print config or credential values.
   if (original !== null) {

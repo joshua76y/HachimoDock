@@ -1,5 +1,6 @@
 #include "pet_p4_audio_patch.h"
 #include "pet_p4_audio.h"
+#include "pet_p4_audio_nes_rebuffer.h"
 #include "pet_p4_sound_catalog.h"
 #include "pet_p4_voice_ptt.h"
 #include "pet_p4_audio_volume.h"
@@ -265,6 +266,14 @@ static void add_conversation_metadata(cJSON *payload) {
 static atomic_bool g_stream_active;
 static atomic_bool g_stream_ended;
 static atomic_bool g_stream_playing;
+/* Published only while the shared ring belongs to the NES producer. */
+static atomic_bool g_stream_nes_owned;
+static portMUX_TYPE g_stream_nes_mux = portMUX_INITIALIZER_UNLOCKED;
+static void stream_publish_nes_owned(bool owned) {
+  portENTER_CRITICAL(&g_stream_nes_mux);
+  atomic_store_explicit(&g_stream_nes_owned, owned, memory_order_release);
+  portEXIT_CRITICAL(&g_stream_nes_mux);
+}
 static atomic_uint g_stream_played_bytes;
 static atomic_bool g_music;
 static atomic_bool g_music_paused;
@@ -617,7 +626,9 @@ static void stream_drain_step_locked(uint8_t *pcm, size_t capacity) {
     } else {
       unsigned int n = atomic_fetch_add(&g_stream_underruns, 1);
       if (n == 0 || n % 100 == 0) pet_p4_audio_diagnostic("playback_underrun", g_stream_session, 0, false);
-      if (atomic_load(&g_music)) {
+      if (atomic_load(&g_music) || pet_nes_audio_needs_rebuffer(g_stream_session, buffered, ended)) {
+        /* Recover the start watermark after a game frame stalls. Otherwise the
+         * player stays empty and writes isolated bursts for the rest of play. */
         atomic_store(&g_stream_playing, false);
         atomic_store(&g_playback_active, false);
       }
@@ -720,6 +731,9 @@ static bool fruit_drain_step(uint8_t *pcm) {
 static atomic_bool g_sfx_enabled;
 static atomic_uint g_sfx_pending,g_sfx_volume;
 static pet_sfx_core_t g_sfx_core;
+static atomic_bool g_touch_cue_pending;
+/* Owned by playback_task while holding g_stream_lock. */
+static bool g_touch_cue_playing;
 void pet_p4_audio_sfx_set(bool active,unsigned volume) {
   atomic_store(&g_sfx_volume,volume>100?100:volume);
   bool old=atomic_exchange(&g_sfx_enabled,active);
@@ -908,23 +922,33 @@ static bool sfx_drain_step(uint8_t *pcm) {
   xSemaphoreTakeRecursive(g_stream_lock,portMAX_DELAY);
   bool blocked=atomic_load(&g_capture_requested)||atomic_load(&g_capture_active)
     ||atomic_load(&g_conversation)||atomic_load(&g_stream_active)||atomic_load(&g_music);
-  bool enabled=atomic_load(&g_sfx_enabled)||CEXT_ENABLED()||prompt_pending();
+  bool touch_requested=atomic_exchange(&g_touch_cue_pending,false);
+  if(blocked||atomic_load(&g_sfx_enabled)||CEXT_ENABLED()||atomic_load(&g_instrument_enabled)
+      ||atomic_load(&g_playback_active)||status_cue_deferred()) {
+    touch_requested=false;
+    if(g_touch_cue_playing){pet_sfx_reset(&g_sfx_core);g_touch_cue_playing=false;}
+  }
+  bool enabled=atomic_load(&g_sfx_enabled)||CEXT_ENABLED()||prompt_pending()||touch_requested||g_touch_cue_playing;
   bool prompt_sfx_requested=atomic_load(&g_prompt_sfx_pending)!=0;
   unsigned pending=atomic_exchange(&g_sfx_pending,0);
   unsigned prompt_sfx_bits=atomic_exchange(&g_prompt_sfx_pending,0);
   if(blocked||(!enabled&&!prompt_sfx_requested)){pet_sfx_reset(&g_sfx_core);(void)cext_mix_step((int16_t*)pcm,true);xSemaphoreGiveRecursive(g_stream_lock);return false;}
   for(unsigned p=0;p<PET_SFX_PRESETS;p++)if(pending&(1u<<p)&&atomic_load(&g_sfx_enabled))pet_sfx_trigger(&g_sfx_core,p);
   for(unsigned p=0;p<PET_SFX_PRESETS;p++)if(prompt_sfx_bits&(1u<<p))pet_sfx_trigger(&g_sfx_core,p);
+  if(touch_requested && pet_sfx_trigger(&g_sfx_core,0))g_touch_cue_playing=true; /* 60 ms tap */
   if(!pet_sfx_active(&g_sfx_core)&&!CEXT_PENDING()&&!prompt_pending()){xSemaphoreGiveRecursive(g_stream_lock);return false;}
   PET_AUDIO_REALTIME_SCOPE(sfx_work);
   if (pet_resources_device_realtime_begin(&sfx_work) != PET_RESOURCE_OK) {
+    if(g_touch_cue_playing){pet_sfx_reset(&g_sfx_core);g_touch_cue_playing=false;}
     xSemaphoreGiveRecursive(g_stream_lock); return false;
   }
   /* 点名提示音不被小程序音效音量(平时为0)压成静音：取两者较大值。 */
   unsigned prompt_render_volume=atomic_load(&g_sfx_volume);
+  if(g_touch_cue_playing && prompt_render_volume<35)prompt_render_volume=35;
   if(prompt_sfx_requested&&prompt_render_volume<atomic_load(&g_prompt_volume))
     prompt_render_volume=atomic_load(&g_prompt_volume);
   pet_sfx_render(&g_sfx_core,(int16_t*)pcm,320,prompt_render_volume);
+  if(g_touch_cue_playing && !pet_sfx_active(&g_sfx_core))g_touch_cue_playing=false;
   (void)cext_mix_step((int16_t*)pcm,false);
   (void)prompt_mix_step((int16_t*)pcm,320);
   if(esp_codec_dev_write(g_speaker,pcm,640)!=ESP_OK)pet_sfx_reset(&g_sfx_core);
@@ -1329,7 +1353,7 @@ bool pet_p4_audio_master_idle(void) {
       || pet_p4_audio_music_active() || pet_p4_audio_playback_active()
       || atomic_load(&g_fruit_enabled) || atomic_load(&g_instrument_enabled)
       || atomic_load(&g_fruit_pending) || atomic_load(&g_instrument_pending)
-      || atomic_load(&g_sfx_pending)
+      || atomic_load(&g_sfx_pending) || atomic_load(&g_touch_cue_pending)
       || (g_playback_queue && uxQueueMessagesWaiting(g_playback_queue))) return false;
   /* Fruit keeps local voice position; armed fruit and continuously rendered
    * instrument are conservatively busy. Other voice state uses the same mutex
@@ -1338,6 +1362,13 @@ bool pet_p4_audio_master_idle(void) {
   bool idle=!pet_sfx_active(&g_sfx_core) && !CEXT_PENDING() && g_instrument_core.gain<=0;
   xSemaphoreGiveRecursive(g_stream_lock);
   return idle;
+}
+
+bool pet_p4_audio_touch_feedback(void) {
+  if (!pet_p4_audio_playback_ready() || status_cue_deferred() || atomic_load(&g_sfx_enabled)
+      || CEXT_ENABLED() || !pet_p4_audio_master_idle()) return false;
+  atomic_store_explicit(&g_touch_cue_pending,true,memory_order_release);
+  return true;
 }
 
 static bool completion_active(const char *state) {
@@ -1610,6 +1641,7 @@ esp_err_t pet_p4_audio_stream_begin(const char *session_id) {
   if (pet_resources_device_realtime_begin(&stream_request) != PET_RESOURCE_OK) return ESP_ERR_INVALID_STATE;
   if (atomic_load(&g_music) && (!session_id || strncmp(session_id,"music-",6))) pet_p4_audio_stream_flush();
   if (!stream_ring_ensure()) return ESP_ERR_NO_MEM;
+  stream_publish_nes_owned(false);
   xSemaphoreTakeRecursive(g_stream_lock, portMAX_DELAY);
   atomic_store_explicit(&g_stream_playing, false, memory_order_release);
   atomic_store_explicit(&g_stream_head, 0, memory_order_release);
@@ -1623,6 +1655,7 @@ esp_err_t pet_p4_audio_stream_begin(const char *session_id) {
   g_stream_realtime = stream_request;
   memset(&stream_request, 0, sizeof(stream_request));
   atomic_store_explicit(&g_stream_active, true, memory_order_release);
+  stream_publish_nes_owned(session_id && strcmp(session_id, "nes-page") == 0);
 #if PET_P4_CONVERSATION_VIDEO
   /* Ring/codec ownership is published. Other initialization tickets, if any,
    * still protect video independently. Music/file playback never opts in. */
@@ -1640,6 +1673,29 @@ bool pet_p4_audio_stream_matches(const char *session_id) {
   bool matches = atomic_load(&g_stream_active) && strcmp(session_id, g_stream_session) == 0;
   xSemaphoreGiveRecursive(g_stream_lock);
   return matches;
+}
+
+bool pet_p4_audio_stream_nes_owned(void) {
+  return atomic_load_explicit(&g_stream_nes_owned, memory_order_acquire);
+}
+
+esp_err_t pet_p4_audio_stream_push_nes(const uint8_t *pcm, size_t length) {
+  if (!pcm || !length || length > PET_P4_AUDIO_STREAM_WRITE_BYTES) return ESP_ERR_INVALID_ARG;
+  esp_err_t result = ESP_OK;
+  /* Bounded copy only: no codec calls, allocation, logging or blocking I/O. */
+  portENTER_CRITICAL(&g_stream_nes_mux);
+  if (!atomic_load_explicit(&g_stream_nes_owned, memory_order_relaxed) || !g_stream_ring) {
+    result = ESP_ERR_INVALID_STATE;
+  } else if (stream_buffered() + length >= PET_P4_AUDIO_STREAM_RING_BYTES - 1) {
+    result = ESP_ERR_NO_MEM;
+  } else {
+    size_t head = atomic_load_explicit(&g_stream_head, memory_order_acquire);
+    for (size_t i = 0; i < length; i++) g_stream_ring[(head + i) % PET_P4_AUDIO_STREAM_RING_BYTES] = pcm[i];
+    atomic_store_explicit(&g_stream_head, (head + length) % PET_P4_AUDIO_STREAM_RING_BYTES, memory_order_release);
+    atomic_fetch_add(&g_stream_received_bytes, length);
+  }
+  portEXIT_CRITICAL(&g_stream_nes_mux);
+  return result;
 }
 
 esp_err_t pet_p4_audio_stream_push(const uint8_t *pcm, size_t length) {
@@ -1661,12 +1717,14 @@ esp_err_t pet_p4_audio_stream_push(const uint8_t *pcm, size_t length) {
 
 esp_err_t pet_p4_audio_stream_end(void) {
   if (!atomic_load_explicit(&g_stream_active, memory_order_acquire)) return ESP_ERR_INVALID_STATE;
+  stream_publish_nes_owned(false);
   atomic_store_explicit(&g_stream_ended, true, memory_order_release);
   pet_p4_audio_diagnostic("playback_input_end", g_stream_session, atomic_load(&g_stream_received_bytes), true);
   return ESP_OK;
 }
 
 void pet_p4_audio_stream_flush(void) {
+  stream_publish_nes_owned(false);
   if (g_stream_lock) xSemaphoreTakeRecursive(g_stream_lock, portMAX_DELAY);
   atomic_store_explicit(&g_stream_ended, true, memory_order_release);
   atomic_store_explicit(&g_stream_head, 0, memory_order_release);

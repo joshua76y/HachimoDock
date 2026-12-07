@@ -66,6 +66,7 @@ static int stops, voice_exits, normal_navigation;
 static const pet_p4_input_binding_t *active_binding(const char *event) {
   return !strcmp(event,"button.sw1.long_press") ? &configured : NULL;
 }
+static bool dispatch_nes_input(pet_p4_runtime_state_t *s,const char *n,const char *g){(void)s;(void)n;(void)g;return false;}
 static bool pet_p4_conversation_active(pet_p4_runtime_state_t *s){(void)s;return conversation;}
 static bool pet_p4_voice_ptt_draft_active(void){return false;}
 static const char *voice_draft_action_for_event(const char *event){(void)event;return NULL;}

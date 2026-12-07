@@ -18,6 +18,10 @@
 #include "InfoNES_System.h"
 #include "InfoNES_pAPU.h"
 
+/* Mapper 18 cartridge RAM may be disabled or write-protected. */
+bool Map18_CanRead();
+bool Map18_CanWrite();
+
 /*===================================================================*/
 /*                                                                   */
 /*            K6502_ReadZp() : Reading from the zero page            */
@@ -129,7 +133,7 @@ static inline BYTE K6502_Read( WORD wAddr )
       if ( wAddr == 0x4015 )
       {
         // APU control
-        byRet = APU_Reg[ 0x4015 ];
+        byRet = APU_Reg[ 0x15 ];
 	if ( ApuC1Atl > 0 ) byRet |= (1<<0);
 	if ( ApuC2Atl > 0 ) byRet |= (1<<1);
 	if (  !ApuC3Holdnote ) {
@@ -140,7 +144,7 @@ static inline BYTE K6502_Read( WORD wAddr )
 	if ( ApuC4Atl > 0 ) byRet |= (1<<3);
 
 	// FrameIRQ
-        APU_Reg[ 0x4015 ] &= ~0x40;
+        APU_Reg[ 0x15 ] &= ~0x40;
         return byRet;
       }
       else
@@ -168,6 +172,7 @@ static inline BYTE K6502_Read( WORD wAddr )
       // The other sound registers are not readable.
 
     case 0x6000:  /* SRAM */
+      if (MapperNo == 18 && !Map18_CanRead()) return wAddr >> 8;
       if ( ROM_SRAM )
       {
         return SRAM[ wAddr & 0x1fff ];
@@ -357,7 +362,8 @@ static inline void K6502_Write( WORD wAddr, BYTE byData )
       }
       break;
 
-    case 0x4000:  /* Sound */
+    case 0x4000:  /* Sound and mapper expansion registers */
+      if (wAddr > 0x4017) { MapperApu(wAddr, byData); break; }
       switch ( wAddr & 0x1f )
       {
         case 0x00:
@@ -462,6 +468,7 @@ static inline void K6502_Write( WORD wAddr, BYTE byData )
       break;
 
     case 0x6000:  /* SRAM */
+      if (MapperNo == 18 && !Map18_CanWrite()) break;
       SRAM[ wAddr & 0x1fff ] = byData;
 
       /* Write to SRAM, when no SRAM */

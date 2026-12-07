@@ -15,6 +15,7 @@
 #include "esp_log.h"
 
 #include "pet_p4_chrome_font.h"
+#include "pet_p4_battery_core.h"
 #include "pet_p4_input.h"
 #include "pet_p4_lcd.h"
 #include "pet_p4_protocol.h"
@@ -246,27 +247,6 @@ static void draw_key_row(int x, int y, const char *label, const char *name,
 
 /* ── 数据换算 ─────────────────────────────────────────────────────── */
 
-/* 没接电池时 VBAT 分压是悬空的，实测约 3375mV，会被换算成假的 "5%"。
- * 单节锂电真正能用到的下限在 3.45V 以上都还有意义，低于它按"未接电池"
- * 处理（返回 -1，侧栏显示 USB 供电）。 */
-#define PET_BATTERY_ABSENT_MV 3450
-
-static int battery_percent(int mv) {
-  if (mv <= 0) return -1;
-  if (mv < PET_BATTERY_ABSENT_MV) return -1;
-  static const int v[] = {3300, 3600, 3700, 3800, 3900, 4000, 4100, 4200};
-  static const int p[] = {   0,   20,   40,   60,   75,   85,   95,  100};
-  if (mv <= v[0]) return 0;
-  if (mv >= v[7]) return 100;
-  for (int i = 1; i < 8; i += 1) {
-    if (mv <= v[i]) {
-      int dv = v[i] - v[i - 1], dp = p[i] - p[i - 1];
-      return p[i - 1] + (mv - v[i - 1]) * dp / dv;
-    }
-  }
-  return 100;
-}
-
 /* epoch ms → 北京时间（UTC+8）时/分、月/日、星期 */
 static void split_local_time(unsigned long long epoch_ms, char *clock, size_t ck,
                              char *date, size_t dt) {
@@ -346,7 +326,7 @@ static void redraw(const char *clock, const char *date, const char *net,
     snprintf(buf, sizeof(buf), "%d%%", batt);
     text(buf, 54, 153, C_TEXT, 1);
   } else {
-    text("USB", 54, 153, C_TEXT, 1);   /* 未接电池：当前由 USB 供电 */
+    text("--", 54, 153, C_TEXT, 1);   /* 电池状态未知，并不能证明 USB 供电 */
   }
 
   fill(14, 186, W - 28, 1, C_LINE);
@@ -456,7 +436,7 @@ void pet_p4_panel_chrome_tick(const pet_p4_runtime_state_t *state, unsigned long
   if (!connected) word = wifi_up ? "等待" : "断开";
   const char *page = page_word(state);
   const char *agent = followed_agent_for_badge(state);
-  const int batt = battery_percent(pet_p4_battery_millivolts());
+  const int batt = pet_p4_battery_percent(pet_p4_battery_millivolts());
   const int host_online = connected ? 1 : 0;
 
   /* 按键实时电平（自检用）：低位=按下，打包成位图，变化才重绘 */

@@ -40,6 +40,8 @@ typedef struct {
   uint64_t duration_ms;
   uint64_t ts_ms;
 } pet_p4_touch_event_t;
+/* Feedback only follows a fresh completed tap, never a drag or long press. */
+bool pet_p4_touch_feedback_due(const pet_p4_touch_event_t *event, uint64_t now_ms);
 
 /* Continuous, single-contact input. DOWN never implies a cut; a lost sample
  * cancels the stroke instead of connecting positions across an unknown gap. */

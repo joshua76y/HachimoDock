@@ -43,6 +43,11 @@ pub(crate) struct XiaozhiDesktopMcp {
     state: Mutex<State>,
 }
 
+pub(crate) struct PreparedCall {
+    context: Context,
+    input: Value,
+}
+
 impl XiaozhiDesktopMcp {
     pub(crate) fn new(session_id: String, board: String) -> Self {
         Self { session_id, board, state: Mutex::new(State::default()) }
@@ -50,36 +55,39 @@ impl XiaozhiDesktopMcp {
 
     pub(crate) fn session_id(&self) -> &str { &self.session_id }
 
-    /// A final STT event replaces the dispatchable turn. Empty, malformed and
-    /// stale events are intentionally ignored; none may revive an old task.
+    /// Each newer final STT event replaces the dispatchable turn, even when
+    /// invalid. A malformed new turn must not leave old speech dispatchable.
     pub(crate) fn record_final_user_text(&self, turn: u32, text: &str) {
         let text = text.trim();
-        if turn == 0 || text.is_empty() || text.chars().count() > MAX_FINAL_TEXT_CHARS
-            || text.chars().any(char::is_control) {
-            return;
-        }
         let Ok(mut state) = self.state.lock() else { return; };
-        if turn <= state.last_turn || turn <= state.consumed_turn { return; }
+        if turn == 0 || turn <= state.last_turn || turn <= state.consumed_turn { return; }
         state.last_turn = turn;
+        state.pending = None;
+        if text.is_empty() || text.chars().count() > MAX_FINAL_TEXT_CHARS
+            || text.chars().any(char::is_control) { return; }
         state.pending = Some(PendingTurn { turn, text: text.to_owned() });
     }
 
-    /// Execute after protocol/session validation. The actual desktop work is
-    /// performed outside the lock so a slow accessibility/UI action never
-    /// blocks later STT or audio traffic. A dispatch turn is claimed first.
-    pub(crate) async fn handle_call(&self, call: ToolCall) -> Value {
+    /// Bind a request synchronously in MQTT event order before scheduling work.
+    pub(crate) fn prepare_call(&self, call: ToolCall) -> Result<PreparedCall, &'static str> {
         match call.tool {
-            ToolName::Dispatch => match self.claim_dispatch() {
-                Ok(context) => Self::safe_agent_result(desktop_agent::execute(&context, json!({"operation":"dispatch"}), false).await),
-                Err(reason) => tool_error(reason),
-            },
+            ToolName::Dispatch => Ok(PreparedCall {
+                context: self.claim_dispatch()?, input: json!({"operation":"dispatch"}),
+            }),
             ToolName::Status | ToolName::Result => {
                 let operation = if call.tool == ToolName::Status { "status" } else { "result" };
                 let mut input = json!({"operation": operation});
                 if let Some(task_id) = call.task_id { input["taskId"] = json!(task_id); }
-                let context = self.read_context();
-                Self::safe_agent_result(desktop_agent::execute(&context, input, false).await)
+                Ok(PreparedCall { context: self.read_context(), input })
             }
+        }
+    }
+
+    /// Slow desktop work runs asynchronously after the request has been bound.
+    pub(crate) async fn handle_prepared_call(prepared: Result<PreparedCall, &'static str>) -> Value {
+        match prepared {
+            Ok(call) => Self::safe_agent_result(desktop_agent::execute(&call.context, call.input, false).await),
+            Err(reason) => tool_error(reason),
         }
     }
 
@@ -146,10 +154,31 @@ mod tests {
         let bridge = XiaozhiDesktopMcp::new("session-a".into(), "board-a".into());
         bridge.record_final_user_text(2, "最新原话");
         bridge.record_final_user_text(1, "旧原话");
-        bridge.record_final_user_text(3, " ");
         assert_eq!(bridge.claim_dispatch().unwrap().request, "最新原话");
         bridge.record_final_user_text(2, "重复原话");
         assert!(bridge.claim_dispatch().is_err());
+    }
+
+    #[test]
+    fn invalid_new_turn_invalidates_old_pending_text() {
+        for invalid in [" ", "bad\ntext", &"a".repeat(MAX_FINAL_TEXT_CHARS + 1)] {
+            let bridge = XiaozhiDesktopMcp::new("session-a".into(), "board-a".into());
+            bridge.record_final_user_text(1, "上一轮未派发的话");
+            bridge.record_final_user_text(2, invalid);
+            assert!(bridge.claim_dispatch().is_err());
+            bridge.record_final_user_text(1, "迟到的旧话");
+            assert!(bridge.claim_dispatch().is_err());
+        }
+    }
+
+    #[test]
+    fn dispatch_claim_is_bound_before_next_turn_arrives() {
+        let bridge = XiaozhiDesktopMcp::new("session-a".into(), "board-a".into());
+        bridge.record_final_user_text(1, "第一条任务");
+        let prepared = bridge.prepare_call(ToolCall { tool: ToolName::Dispatch, task_id: None }).unwrap();
+        bridge.record_final_user_text(2, "下一条消息");
+        assert_eq!(prepared.context.request, "第一条任务");
+        assert_eq!(bridge.claim_dispatch().unwrap().request, "下一条消息");
     }
 
     #[test]

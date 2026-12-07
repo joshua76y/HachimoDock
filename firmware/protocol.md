@@ -4,6 +4,19 @@
 
 小智 AI 不新增任何 ESP-P4 消息、能力位或固件网络连接。设备继续只向 PC 发送既有 16 kHz 单声道 PCM，并接收既有 `ui/conversation` 与 `audio/play_*` 消息；PC 在选中小智引擎时才在设备外部完成 MQTT/UDP/Opus 转换。固件不得保存小智绑定码、OTA/MQTT 凭据、UDP key/nonce 或服务端字幕，也不执行任何小智 MCP、工具或控制消息。
 
+## DSH question selector (p4-question-v1)
+
+The host may send `question/screen` only for the currently followed DeepSeek
+session. It carries one bounded UTF-8 page, the question/page indices, option
+metadata, selected state and a monotonically increasing revision. The device
+answers with `question/action` and echoes request, session and revision; the
+host accepts an action once for that revision. `question/retry` releases a
+rejected action at the same revision and `question/cancel` clears the matching
+modal. Joystick directions turn pages, joystick press selects the displayed
+option, red key submits and B cancels; matching touch buttons are also available.
+Loss of host heartbeat clears the modal without sending an answer. Free-text
+questions and forms the device cannot show completely remain on the DSH UI.
+
 ## Device approval modal
 
 The host may send a single pending approval request. Example (synthetic values):
@@ -2451,3 +2464,13 @@ The original before/after epoch/revision/lease checks still gate the response.
 
 `globalAudioCues: "p4-global-audio-cues-v1"` 表示支持跨形象共用的提示音设置。
 音频专用 `asset/audio-*` 请求增加 `scope: "global"`。请求仍绑定当前设备、启动身份、当前物理形象槽及其 packId，以验证传输权限；持久化身份独立于视频包和形象槽。每阶段必须保持 scope 一致。仅 WAV 数据进入独立音频双银行，提交后对所有形象生效，空集合提交恢复默认提示音。上传、删除和下发均不准备、重传、清空或激活视频。旧 `p4-audio-patch-v1` 保留兼容，新的客户端要求全局能力后才下发全局音效，不回退到完整形象同步。
+
+TF appearance writes retain their existing wire protocol. Their internal DMA staging buffer is now allocated only for the duration of an export or commit; if no suitable buffer is available, the operation reports failure before opening the destination or taking ownership of a staged commit.
+
+NES gameplay reads independent calibrated joystick axes, allowing diagonals
+and releasing each axis separately; pet and component navigation retains the
+existing single-direction decoder and hysteresis.
+
+NES r206 adds mapper 10 and 140 and reports unsupported mapper numbers for the
+remaining cartridge types. NES audio alone refills the start buffer after a
+playback starvation; other audio sessions use their existing recovery behavior.

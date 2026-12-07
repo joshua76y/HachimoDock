@@ -265,18 +265,24 @@ void InfoNES_Init()
  */
   int nIdx;
 
-  /* The work frame (122 KiB) and CHR buffer (32 KiB) must live in PSRAM: as
-   * static arrays they would consume the whole internal-RAM budget. */
+  /* WorkFrame stays in PSRAM; use internal RAM for hot patterns when safe. */
   if ( !WorkFrame )
   {
     WorkFrame = (WORD *)heap_caps_malloc( NES_DISP_WIDTH * NES_DISP_HEIGHT * sizeof( WORD ),
                                           MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT );
+    if ( !WorkFrame ) return;
     InfoNES_MemorySet( WorkFrame, 0, NES_DISP_WIDTH * NES_DISP_HEIGHT * sizeof( WORD ) );
   }
   if ( !ChrBuf )
   {
-    ChrBuf = (BYTE *)heap_caps_malloc( 256 * 2 * 8 * 8, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT );
-    InfoNES_MemorySet( ChrBuf, 0, 256 * 2 * 8 * 8 );
+    const size_t bytes = 256 * 2 * 8 * 8;
+    /* Pattern pixels are read for every tile. Keep a reserve for audio/USB. */
+    if (heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) >= bytes + 20 * 1024)
+      ChrBuf = (BYTE *)heap_caps_malloc(bytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    if (!ChrBuf)
+      ChrBuf = (BYTE *)heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if ( !ChrBuf ) return;
+    InfoNES_MemorySet( ChrBuf, 0, bytes );
   }
 
   /* PPU RAM (16 KiB) and battery SRAM (8 KiB) also go to PSRAM: internal RAM is
@@ -285,11 +291,13 @@ void InfoNES_Init()
   if ( !PPURAM )
   {
     PPURAM = (BYTE *)heap_caps_malloc( PPURAM_SIZE, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT );
+    if ( !PPURAM ) return;
     InfoNES_MemorySet( PPURAM, 0, PPURAM_SIZE );
   }
   if ( !SRAM )
   {
     SRAM = (BYTE *)heap_caps_malloc( SRAM_SIZE, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT );
+    if ( !SRAM ) return;
     InfoNES_MemorySet( SRAM, 0, SRAM_SIZE );
   }
 
@@ -504,7 +512,7 @@ void InfoNES_SetupPPU()
   int nPage;
 
   // Clear PPU and Sprite Memory
-  InfoNES_MemorySet( PPURAM, 0, sizeof PPURAM );
+  InfoNES_MemorySet( PPURAM, 0, PPURAM_SIZE );
   InfoNES_MemorySet( SPRRAM, 0, sizeof SPRRAM );
 
   // Reset PPU Register
@@ -674,7 +682,7 @@ void InfoNES_Cycle()
     {
       FrameStep %= STEP_PER_FRAME;
       IRQ_REQ;
-      APU_Reg[ 0x4015 ] |= 0x40;
+      APU_Reg[ 0x15 ] |= 0x40;
     }
 
     // A mapper function in H-Sync
@@ -1109,16 +1117,8 @@ void InfoNES_DrawLine()
       PPU_R2 |= R2_MAX_SP;  // Set a flag of maximum sprites on scanline
   }
 
-  /* Strip the internal sprite-priority marker from the finished line.
-   * PalTable marks a few entries with 0x8000 so the sprite pass knows the
-   * background pixel under it is "transparent"; but 0x8000 is bit 15 of an
-   * RGB565 word (the top bit of red), so leaving it in paints those pixels
-   * bright red - which is what made the backdrop look wrong. */
-  {
-    WORD *pLine = &WorkFrame[ PPU_Scanline * NES_DISP_WIDTH ];
-    for ( int nX = 0; nX < NES_DISP_WIDTH; ++nX )
-      pLine[ nX ] &= 0x7FFF;
-  }
+  /* The priority marker is removed during the RGB555-to-RGB565 snapshot
+   * conversion, avoiding a second full-frame pass through external memory. */
 }
 
 /*===================================================================*/

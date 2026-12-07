@@ -11,7 +11,8 @@ const { pathToFileURL } = require('node:url')
 const yaml = require('./vendor/js-yaml.cjs')
 const { windowsAcl } = require('./windows-acl')
 const { profileMetadataAcl } = require('./profile-metadata-windows-acl')
-const FILES = ['package.json', 'index.js', 'dsh-bridge.js', 'server.js', 'client.js', 'capability.js', 'windows-acl.js', 'windows-acl.ps1', 'host-contract.js', 'dsh-state-contract.js', 'profile-metadata-windows-acl.js', 'profile-metadata-windows-acl.ps1']
+const { recoverOwnedBlock } = require('./managed-block')
+const FILES = ['package.json', 'index.js', 'dsh-bridge.js', 'server.js', 'client.js', 'capability.js', 'windows-acl.js', 'windows-acl.ps1', 'host-contract.js', 'dsh-state-contract.js', 'question-broker.js', 'question-contract.js', 'profile-metadata-windows-acl.js', 'profile-metadata-windows-acl.ps1']
 const BEGIN = '# BEGIN HACHIMODOCK MANAGED BRIDGE v1'
 const END = '# END HACHIMODOCK MANAGED BRIDGE v1'
 const hash = bytes => createHash('sha256').update(bytes).digest('hex')
@@ -85,6 +86,22 @@ async function freePort() {
     })
   })
 }
+function verifyOwnedReceipt(r, managed) {
+  const u = new URL(r.baseUrl)
+  if (u.protocol !== 'http:' || u.hostname !== '127.0.0.1' || !u.port || u.origin !== r.baseUrl) fail('invalid-managed-connection')
+  const installed = path.join(managed, r.package)
+  check(installed, true, true)
+  if (!r.files || ['package.json', 'index.js', 'server.js', 'client.js', 'dsh-bridge.js', 'capability.js'].some(n => !r.files[n]) || Object.keys(r.files).some(n => !FILES.includes(n) || !/^[a-f0-9]{64}$/.test(r.files[n] || ''))) fail('invalid-managed-receipt')
+  for (const name of Object.keys(r.files)) {
+    const data = read(path.join(installed, name), 300000, true)
+    if (hash(data) !== r.files[name]) fail('managed-package-changed')
+    if (name.endsWith('.js')) for (const match of data.toString('utf8').matchAll(/require\(['"](\.[^'"]+)['"]\)/g)) {
+      const relative = path.posix.normalize(path.posix.join(path.posix.dirname(name), match[1]))
+      const dependency = /\.(?:js|json|cjs)$/.test(relative) ? relative : relative + '.js'
+      if (!r.files[dependency]) fail('incomplete-managed-package')
+    }
+  }
+}
 async function install() {
   const { profile, patch, managed } = profilePaths()
   const original = read(patch), raw = validatePatch(original)
@@ -102,25 +119,16 @@ async function install() {
     for (const name of receipts) {
       const r = JSON.parse(read(path.join(managed, name), 16384, true))
       if (r.version === 1 && r.blockHash === hash(Buffer.from(block)) && /^[a-f0-9]{64}$/.test(r.package)) {
-        const u = new URL(r.baseUrl)
-        if (u.protocol !== 'http:' || u.hostname !== '127.0.0.1' || !u.port || u.origin !== r.baseUrl) fail('invalid-managed-connection')
-        const installed = path.join(managed, r.package)
-        check(installed, true, true)
-        if (!r.files || ['package.json', 'index.js', 'server.js', 'client.js', 'dsh-bridge.js', 'capability.js'].some(n => !r.files[n]) || Object.keys(r.files).some(n => !FILES.includes(n) || !/^[a-f0-9]{64}$/.test(r.files[n] || ''))) fail('invalid-managed-receipt')
-        for (const name of Object.keys(r.files)) {
-          const data = read(path.join(installed, name), 300000, true)
-          if (hash(data) !== r.files[name]) fail('managed-package-changed')
-          if (name.endsWith('.js')) for (const match of data.toString('utf8').matchAll(/require\(['"](\.[^'"]+)['"]\)/g)) {
-            const relative = path.posix.normalize(path.posix.join(path.posix.dirname(name), match[1]))
-            const dependency = /\.(?:js|json|cjs)$/.test(relative) ? relative : relative + '.js'
-            if (!r.files[dependency]) fail('incomplete-managed-package')
-          }
-        }
+        verifyOwnedReceipt(r, managed)
         existing = { receipt: r, start, blockEnd, block }; break
       }
     }
     if (!existing) fail('unowned-managed-entry')
-  } else if (/hachimodock-bridge/.test(raw)) fail('foreign-bridge-entry')
+  } else if (/hachimodock-bridge/.test(raw)) {
+    const receipts = fs.readdirSync(managed).filter(n => /^install-[0-9]+-[a-f0-9]{12}\.json$/.test(n)).sort().reverse().map(n => JSON.parse(read(path.join(managed, n), 16384, true)))
+    try { existing = recoverOwnedBlock(raw, managed, receipts) } catch { fail('foreign-bridge-entry') }
+    verifyOwnedReceipt(existing.receipt, managed)
+  }
   // This lock belongs only to our installer, not the host's undocumented lock
   // protocol. Refuse an active host lock; never write/steal/remove its lock.
   if (fs.existsSync(path.join(profile, 'lock'))) fail('host-profile-busy')

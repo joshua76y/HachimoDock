@@ -13,7 +13,7 @@ const testServers = new Map()
 function headersFor(url) {
   const u = new URL(url), server = testServers.get(u.origin)
   if (!server) return {}
-  const role = u.pathname.startsWith('/approval') || u.pathname === '/events' ? 'relay' : u.pathname.startsWith('/voice') ? 'voice' : 'bus'
+  const role = u.pathname.startsWith('/approval') || u.pathname.startsWith('/question') || u.pathname === '/events' ? 'relay' : u.pathname.startsWith('/voice') ? 'voice' : 'bus'
   return { Authorization: `Bearer ${server.tokens[role]}` }
 }
 

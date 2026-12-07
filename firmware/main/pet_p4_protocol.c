@@ -2571,6 +2571,11 @@ bool pet_p4_state_decide_approval(
 
 void pet_p4_state_process(pet_p4_runtime_state_t *state, unsigned long long now_ms) {
   if (!state) return;
+  if (state->question_screen.active && state->host_last_seen_ms &&
+      now_ms > state->host_last_seen_ms + PET_P4_HOST_HEARTBEAT_TIMEOUT_MS) {
+    memset(&state->question_screen, 0, sizeof(state->question_screen));
+    state->last_update_ms += 1;
+  }
   if (state->voice_notice_until_ms && now_ms >= state->voice_notice_until_ms) {
     state->voice_notice_until_ms = 0;
     state->voice_notice_text[0] = '\0';
@@ -3555,6 +3560,7 @@ void pet_p4_send_hello_for_board(const char *board_id, pet_p4_send_line_fn send_
   cJSON_AddNumberToObject(firmware_update, "validationMs", 8000);
   cJSON_AddItemToObject(capabilities, "firmwareUpdate", firmware_update);
   cJSON_AddBoolToObject(capabilities, "protocolAck", true);
+  cJSON_AddStringToObject(capabilities, "questionSelection", "p4-question-v1");
   cJSON_AddStringToObject(capabilities, "bubblePixels", "p4-text-alpha-v2");
   cJSON_AddStringToObject(capabilities, "bubblePixelsBoot", pet_bubble_pixels_boot());
   cJSON_AddBoolToObject(capabilities, "screenshot", true);
@@ -4323,6 +4329,49 @@ bool pet_p4_handle_line_with_reply(
     cJSON *identity=request&&uptime>=0?pet_evidence_identity(&g_boot_identity,request,state->board_device_id,PET_P4_BUILD_ID,PET_P4_BUILD_GIT_SHA,elf,PET_P4_BUILD_DIRTY!=0,PET_P4_PROTOCOL_SCHEMA,(uint64_t)uptime):NULL;
     if(identity)send_topic_payload(send_line,ctx,"debug/identity",identity);
     else send_protocol_ack(send_line,ctx,topic,payload,false,"identity_unavailable","bounded identity request or identity unavailable");
+  } else if (strcmp(topic, "question/screen") == 0) {
+    pet_question_screen_t next = { .active = true, .option_index = -1 };
+    const char *rid = json_string(payload, "requestId"), *sid = json_string(payload, "sessionId");
+    const char *kind = json_string(payload, "kind"), *text = json_string(payload, "text");
+    const cJSON *sel = cJSON_GetObjectItemCaseSensitive(payload, "selected");
+    const cJSON *multi = cJSON_GetObjectItemCaseSensitive(payload, "multiSelect");
+    const cJSON *opt = cJSON_GetObjectItemCaseSensitive(payload, "optionIndex");
+    const unsigned long long invalid = PET_P4_JSON_SAFE_INTEGER_MAX;
+    unsigned long long revision = json_bounded_u64(payload, "revision", invalid - 1, invalid);
+    unsigned long long pi = json_bounded_u64(payload, "pageIndex", 511, invalid);
+    unsigned long long pc = json_bounded_u64(payload, "pageCount", 512, invalid);
+    unsigned long long qi = json_bounded_u64(payload, "questionIndex", 2, invalid);
+    unsigned long long qc = json_bounded_u64(payload, "questionCount", 3, invalid);
+    unsigned long long oc = json_bounded_u64(payload, "optionCount", 6, invalid);
+    unsigned long long oi = cJSON_IsNull(opt) ? invalid : json_bounded_u64(payload, "optionIndex", 5, invalid);
+    bool fields = strlen(rid) < sizeof(next.request_id) && strlen(sid) < sizeof(next.session_id)
+      && strlen(kind) < sizeof(next.kind) && strlen(text) < sizeof(next.text)
+      && cJSON_IsBool(sel) && cJSON_IsBool(multi) && opt && (cJSON_IsNull(opt) || oi != invalid)
+      && revision != invalid && pi != invalid && pc != invalid && qi != invalid && qc != invalid && oc != invalid;
+    if (fields) {
+      copy_text(next.request_id, sizeof(next.request_id), rid); copy_text(next.session_id, sizeof(next.session_id), sid);
+      copy_text(next.kind, sizeof(next.kind), kind); copy_text(next.text, sizeof(next.text), text);
+      next.revision = revision; next.page_index = (unsigned)pi; next.page_count = (unsigned)pc;
+      next.question_index = (unsigned)qi; next.question_count = (unsigned)qc; next.option_count = (unsigned)oc;
+      next.option_index = cJSON_IsNull(opt) ? -1 : (int)oi;
+      next.selected = cJSON_IsTrue(sel); next.multi_select = cJSON_IsTrue(multi);
+    }
+    bool ok = fields && !state->approval_active && pet_question_screen_update(&state->question_screen, &next);
+    send_protocol_ack(send_line, ctx, topic, payload, ok, ok ? "ok" : "invalid_question_screen", ok ? NULL : "invalid or stale question screen");
+    if (ok) state->last_update_ms += 1;
+  } else if (strcmp(topic, "question/retry") == 0) {
+    const char *request_id = json_string(payload, "requestId");
+    unsigned long long revision = json_bounded_u64(payload, "revision", PET_P4_JSON_SAFE_INTEGER_MAX - 1, 0);
+    if (state->question_screen.active && !strcmp(request_id, state->question_screen.request_id)
+        && revision == state->question_screen.revision) {
+      state->question_screen.waiting = false;
+      state->last_update_ms += 1;
+    }
+  } else if (strcmp(topic, "question/cancel") == 0) {
+    const char *request_id = json_string(payload, "requestId");
+    bool cleared = pet_question_screen_clear(&state->question_screen, request_id);
+    send_protocol_ack_if_requested(send_line, ctx, topic, payload);
+    if (cleared) state->last_update_ms += 1;
   } else if (strcmp(topic, "approval/cancel") == 0) {
     const char *request_id = json_string(payload, "requestId");
     if (request_id[0]

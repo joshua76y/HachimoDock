@@ -829,6 +829,10 @@ async fn run_xiaozhi_session(
                     publish(&app, &session, |status| { status.transcript = text; status.turns = turns; status.state = "thinking".into(); });
                     hud(&usb, &board, &session.id, "thinking", &name, "正在处理");
                 }
+                Some(crate::xiaozhi_realtime::XiaozhiEvent::InvalidUserText) => {
+                    turns = turns.saturating_add(1);
+                    if let Some(bridge) = &mcp_bridge { bridge.record_final_user_text(turns, ""); }
+                }
                 Some(crate::xiaozhi_realtime::XiaozhiEvent::McpRequest(request)) => {
                     use crate::xiaozhi_mcp::Method;
                     let reply_handle = realtime.mcp_reply_handle();
@@ -857,9 +861,10 @@ async fn run_xiaozhi_session(
                             };
                             let session_id = session.id.clone();
                             let operation = call.tool.as_str();
+                            let prepared = bridge.prepare_call(call);
                             tokio::spawn(async move {
                                 let started = Instant::now();
-                                let result = bridge.handle_call(call).await;
+                                let result = crate::xiaozhi_desktop_mcp::XiaozhiDesktopMcp::handle_prepared_call(prepared).await;
                                 let ok = result.get("isError").and_then(Value::as_bool) != Some(true);
                                 diagnostics::record(&session_id, "xiaozhi_mcp", json!({
                                     "stage":"tool_complete", "tool":"desktop_agent", "operation":operation,

@@ -55,6 +55,7 @@ typedef struct {{ char active_agent[48], followed_agent[48]; }} pet_p4_runtime_s
 static const char *drawn[16];
 static int drawn_x[16], drawn_y[16], drawn_count;
 static int framed_count;
+static void put(int x,int y,unsigned short c){{(void)x;(void)y;(void)c;}}
 static void fill(int x,int y,int w,int h,unsigned short c){{(void)x;(void)y;(void)w;(void)h;(void)c;}}
 static void frame(int x,int y,int w,int h,unsigned short c){{(void)x;(void)y;(void)w;(void)h;(void)c;++framed_count;}}
 static void text(const char *s,int x,int y,unsigned short c,int scale){{(void)c;(void)scale;drawn[drawn_count]=s;drawn_x[drawn_count]=x;drawn_y[drawn_count++]=y;}}
@@ -75,11 +76,13 @@ int main(void) {{
   strcpy(state.active_agent,"codex");strcpy(state.followed_agent,"claude-code");
   assert(!strcmp(followed_agent_for_badge(&state),"claude-code"));
   state.followed_agent[0]=0;assert(!strcmp(followed_agent_for_badge(&state),"codex"));
-  clear();redraw("10:30","11/13","USB","空闲","主页",80,3,1,0,"codex");
+  clear();redraw("10:30","11/13","USB","空闲","主页",80,3,1,0,"codex",0);
   int label=contains("CODEX");assert(label>=0);assert(drawn_y[label]>=440);assert(framed_count>=1);
-  clear();redraw("10:30","11/13","USB","空闲","主页",80,3,1,0,"claude-code");assert(contains("CLAUDE")>=0);
-  clear();redraw("10:30","11/13","USB","空闲","主页",80,3,1,0,"workbuddy");assert(contains("WORKBUDDY")>=0);
-  clear();redraw("10:30","11/13","USB","空闲","主页",80,3,1,0,"future-agent");assert(contains("AGENT")>=0);
+  clear();redraw("10:30","11/13","USB","空闲","主页",80,3,1,0,"claude-code",0);assert(contains("CLAUDE")>=0);
+  clear();redraw("10:30","11/13","USB","空闲","主页",80,3,1,0,"workbuddy",0);assert(contains("WORKBUDDY")>=0);
+  clear();redraw("10:30","11/13","USB","空闲","主页",80,3,1,0,"future-agent",0);assert(contains("AGENT")>=0);
+  clear();redraw("10:30","11/13","NET","空闲","主页",-1,3,1,0,"codex",0);
+  assert(contains("--")>=0);assert(contains("USB")<0);
   return 0;
 }}
 '''

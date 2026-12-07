@@ -2215,6 +2215,44 @@ impl UsbSerialManager {
         cache_usb_status(&self.status_snapshot, connection.as_ref());
     }
 
+    #[cfg(test)]
+    pub(crate) fn question_test_connection(session: &str) -> (Self, std::sync::mpsc::Receiver<serde_json::Value>) {
+        struct TestWriter { pending: Vec<u8>, sender: std::sync::mpsc::Sender<serde_json::Value> }
+        impl Write for TestWriter {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.pending.extend_from_slice(bytes);
+                while let Some(end) = self.pending.iter().position(|b| *b == b'\n') {
+                    let line: Vec<_> = self.pending.drain(..=end).collect();
+                    if let Ok(frame) = serde_json::from_slice(&line) { let _ = self.sender.send(frame); }
+                }
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+        }
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let manager = Self::new();
+        *manager.connection.lock().unwrap() = Some(UsbConnection {
+            connection_id: 1, port_name: "in-memory-question-test".into(), baud_rate: 115200,
+            writer: Box::new(TestWriter { pending: Vec::new(), sender }), board_device_id: "test-board".into(),
+            runtime: "esp-p4".into(), device_model: "test".into(), firmware: "test".into(),
+            build_id: String::new(), git_sha: String::new(), build_dirty: false, protocol_schema: 7,
+            wire_protocol: "pet-usb-jsonl-v3".into(), capabilities: serde_json::json!({"questionSelection":"p4-question-v1"}),
+            connected: true, cancel_reader: Arc::new(AtomicBool::new(false)), capture_active: Arc::new(AtomicBool::new(false)),
+        });
+        manager.activate_memory_test_connection();
+        *manager.follow_scope.lock().unwrap() = Some(UsbFollowScope { generation: 1, board: "test-board".into(),
+            agent: "workbuddy".into(), session: Some(session.into()), submitted: true });
+        (manager, receiver)
+    }
+    #[cfg(test)]
+    pub(crate) fn question_test_switch_session(&self, session: &str) {
+        self.follow_scope.lock().unwrap().as_mut().unwrap().session = Some(session.into());
+    }
+    #[cfg(test)]
+    pub(crate) fn question_test_switch_agent(&self, agent: &str) {
+        self.follow_scope.lock().unwrap().as_mut().unwrap().agent = agent.into();
+    }
+
     pub fn new() -> Self {
         Self {
             bubble_renderer: Arc::new(Mutex::new(bubble_pixels::RenderBridge::default())),
@@ -3155,6 +3193,29 @@ impl UsbSerialManager {
         if !c.connected || c.board_device_id.is_empty() { return None; }
         Some((c.board_device_id.clone(), c.connection_id))
     }
+    pub(crate) fn question_follow_session(&self, board: &str, generation: u64) -> Option<String> {
+        self.exact_follow_session(board, generation, "deepseek-harness")
+    }
+    pub(crate) fn exact_follow_session(&self, board: &str, generation: u64, agent: &str) -> Option<String> {
+        let scope = self.follow_scope.lock().ok()?;
+        let scope = scope.as_ref()?;
+        if !scope.submitted || scope.generation != generation || scope.board != board || scope.agent != agent { return None; }
+        scope.session.as_ref().filter(|s| !s.is_empty() && s.len() <= 200 && s.as_str() != "auto").cloned()
+    }
+    pub(crate) fn follow_scope_diagnostic(&self, board: &str, generation: u64, agent: &str) -> &'static str {
+        let Ok(scope) = self.follow_scope.lock() else { return "scope_lock_failed"; };
+        let Some(s) = scope.as_ref() else { return "scope_absent"; };
+        if s.board != board || s.generation != generation { return "scope_connection_mismatch"; }
+        if !s.submitted { return "scope_not_submitted"; }
+        if s.agent != agent { return "scope_agent_mismatch"; }
+        if s.session.as_ref().is_none_or(|id| id.is_empty() || id == "auto" || id.len() > 200) { return "scope_session_absent"; }
+        "scope_session_different"
+    }
+    pub(crate) fn has_follow_scope(&self, board: &str, generation: u64) -> bool {
+        // A poisoned lock is treated as occupied: never overwrite an unknown owner.
+        self.follow_scope.lock().map(|scope| scope.as_ref().is_some_and(|s|
+            s.board == board && s.generation == generation)).unwrap_or(true)
+    }
     pub(crate) fn send_approval_bound(&self, board: &str, generation: u64, topic: &str, payload: &serde_json::Value) -> Result<(), String> {
         self.send_inner(topic, payload, true, Some(board), Some(generation), None)
     }
@@ -3214,7 +3275,7 @@ impl UsbSerialManager {
     }
 
     pub(crate) fn check_session_follow_target(
-        &self, board: &str, agent: &str, expected_connection: &str, expected_boot: &str,
+        &self, board: &str, agent: &str, expected_connection: &str, expected_boot: &str, preserve_session: Option<&str>,
     ) -> Result<u64, String> {
         let mut connection = self.connection.lock().map_err(|_| "session connection unavailable")?;
         let conn = connection.as_mut().ok_or("Not connected")?;
@@ -3235,8 +3296,9 @@ impl UsbSerialManager {
             // A queued card can deliberately move focus to another enabled
             // Agent. Retire the old voice-session lease before accepting it;
             // the following session/current write establishes the new lease.
+            let preserve = scope.agent == agent && preserve_session.is_some() && scope.session.as_deref() == preserve_session;
             scope.agent = agent.to_string();
-            scope.session = None;
+            if !preserve { scope.session = None; }
         }
         Ok(conn.connection_id)
     }
@@ -8717,9 +8779,30 @@ manager.activate_memory_test_connection();
     }
 
     #[test]
+    fn question_relay_only_follows_exact_dsh_session_and_connection() {
+        let manager = UsbSerialManager::new();
+        *manager.follow_scope.lock().unwrap() = Some(UsbFollowScope {
+            generation: 7, board: "p4-test".into(), agent: "deepseek-harness".into(),
+            session: Some("session-a".into()), submitted: true,
+        });
+        assert_eq!(manager.question_follow_session("p4-test", 7).as_deref(), Some("session-a"));
+        assert!(manager.question_follow_session("other-board", 7).is_none());
+        assert!(manager.question_follow_session("p4-test", 8).is_none());
+        manager.follow_scope.lock().unwrap().as_mut().unwrap().agent = "codex".into();
+        assert!(manager.question_follow_session("p4-test", 7).is_none());
+        {
+            let mut guard = manager.follow_scope.lock().unwrap();
+            let scope = guard.as_mut().unwrap();
+            scope.agent = "deepseek-harness".into(); scope.session = None;
+        }
+        assert!(manager.question_follow_session("p4-test", 7).is_none());
+    }
+
+    #[test]
     fn session_binding_preflight_allows_a_new_enabled_agent_on_the_same_board() {
         let manager = UsbSerialManager::new();
         let recorded = Arc::new(Mutex::new(PacedWriterState::default()));
+        assert!(!manager.has_follow_scope("p4-test", 1));
         *manager.connection.lock().unwrap() = Some(UsbConnection {
             connection_id: 1, port_name: "COM21".into(), baud_rate: P4_USB_UART_BAUD,
             writer: Box::new(PacedWriter(recorded.clone())), board_device_id: "p4-test".into(),
@@ -8734,14 +8817,21 @@ manager.activate_memory_test_connection();
         *manager.follow_scope.lock().unwrap() = Some(UsbFollowScope {
             generation: 1, board: "p4-test".into(), agent: "codex".into(), session: None, submitted: true,
         });
-        assert_eq!(manager.check_session_follow_target("p4-test", "workbuddy", "1", "0123456789abcdef"), Ok(1));
+        assert!(manager.has_follow_scope("p4-test", 1));
+        assert!(!manager.has_follow_scope("p4-test", 2));
+        assert_eq!(manager.check_session_follow_target("p4-test", "workbuddy", "1", "0123456789abcdef", None), Ok(1));
         assert!(manager.session_follow_target_is_current("p4-test", "1", "workbuddy"));
         assert!(!manager.session_follow_target_is_current("p4-test", "1", "codex"));
-        assert!(manager.check_session_follow_target("p4-test", "codex", "2", "0123456789abcdef").is_err());
-        assert!(manager.check_session_follow_target("p4-test", "codex", "1", "ffffffffffffffff").is_err());
-        assert_eq!(manager.check_session_follow_target("p4-test", "codex", "1", "0123456789abcdef"), Ok(1));
+        manager.follow_scope.lock().unwrap().as_mut().unwrap().session = Some("wb-session".into());
+        assert_eq!(manager.check_session_follow_target("p4-test", "workbuddy", "1", "0123456789abcdef", Some("wb-session")), Ok(1));
+        assert_eq!(manager.exact_follow_session("p4-test", 1, "workbuddy").as_deref(), Some("wb-session"));
+        assert_eq!(manager.check_session_follow_target("p4-test", "workbuddy", "1", "0123456789abcdef", Some("other-session")), Ok(1));
+        assert!(manager.exact_follow_session("p4-test", 1, "workbuddy").is_none());
+        assert!(manager.check_session_follow_target("p4-test", "codex", "2", "0123456789abcdef", None).is_err());
+        assert!(manager.check_session_follow_target("p4-test", "codex", "1", "ffffffffffffffff", None).is_err());
+        assert_eq!(manager.check_session_follow_target("p4-test", "codex", "1", "0123456789abcdef", None), Ok(1));
         manager.follow_scope.lock().unwrap().as_mut().unwrap().submitted = false;
-        assert!(manager.check_session_follow_target("p4-test", "codex", "1", "0123456789abcdef").is_err());
+        assert!(manager.check_session_follow_target("p4-test", "codex", "1", "0123456789abcdef", None).is_err());
         assert!(!manager.session_follow_target_is_current("p4-test", "1", "codex"));
         assert!(recorded.lock().unwrap().writes.is_empty());
     }

@@ -225,6 +225,18 @@ static pet_p4_joystick_direction_t joystick_direction_for_sample(
   return dy < 0 ? PET_P4_JOYSTICK_DOWN : PET_P4_JOYSTICK_UP;
 }
 
+unsigned pet_p4_joystick_game_mask(const pet_p4_joystick_decoder_t *decoder,
+                                   int x, int y, unsigned previous_mask) {
+  if (!decoder) return 0;
+  const int dx = x - decoder->center_x, dy = y - decoder->center_y;
+  const unsigned x_bit = dx < 0 ? 1u : 2u;
+  const unsigned y_bit = dy < 0 ? 4u : 8u;
+  unsigned mask = 0;
+  if (abs(dx) >= joystick_x_threshold(decoder, dx, (previous_mask & x_bit) != 0)) mask |= x_bit;
+  if (abs(dy) >= joystick_y_threshold(decoder, dy, (previous_mask & y_bit) != 0)) mask |= y_bit;
+  return mask;
+}
+
 void pet_p4_joystick_decoder_init(
   pet_p4_joystick_decoder_t *decoder,
   int center_x,

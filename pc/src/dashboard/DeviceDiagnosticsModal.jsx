@@ -180,6 +180,7 @@ export default function DeviceDiagnosticsModal({
               <Metric label="PC 构建" value={desktopBuild.buildId || "未知"} />
               <Metric label="协议 Schema（设备 / PC）" value={`${runtime.protocolSchema || "?"} / ${desktopBuild.protocolSchema || "?"}`} />
               <Metric label="启动 / 故障复位" value={`${report.bootCount || 0} / ${report.faultResetCount || 0}`} tone={report.lastResetWasFault ? "warning" : ""} />
+              <Metric label="电池检测电压" value={report.batteryMillivolts > 0 ? `${report.batteryMillivolts} mV（校准值）` : "未知或固件未提供"} />
               <Metric label="页面 / Agent" value={`${runtime.screenPage || "未知"} / ${runtime.agentState || "idle"}`} />
               <Metric label="触屏状态" value={touchReady} tone={runtime.touchReady === false ? "warning" : ""} />
               <Metric label="触控控制器 / 初始化" value={`${touchHealth.controller || "未识别"} / ${touchHealth.stage || "未知"}`} />

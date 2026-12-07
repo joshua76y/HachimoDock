@@ -447,7 +447,7 @@ async function handleApprovalRequest(bridge, request, next) {
     if (typeof sessionId !== 'string') return 'unavailable'
     if (request.signal?.aborted) return 'cancelled'
     if (getLiveSession(bridge.ctx, sessionId) !== request.agent.session) return 'unavailable'
-    if (!bridge.server.hasEventSubscriber()) {
+    if (!bridge.server.hasQuestionSubscriber(sessionId)) {
       if (bridge.options.approvalFallback === 'delegate') return await delegate()
       return 'unavailable'
     }
@@ -467,6 +467,23 @@ async function handleApprovalRequest(bridge, request, next) {
     bridge.logger.warn(error)
     return 'unavailable'
   }
+}
+
+async function handleQuestionRequest(bridge, request, next) {
+  const delegate = typeof next === 'function' ? next : () => Promise.reject(new Error('question-unavailable'))
+  const session = request?.agent?.session
+  if (!session || typeof session.id !== 'string' || getLiveSession(bridge.ctx, session.id) !== session || !bridge.server.hasQuestionSubscriber(session.id)) return delegate()
+  if (request.signal?.aborted) throw new Error('question-cancelled')
+  let pending
+  try {
+    pending = bridge.server.requestQuestion({ sessionId: session.id, questions: request.questions, signal: request.signal })
+  } catch {
+    // No request was claimed; keep the original DSH answerer available.
+    return delegate()
+  }
+  // Once claimed, cancellation or disconnection must never fall through to a
+  // second answerer and risk submitting two independent answers.
+  return pending.outcome
 }
 
 /**
@@ -555,6 +572,7 @@ function createBridge(ctx, config = {}) {
 
   // The answerer itself: terminal for HachimoDock, delegating by config.
   ctx.on('approval/request', (request, next) => handleApprovalRequest(bridge, request, next))
+  ctx.on('user-questions/request', (request, next) => handleQuestionRequest(bridge, request, next))
 
   bridge.start = async () => bridge.server.listen()
   bridge.stop = async () => bridge.server.close()

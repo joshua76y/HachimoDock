@@ -55,6 +55,8 @@
 mod startup_policy;
 mod startup_supervision;
 mod dsh_approval;
+mod workbuddy_approval;
+mod dsh_question;
 mod dsh_auth;
 mod dsh_desktop;
 mod dsh_windows_acl;
@@ -3462,6 +3464,10 @@ fn handle_incoming_usb_message(
         dsh_approval::handle_device_decision(&payload);
         return;
     }
+    if topic == "question/action" {
+        if !workbuddy_approval::device_action(&payload) { dsh_question::handle_device_action(payload); }
+        return;
+    }
     if topic=="app/event"{component_app::device_event(&payload);return;}
     if topic=="widget/notify"{widget_notify::device_event(emitter,&payload);return;}
     if topic=="widget/data/refresh"{component_app::data_refresh_event(&payload);return;}
@@ -5742,7 +5748,7 @@ fn set_p4_session_binding_blocking(
         return Err("该 Agent 未在当前设备配置中启用".to_string());
     }
     let raw_session_id = input.session_id.trim();
-    let session_id = if raw_session_id.is_empty() || raw_session_id.eq_ignore_ascii_case("auto") {
+    let mut session_id = if raw_session_id.is_empty() || raw_session_id.eq_ignore_ascii_case("auto") {
         String::new()
     } else {
         if board_device_id.is_empty() {
@@ -5835,19 +5841,26 @@ fn set_p4_session_binding_blocking(
 
     // Validate authoritative native follow ownership BEFORE any UI navigation
     // or PC voice-target changes. The same generation also owns the wire write.
-    let connection_id = usb_manager.check_session_follow_target(
-        &board_device_id, &agent_id, &input.expected_connection_id, &input.expected_boot_id)?;
     let mut binding = p4_session_binding()
         .lock()
         .map_err(|error| error.to_string())?.clone();
-    if should_preserve_exact_auto_binding(
+    let preserve = should_preserve_exact_auto_binding(
         &binding,
         &board_device_id,
         &agent_id,
         &session_id,
         input.auto_follow,
-    ) {
-        return Ok(binding.clone());
+    );
+    let connection_id = usb_manager.check_session_follow_target(
+        &board_device_id, &agent_id, &input.expected_connection_id, &input.expected_boot_id,
+        preserve.then_some(binding.session_id.as_str()))?;
+    if preserve {
+        if usb_manager.exact_follow_session(&board_device_id, connection_id, &agent_id).as_deref() == Some(binding.session_id.as_str()) {
+            return Ok(binding.clone());
+        }
+        // The prior connection may have lost its follow scope. Re-send the
+        // preserved session before permitting any session-bound actions.
+        session_id = binding.session_id.clone();
     }
     let target_changed = binding.board_device_id != board_device_id
         || binding.agent_id != agent_id
@@ -6667,6 +6680,9 @@ fn ensure_bridge_runtime_blocking(
     let has_saved_profile = !raw_profile.desktop_device_id.is_empty();
     let mut profile = apply_bridge_profile_defaults(normalize_bridge_profile(raw_profile));
     let runtime_paths = resolve_bridge_runtime_paths(&config_path)?;
+    // Earlier releases registered a separate macOS login item on every check.
+    // The bridge is now owned by the app; remove only our recognized old item.
+    remove_legacy_bridge_autostart(&runtime_paths)?;
 
     if !has_saved_profile {
         // Try to recover profile from device bindings so the bridge can start
@@ -6712,8 +6728,8 @@ fn ensure_bridge_runtime_blocking(
     let bridge_assets = resolve_bridge_assets(&app_handle)?;
     let node_path = resolve_node_path(&app_handle)?;
 
-    // Best-effort: write the launch script for manual debugging; don't block
-    // bridge startup if this fails (e.g. macOS permission issues).
+    // Non-macOS platforms retain their existing launcher and login behavior.
+    #[cfg(not(target_os = "macos"))]
     let _ = write_launch_script(
         &runtime_paths.launch_script_path,
         &runtime_paths.log_path,
@@ -6721,11 +6737,12 @@ fn ensure_bridge_runtime_blocking(
         &bridge_assets,
         &node_path,
     );
+    #[cfg(not(target_os = "macos"))]
     let auto_start_installed =
         install_bridge_autostart(&runtime_paths, &profile, &bridge_assets, &node_path)
             .unwrap_or(false);
-
-    stop_bridge_launch_agent(&runtime_paths);
+    #[cfg(target_os = "macos")]
+    let auto_start_installed = false;
 
     if force_restart {
         stop_managed_bridge(&runtime_paths.pid_path);
@@ -11991,6 +12008,35 @@ fn start_usb_host_heartbeat(usb_manager: usb_serial::UsbSerialManager) {
     });
 }
 
+// Restore the persisted follow owner once per new physical connection. Do not
+// overwrite an explicit in-flight follow change or retry an uncertain write.
+fn restored_follow_payload(profile: BridgeProfileFile) -> Option<serde_json::Value> {
+    // Do not let profile normalization infer an owner or synthesize a desktop
+    // identity for this reconnect operation.
+    let source = normalize_agent_id(&profile.selected_agent_id)?;
+    let target = normalize_topic_segment(profile.desktop_device_id.clone(), "");
+    if target.is_empty() { return None; }
+    let profile = apply_bridge_profile_defaults(normalize_bridge_profile(profile));
+    if !profile.enabled_agents.iter().any(|id| normalize_agent_id(id).as_deref() == Some(source.as_str())) { return None; }
+    Some(serde_json::json!({"command":"remote_cli_binding.update", "enabled":true,
+        "targetDeviceId":target, "targetSource":source, "mqttNamespace":normalize_topic_segment(profile.mqtt_namespace, DEFAULT_NAMESPACE),
+        "updatedBy":"pet-manager", "tsMs":current_timestamp_ms()}))
+}
+fn restore_usb_follow_after_connect(usb: &usb_serial::UsbSerialManager, status: &usb_serial::UsbConnectionStatus) -> bool {
+    let Ok(generation) = status.connection_id.parse::<u64>() else { return false; };
+    if !status.connected || generation == 0 || status.board_device_id.is_empty() || !status.runtime.eq_ignore_ascii_case("esp-p4") { return false; }
+    let Ok(_gate) = p4_session_update_gate().try_lock() else { return false; };
+    if usb.approval_connection() != Some((status.board_device_id.clone(), generation)) { return false; }
+    if usb.has_follow_scope(&status.board_device_id, generation) { return true; }
+    let Ok(path) = get_bridge_profile_path() else { return false; };
+    let Ok(Some(profile)) = read_bridge_profile(&path) else { return false; };
+    let Some(payload) = restored_follow_payload(profile) else { return false; };
+    if let Err(error) = usb.send_follow_change_for_connection(&status.board_device_id, generation, "control/remote-cli-binding", &payload) {
+        eprintln!("[usb-forwarder] follow restore failed; no automatic replay: {error}");
+    }
+    true
+}
+
 /// Background thread: poll bridge state files and forward to device via USB serial.
 fn start_usb_state_forwarder(usb_manager: usb_serial::UsbSerialManager) {
     thread::spawn(move || {
@@ -12016,6 +12062,7 @@ fn start_usb_state_forwarder(usb_manager: usb_serial::UsbSerialManager) {
         let mut last_ssh_fallback_attempt_ms: u64 = 0;
         let mut last_ssh_fallback_error_ms: u64 = 0;
         let mut was_usb_connected = false;
+        let mut follow_restore_generation = String::new();
         loop {
             thread::sleep(Duration::from_millis(800));
 
@@ -12033,6 +12080,7 @@ fn start_usb_state_forwarder(usb_manager: usb_serial::UsbSerialManager) {
                     last_ssh_fallback_attempt_ms = 0;
                 }
                 was_usb_connected = false;
+                follow_restore_generation.clear();
                 if let Some((source, payload)) = pick_best_usb_bridge_state(true, "")
                     .or_else(|| pick_best_usb_bridge_state(false, ""))
                 {
@@ -12077,6 +12125,10 @@ fn start_usb_state_forwarder(usb_manager: usb_serial::UsbSerialManager) {
                 last_ssh_fallback_signature.clear();
                 last_ssh_fallback_attempt_ms = 0;
                 was_usb_connected = true;
+            }
+
+            if follow_restore_generation != status.connection_id && restore_usb_follow_after_connect(&usb_manager, &status) {
+                follow_restore_generation = status.connection_id.clone();
             }
 
             if now_ms.saturating_sub(last_enabled_refresh_ms) > 2500 {
@@ -12563,6 +12615,7 @@ pub fn run() {
     start_usb_host_heartbeat(usb_manager.clone());
     start_usb_state_forwarder(usb_manager.clone());
     dsh_approval::start(usb_manager.clone());
+    workbuddy_approval::start(usb_manager.clone());
     }
 
     let usb_for_auto = usb_manager.clone();
@@ -13531,48 +13584,6 @@ fn install_bridge_autostart(
     bridge_assets: &ResolvedBridgeAssets,
     node_path: &Path,
 ) -> Result<bool, String> {
-    #[cfg(target_os = "macos")]
-    {
-        if let Some(agent_path) = runtime_paths.launch_agent_path.as_ref() {
-            if let Some(parent) = agent_path.parent() {
-                fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-            }
-
-            let plist = format!(
-                r#"<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>Label</key>
-  <string>{label}</string>
-  <key>ProgramArguments</key>
-  <array>
-    <string>{script_path}</string>
-  </array>
-  <key>RunAtLoad</key>
-  <true/>
-  <key>KeepAlive</key>
-  <true/>
-  <key>WorkingDirectory</key>
-  <string>{working_dir}</string>
-  <key>StandardOutPath</key>
-  <string>{log_path}</string>
-  <key>StandardErrorPath</key>
-  <string>{log_path}</string>
-</dict>
-</plist>
-"#,
-                label = BRIDGE_LAUNCH_AGENT_LABEL,
-                script_path = runtime_paths.launch_script_path.display(),
-                working_dir = runtime_paths.config_dir.display(),
-                log_path = runtime_paths.log_path.display(),
-            );
-
-            fs::write(agent_path, plist).map_err(|error| error.to_string())?;
-            return Ok(true);
-        }
-    }
-
     #[cfg(target_os = "windows")]
     {
         if let Some(agent_path) = runtime_paths.launch_agent_path.as_ref() {
@@ -14065,6 +14076,11 @@ fn launch_bridge_runtime(
         }
     };
 
+    #[cfg(target_os = "macos")]
+    return Err(direct_failure);
+
+    #[cfg(not(target_os = "macos"))]
+    {
     #[cfg(target_os = "windows")]
     let fallback_script_path = windows_bridge_launch_script_path(runtime_paths);
     #[cfg(not(target_os = "windows"))]
@@ -14093,6 +14109,7 @@ fn launch_bridge_runtime(
         runtime_paths.log_path.display()
     );
     Ok((false, None))
+    }
 }
 
 #[cfg(unix)]
@@ -14199,6 +14216,7 @@ fn stop_bridge_launch_agent(runtime_paths: &BridgeRuntimePaths) {
         let Some(agent_path) = runtime_paths.launch_agent_path.as_ref() else {
             return;
         };
+        if !agent_path.exists() { return; }
         let uid = command_for_host("id")
             .arg("-u")
             .output()
@@ -14232,6 +14250,35 @@ fn stop_bridge_launch_agent(runtime_paths: &BridgeRuntimePaths) {
     {
         let _ = runtime_paths;
     }
+}
+
+// Remove only a regular legacy item whose label and launcher both match ours.
+// Do not touch unrelated user login items or follow a substituted symlink.
+fn remove_legacy_bridge_autostart(runtime_paths: &BridgeRuntimePaths) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        let Some(path) = runtime_paths.launch_agent_path.as_ref() else { return Ok(()); };
+        let metadata = match fs::symlink_metadata(path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(format!("检查旧 bridge 后台项目失败: {error}")),
+        };
+        if !metadata.file_type().is_file() { return Ok(()); }
+        let content = fs::read_to_string(path).map_err(|error| error.to_string())?;
+        if !content.contains(&format!("<string>{}</string>", BRIDGE_LAUNCH_AGENT_LABEL))
+            || !content.contains(&format!("<string>{}</string>", runtime_paths.launch_script_path.display())) {
+            return Ok(());
+        }
+        stop_bridge_launch_agent(runtime_paths);
+        match fs::remove_file(path) {
+            Ok(()) => {},
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
+            Err(error) => return Err(format!("移除旧 bridge 后台项目失败: {error}")),
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = runtime_paths;
+    Ok(())
 }
 
 fn stop_legacy_bridge_runtime() {
@@ -15932,6 +15979,19 @@ mod tests {
         assert!(!source.contains("verify_empty_composer_probe"));
         assert!(!source.contains("输入框已有用户草稿，已拒绝覆盖"));
         assert!(!source.contains("当前会话或输入框在语音输入期间发生变化"));
+    }
+
+    #[test]
+    fn reconnect_restore_uses_only_the_explicit_saved_follow_owner() {
+        let mut profile = BridgeProfileFile::default();
+        profile.desktop_device_id = "desktop-test".into();
+        profile.enabled_agents = vec!["workbuddy".into(), "codex".into()];
+        assert!(restored_follow_payload(profile.clone()).is_none());
+        profile.selected_agent_id = "workbuddy".into();
+        let payload = restored_follow_payload(profile).unwrap();
+        assert_eq!(payload["targetSource"], "workbuddy");
+        assert_eq!(payload["targetDeviceId"], "desktop-test");
+        assert_eq!(payload["enabled"], true);
     }
 
     #[test]

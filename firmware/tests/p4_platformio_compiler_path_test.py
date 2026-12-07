@@ -40,8 +40,11 @@ def test_v3_riscv_absolute_compiler_is_normalized():
     assert run("v3", "/opt/esp/bin/riscv32-esp-elf-gcc") == "riscv32-esp-elf-gcc"
 
 
+def test_v1_riscv_absolute_compiler_is_normalized():
+    assert run("v1", "/opt/esp/bin/riscv32-esp-elf-gcc") == "riscv32-esp-elf-gcc"
+
+
 def test_other_targets_and_custom_compilers_are_unchanged():
-    assert run("v1", "/opt/esp/bin/riscv32-esp-elf-gcc") == "/opt/esp/bin/riscv32-esp-elf-gcc"
     assert run("v3", "/opt/custom/bin/my-gcc") == "/opt/custom/bin/my-gcc"
     assert run("v3", "/opt/custom/bin/riscv32-esp-elf-gcc") == "/opt/custom/bin/riscv32-esp-elf-gcc"
     assert run("v3", "riscv32-esp-elf-gcc") == "riscv32-esp-elf-gcc"

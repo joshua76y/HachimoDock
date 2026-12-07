@@ -21,9 +21,12 @@
     "windows-acl.ps1",
     "host-contract.js",
     "managed-install.js",
+    "managed-block.js",
     "vendor/js-yaml.cjs",
     "vendor/js-yaml-LICENSE",
     "dsh-state-contract.js",
+    "question-broker.js",
+    "question-contract.js",
     "profile-metadata-windows-acl.js",
     "profile-metadata-windows-acl.ps1"
   ],

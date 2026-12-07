@@ -601,7 +601,8 @@ test("Button-selected conversations are temporary and bound to source-scoped sta
   assert.match(sessionSync, /autoFollow,/);
   assert.match(sessionSync, /export function formatDeviceSessionTitle/);
   assert.match(sessionSync, /export function formatDeviceSessionContent/);
-  assert.match(sessionSync, /content: formatDeviceSessionContent\(session, sourceTitle\)/);
+  assert.match(sessionSync, /content: session === selectedVisibleSession[\s\S]*messageParts\.chunks\[messageIndex\]/);
+  assert.match(sessionSync, /: formatDeviceSessionContent\(session, sourceTitle\)/);
   assert.match(sessionSync, /sessionTitle: selectedSessionTitle/);
   assert.match(sessionSync, /deviceTitle: selectedDeviceSessionTitle/);
   assert.match(sessionSync, /sessionIndex: selectedSessionIndex/);

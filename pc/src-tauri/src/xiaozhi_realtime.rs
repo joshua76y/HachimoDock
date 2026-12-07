@@ -21,6 +21,7 @@ const MAX_UDP_BYTES: usize = 2048;
 pub(crate) enum XiaozhiEvent {
     Ready,
     UserText(String),
+    InvalidUserText,
     ReplyText(String),
     Speaking,
     Listening,
@@ -188,6 +189,7 @@ async fn run(
                                 Err(error) => { let _ = events.send(XiaozhiEvent::Failed(error)).await; closed = true; }
                             },
                             MqttAction::UserText(text) => { let _ = events.send(XiaozhiEvent::UserText(text)).await; }
+                            MqttAction::InvalidUserText => { let _ = events.send(XiaozhiEvent::InvalidUserText).await; }
                             MqttAction::ReplyText(text) => { let _ = events.send(XiaozhiEvent::ReplyText(text)).await; }
                             MqttAction::Speaking => { let _ = events.send(XiaozhiEvent::Speaking).await; }
                             MqttAction::Listening => { let _ = events.send(XiaozhiEvent::Listening).await; }
@@ -337,7 +339,7 @@ async fn open_audio_channel(hello: ServerHello) -> Result<AudioChannel, String> 
     })
 }
 
-enum MqttAction { Open(ServerHello), UserText(String), ReplyText(String), Speaking, Listening, Mcp(crate::xiaozhi_mcp::Request), Ended, Reject }
+enum MqttAction { Open(ServerHello), UserText(String), InvalidUserText, ReplyText(String), Speaking, Listening, Mcp(crate::xiaozhi_mcp::Request), Ended, Reject }
 
 fn handle_mqtt_value(value: &Value, current_session: Option<&str>) -> MqttAction {
     let Some(kind) = value.get("type").and_then(Value::as_str) else { return MqttAction::Reject; };
@@ -349,7 +351,7 @@ fn handle_mqtt_value(value: &Value, current_session: Option<&str>) -> MqttAction
     let Some(session) = current_session else { return MqttAction::Reject; };
     if value.get("session_id").and_then(Value::as_str) != Some(session) { return MqttAction::Reject; }
     match kind {
-        "stt" => text_event(value).map(MqttAction::UserText).unwrap_or(MqttAction::Reject),
+        "stt" => text_event(value).map(MqttAction::UserText).unwrap_or(MqttAction::InvalidUserText),
         "tts" => match value.get("state").and_then(Value::as_str) {
             Some("start") => MqttAction::Speaking,
             Some("stop") => MqttAction::Listening,
@@ -396,6 +398,13 @@ fn hex_16(value: &str) -> Option<[u8; 16]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invalid_stt_is_a_turn_boundary_for_the_current_session() {
+        let stt = json!({"type":"stt", "session_id":"session-a", "text":" "});
+        assert!(matches!(handle_mqtt_value(&stt, Some("session-a")), MqttAction::InvalidUserText));
+        assert!(matches!(handle_mqtt_value(&stt, Some("other")), MqttAction::Reject));
+    }
 
     fn hello() -> Value { json!({"type":"hello","transport":"udp","session_id":"session-a",
         "udp":{"server":"127.0.0.1","port":8884,"key":"00112233445566778899aabbccddeeff","nonce":"ffeeddccbbaa99887766554433221100"},

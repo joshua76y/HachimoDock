@@ -114,7 +114,7 @@ test('Windows creation receives owner/protected ACL at creation and rejects fore
 })
 test('actual server secures auth directory before generating epoch/tokens, including failed prepare', async () => {
   const source = fs.readFileSync(path.join(__dirname, '../server.js'), 'utf8'), log = []
-  const sandbox = { module: { exports: {} }, require(name) { if (name === './capability') return { equal: () => false, secret: () => { log.push('mint'); return 'secret' }, prepareDirectory() { log.push('prepare'); throw Error('ACL denied') }, writeDescriptor() { log.push('write') } }; return require(name) } }
+  const sandbox = { module: { exports: {} }, require(name) { if (name === './capability') return { equal: () => false, secret: () => { log.push('mint'); return 'secret' }, prepareDirectory() { log.push('prepare'); throw Error('ACL denied') }, writeDescriptor() { log.push('write') } }; if (name === './question-broker') return require('../question-broker'); return require(name) } }
   vm.runInNewContext(source, sandbox)
   const server = new sandbox.module.exports.BridgeServer({ bootstrapFile: file })
   assert.deepEqual(log, []); await assert.rejects(server.listen(), /ACL denied/); assert.deepEqual(log, ['prepare'])

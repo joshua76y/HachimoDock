@@ -195,7 +195,7 @@ extern WORD FrameWait;
 extern WORD *WorkFrame;
 extern WORD WorkFrameIdx;
 
-extern BYTE *ChrBuf;   /* PSRAM, see InfoNES_Init() */
+extern BYTE *ChrBuf;   /* internal RAM when available, otherwise PSRAM */
 
 extern BYTE ChrBufUpdate;
 

@@ -21,6 +21,7 @@
 #include "driver/gpio.h"
 #include "driver/sdmmc_host.h"
 #include "esp_log.h"
+#include "esp_heap_caps.h"
 #include "esp_timer.h"
 #include "esp_vfs_fat.h"
 #include "ff.h"
@@ -137,17 +138,24 @@ static uint32_t probe_raw_read_kbps(void) {
   if (!s_card) return 0;
   const size_t sector_size = s_card->csd.sector_size ? s_card->csd.sector_size : 512;
   const int sectors_per_call = 32;                 /* 16 KiB at 512 B */
-  static uint8_t buf[32U * 1024U];
+  /* Only needed during the one-time probe: return DMA-capable internal RAM
+   * immediately afterwards so games and audio can use it. */
+  if (sector_size > 1024U) return 0;
+  uint8_t *buf = heap_caps_malloc((size_t)sectors_per_call * sector_size,
+                                  MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
+  if (!buf) return 0;
   const int calls = 16;                            /* 256 KiB total */
   const int64_t started = esp_timer_get_time();
   size_t done = 0;
+  bool ok = true;
   for (int i = 0; i < calls; i += 1) {
     if (sdmmc_read_sectors(s_card, buf, 4096 + (size_t) i * sectors_per_call,
-                           sectors_per_call) != ESP_OK) return 0;
+                           sectors_per_call) != ESP_OK) { ok = false; break; }
     done += (size_t) sectors_per_call * sector_size;
   }
+  heap_caps_free(buf);
   const int64_t elapsed = esp_timer_get_time() - started;
-  if (!done || elapsed <= 0) return 0;
+  if (!ok || !done || elapsed <= 0) return 0;
   return (uint32_t) (((uint64_t) done * 1000000ULL) / (uint64_t) elapsed / 1024ULL);
 }
 
@@ -237,6 +245,14 @@ bool pet_p4_sd_init(void) {
   ESP_LOGI(TAG, "TF raw sector read %u KiB/s", (unsigned) s_raw_read_kbps);
   lock_release();
   return true;
+}
+
+bool pet_p4_sd_retry(void) {
+  if (!lock_acquire()) return false;
+  if (s_mounted) { lock_release(); return true; }
+  s_attempted = false;
+  lock_release();
+  return pet_p4_sd_init();
 }
 
 bool pet_p4_sd_ready(void) {

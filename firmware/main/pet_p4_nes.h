@@ -1,5 +1,5 @@
 /* Hachimo P4 native NES emulator page.
- * Owns libxnes lifecycle, TF-card ROM discovery, frame stepping and drawing.
+ * Owns InfoNES lifecycle, TF-card ROM discovery, frame stepping and drawing.
  * Input is injected by the input layer (never via the global binding table);
  * a long press of the joystick centre key requests exit back to the pet page.
  */
@@ -13,7 +13,7 @@
 extern "C" {
 #endif
 
-/* NES standard controller bits (match libxnes XNES_JOYSTICK_*). */
+/* NES standard controller bits used by the device input layer. */
 #define PET_NES_BTN_A       (1u << 7)
 #define PET_NES_BTN_B       (1u << 6)
 #define PET_NES_BTN_SELECT  (1u << 5)
@@ -25,7 +25,7 @@ extern "C" {
 
 typedef struct {
     char name[13];    /* 8.3 short name, NUL terminated */
-    char path[80];    /* full /sdcard/... path */
+    char path[288];   /* directory plus a full FAT long filename */
     uint32_t bytes;
 } pet_nes_rom_entry_t;
 
@@ -57,7 +57,7 @@ void pet_p4_nes_back_to_picker(void);
 bool pet_p4_nes_active(void);
 const char *pet_p4_nes_loaded_name(void);
 
-/* Advance exactly one emulated frame. Call from the main loop at ~60 Hz. */
+/* Main-loop compatibility hook; the dedicated task advances frames. */
 void pet_p4_nes_tick(void);
 
 /* Draw the current frame into a 640x480 RGB565 framebuffer. Returns false if
@@ -66,6 +66,8 @@ bool pet_p4_nes_draw(uint16_t *fb, int fb_width, int fb_height);
 
 /* Replace the player-1 button mask. Called by the input layer on key events. */
 void pet_p4_nes_set_buttons(uint8_t mask);
+void pet_p4_nes_update_key(uint8_t mask, bool down);
+void pet_p4_nes_set_direction(uint8_t mask);
 
 /* Pulse one or more buttons for `frames` emulated frames, then auto-release.
  * Direction keys and face buttons use this because the P4 input layer emits

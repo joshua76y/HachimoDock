@@ -18,7 +18,7 @@ export const dependencyLicenseResources = Object.freeze([
   ['Node-26.7.0-LICENSE.txt', 'e991d81497a85bb24fc6bffae0a3637a6accd6c6bc5ce1f2c5698bd555cf9d49'],
   ['Node-26.7.0-darwin-arm64-LICENSE.txt', '5888dbb9a1d2b18f2c3e6c5f6af1b39de658372b402a0577b002777f14c62ace'],
   ['DESKTOP-RUNTIME-LICENSES.txt', '4517acfe5236eaad9469fcf8b607c200b88d4bc87973251229208efffdaf2d7f'],
-  ['DESKTOP-RUNTIME-DEPENDENCIES.json', 'c69da278da2e4d779a83e05a5812fdec09183b99ca81bf1ff12e4eded8f63404'],
+  ['DESKTOP-RUNTIME-DEPENDENCIES.json', '814052fb1de1c6e673ab55698a035cdc8424bd9e23c1ed1775f83166702fbfd4'],
 ].map(([name, sha256]) => Object.freeze({ name, sha256 })));
 
 const digest = bytes => createHash('sha256').update(bytes).digest('hex');

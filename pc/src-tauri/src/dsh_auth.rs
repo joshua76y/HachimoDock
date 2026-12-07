@@ -127,6 +127,8 @@ pub(crate) fn post(cap: &Capability, path: &str, body: &Value) -> Result<Value, 
         "/voice/submit",
         "/interrupt",
         "/approval/decision",
+        "/question/answer",
+        "/question/cancel",
         "/relay/close",
     ]
     .contains(&path)

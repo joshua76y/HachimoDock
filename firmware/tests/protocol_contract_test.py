@@ -1528,7 +1528,9 @@ def test_p4_runtime_renders_pet_frames_to_lcd():
     assert "pet_p4_renderer_render(g_render_state, &render_view, now_ms)" in main
     assert "PET_P4_MAIN_RENDER_INTERVAL_MS 50ULL" in main
     assert "PET_P4_MAIN_LOOP_DELAY_MS 1" in main
-    assert 'now_ms - last_render_ms >= ((!strcmp(g_state.screen_page,"app") && (pet_p4_miniapp_slicing_active() || pet_p4_miniapp_media_surface_animated()))' in main
+    assert 'now_ms - last_render_ms >= (!strcmp(g_state.screen_page, "nes")' in main
+    assert 'PET_P4_NES_RENDER_INTERVAL_MS' in main
+    assert '(!strcmp(g_state.screen_page,"app") && (pet_p4_miniapp_slicing_active() || pet_p4_miniapp_media_surface_animated()))' in main
     assert '? 33ULL : PET_P4_MAIN_RENDER_INTERVAL_MS)' in main
     assert "now_ms - last_render_ms >= 250ULL" not in main
     assert "PET_P4_ASSET_DECODE_BACKOFF_MS 500ULL" in renderer
@@ -2415,9 +2417,9 @@ def test_p4_hardware_inputs_are_debounced_persistent_and_configurable():
     # Scope this assertion to the physical-input dispatch switch.  The file
     # also has a component-center direction conversion switch whose cases
     # deliberately return rather than assign a transport delta.
-    joystick_dispatch = input_source.split(
+    joystick_dispatch = input_source.split("bool side_input", 1)[0].rsplit(
         "if (event.control == PET_P4_INPUT_CONTROL_JOYSTICK", 1
-    )[1].split("bool side_input", 1)[0]
+    )[1]
     left_case = re.search(r'case PET_P4_JOYSTICK_LEFT:([\s\S]*?)break;', joystick_dispatch)
     right_case = re.search(r'case PET_P4_JOYSTICK_RIGHT:([\s\S]*?)break;', joystick_dispatch)
     assert left_case and "event.delta = -1;" in left_case.group(1)
@@ -2754,7 +2756,8 @@ def test_p4_dsh_approval_modal_is_single_shot_and_bounded():
         "const bool approval_visible = state && pet_p4_state_approval_pending(state, now_ms);"
         in renderer
     )
-    assert renderer.count("blend_rect(0, 0, PET_P4_UI_WIDTH, PET_P4_UI_HEIGHT, 0, 0, 0, 168);") == 1
+    # Approval and question are separate modal overlays and each dims once.
+    assert renderer.count("blend_rect(0, 0, PET_P4_UI_WIDTH, PET_P4_UI_HEIGHT, 0, 0, 0, 168);") == 2
     assert 'draw_text_line("需要授权", content_x, card_y + 28, 220, ivory, 2, false);' in renderer
     assert 'snprintf(countdown, sizeof(countdown), "剩余 %u 秒", seconds);' in renderer
     assert "draw_text_right(countdown," in renderer
@@ -2779,7 +2782,7 @@ def test_p4_dsh_approval_modal_is_single_shot_and_bounded():
         input_source.index("void pet_p4_input_process("):
         input_source.index("unsigned int pet_p4_input_dropped_events(")
     ]
-    assert "if (handle_approval_input(state, send_line, ctx, &event)) continue;" in input_process
+    assert "if (!nes_page && handle_approval_input(state, send_line, ctx, &event)) continue;" in input_process
     approval_input = input_source[
         input_source.index("static bool approval_decision_for_event("):
         input_source.index("static bool apply_local_action(")
@@ -2795,9 +2798,8 @@ def test_p4_dsh_approval_modal_is_single_shot_and_bounded():
     assert 'cJSON_AddStringToObject(root, "topic", "approval/decision");' in input_source
     assert 'cJSON_AddStringToObject(payload, "decision", allow ? "allow" : "deny");' in input_source
     assert 'cJSON_AddStringToObject(payload, "source", "esp32");' in input_source
-    # The modal branch runs before the normal binding dispatcher, so inactive
-    # approval never changes the existing bindings and active approval never
-    # leaks its presses into them.
+    # Outside NES the modal still owns input before the normal dispatcher;
+    # the standalone game intentionally owns its controls while open.
     assert input_process.index("handle_approval_input") < input_process.index(
         "dispatch_binding_event("
     )

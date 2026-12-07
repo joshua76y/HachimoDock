@@ -105,6 +105,10 @@ pet_p4_rotary_direction_t pet_p4_rotary_decoder_update(
   int a_level,
   int b_level
 );
+/* NES controller D-pad bit layout: up=8, down=4, left=2, right=1. */
+unsigned pet_p4_joystick_game_mask(const pet_p4_joystick_decoder_t *decoder,
+                                   int x, int y, unsigned previous_mask);
+
 void pet_p4_joystick_decoder_init(
   pet_p4_joystick_decoder_t *decoder,
   int center_x,

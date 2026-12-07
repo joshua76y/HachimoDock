@@ -36,6 +36,7 @@ WORD entertime;
 #define APU_WRITEFUNC(name, evtype) \
 void ApuWrite##name(WORD addr, BYTE value) \
 { \
+  if (!ApuEventQueue || cur_event >= APU_EVENT_MAX) return; \
   ApuEventQueue[cur_event].time = entertime - g_wPassedClocks; \
   ApuEventQueue[cur_event].type = APUET_W_##evtype; \
   ApuEventQueue[cur_event].data = value; \
@@ -139,10 +140,10 @@ BYTE ApuC1a, ApuC1b, ApuC1c, ApuC1d;
 BYTE* ApuC1Wave;
 DWORD ApuC1Skip;
 DWORD ApuC1Index;
-DWORD ApuC1EnvPhase;
+int ApuC1EnvPhase;
 BYTE  ApuC1EnvVol;
 BYTE  ApuC1Atl;
-DWORD ApuC1SweepPhase;
+int ApuC1SweepPhase;
 DWORD ApuC1Freq;   
 
 /*-------------------------------------------------------------------*/
@@ -153,10 +154,10 @@ BYTE ApuC2a, ApuC2b, ApuC2c, ApuC2d;
 BYTE* ApuC2Wave;
 DWORD ApuC2Skip;
 DWORD ApuC2Index;
-DWORD ApuC2EnvPhase;
+int ApuC2EnvPhase;
 BYTE  ApuC2EnvVol;
 BYTE  ApuC2Atl;   
-DWORD ApuC2SweepPhase;
+int ApuC2SweepPhase;
 DWORD ApuC2Freq;   
 
 /*-------------------------------------------------------------------*/
@@ -182,7 +183,7 @@ DWORD ApuC4Skip;
 DWORD ApuC4Index;
 BYTE  ApuC4Atl;
 BYTE  ApuC4EnvVol;
-DWORD ApuC4EnvPhase;
+int ApuC4EnvPhase;
 
 /*-------------------------------------------------------------------*/
 /*  DPCM resources                                                   */
@@ -385,7 +386,7 @@ void ApuRenderingWave1( void )
     ApuC1EnvPhase -= 4;
     while ( ApuC1EnvPhase < 0 )
     {
-      ApuC1EnvPhase += ApuC1EnvDelay;
+      ApuC1EnvPhase += ApuC1EnvDelay * (int)ApuSamplesPerSync;
 
       if ( ApuC1Hold )
       {
@@ -404,7 +405,7 @@ void ApuRenderingWave1( void )
     if ( ApuC1Freq < 8 || ( !ApuC1SweepIncDec && ApuC1Freq > ApuC1FreqLimit ) )
     {
       wave_buffers[0][i] = 0;
-      break;
+      continue;
     }
 
     /* Frequency sweeping at a rate of ( Sweep Delay + 1) / 120 secs */
@@ -413,7 +414,7 @@ void ApuRenderingWave1( void )
       ApuC1SweepPhase -= 2;           /* 120/60 */
       while ( ApuC1SweepPhase < 0 )
       {
-        ApuC1SweepPhase += ApuC1SweepDelay;
+        ApuC1SweepPhase += ApuC1SweepDelay * (int)ApuSamplesPerSync;
 
         if ( ApuC1SweepIncDec ) /* ramp up */
         {
@@ -437,9 +438,9 @@ void ApuRenderingWave1( void )
       
       if ( ApuC1Env )
       {
-        wave_buffers[0][i] = ApuC1Wave[ApuC1Index >> 24] * ( ApuC1Vol + ApuC1EnvVol );
-      } else {
         wave_buffers[0][i] = ApuC1Wave[ApuC1Index >> 24] * ApuC1Vol;
+      } else {
+        wave_buffers[0][i] = ApuC1Wave[ApuC1Index >> 24] * ( 15 - ApuC1EnvVol );
       }
     } else {
       wave_buffers[0][i] = 0;
@@ -537,7 +538,7 @@ void ApuRenderingWave2( void )
     ApuC2EnvPhase -= 4;
     while ( ApuC2EnvPhase < 0 )
     {
-      ApuC2EnvPhase += ApuC2EnvDelay;
+      ApuC2EnvPhase += ApuC2EnvDelay * (int)ApuSamplesPerSync;
 
       if ( ApuC2Hold )
       {
@@ -556,7 +557,7 @@ void ApuRenderingWave2( void )
     if ( ApuC2Freq < 8 || ( !ApuC2SweepIncDec && ApuC2Freq > ApuC2FreqLimit ) )
     {
       wave_buffers[1][i] = 0;
-      break;
+      continue;
     }
 
     /* Frequency sweeping at a rate of ( Sweep Delay + 1) / 120 secs */
@@ -565,7 +566,7 @@ void ApuRenderingWave2( void )
       ApuC2SweepPhase -= 2;           /* 120/60 */
       while ( ApuC2SweepPhase < 0)
       {
-        ApuC2SweepPhase += ApuC2SweepDelay;
+        ApuC2SweepPhase += ApuC2SweepDelay * (int)ApuSamplesPerSync;
 
         if ( ApuC2SweepIncDec ) /* ramp up */
         {
@@ -589,9 +590,9 @@ void ApuRenderingWave2( void )
       
       if ( ApuC2Env )
       {
-        wave_buffers[1][i] = ApuC2Wave[ApuC2Index >> 24] * ( ApuC2Vol + ApuC2EnvVol );
-      } else {
         wave_buffers[1][i] = ApuC2Wave[ApuC2Index >> 24] * ApuC2Vol;
+      } else {
+        wave_buffers[1][i] = ApuC2Wave[ApuC2Index >> 24] * ( 15 - ApuC2EnvVol );
       }
     } else {
       wave_buffers[1][i] = 0;
@@ -682,16 +683,12 @@ void ApuRenderingWave3( void )
     if ( ApuC3Freq < 8 )
     {
       wave_buffers[2][i] = 0;
-      break;
+      continue;
     }
 
     /* Counter Control */
     if ( ApuC3CounterStarted )
     {
-      if ( ApuC3Atl > 0 && !ApuC3Holdnote ) 
-      {
-	ApuC3Atl--;
-      }
       if ( ApuC3Llc > 0 )
       {
 	ApuC3Llc--;
@@ -713,6 +710,7 @@ void ApuRenderingWave3( void )
       wave_buffers[2][i] = 0;
     }
   }
+  if ( ApuC3Atl > 0 && !ApuC3Holdnote ) ApuC3Atl--;
 }
 
 /*===================================================================*/
@@ -802,7 +800,7 @@ void ApuRenderingWave4(void)
     ApuC4EnvPhase -= 4;
     while ( ApuC4EnvPhase < 0 )
     {
-      ApuC4EnvPhase += ApuC4EnvDelay;
+      ApuC4EnvPhase += ApuC4EnvDelay * (int)ApuSamplesPerSync;
 
       if ( ApuC4Hold )
       {
@@ -832,7 +830,7 @@ void ApuRenderingWave4(void)
 
       if ( ApuC4Atl && ( ApuC4Sr & 1 ) ) 
       {
-        if ( !ApuC4Env )
+        if ( ApuC4Env )
         {
 	  wave_buffers[3][i] = ApuC4Vol;
         } else {
@@ -957,6 +955,8 @@ void ApuRenderingWave5(void)
     /* Wave Rendering */
     if ( ApuCtrlNew & 0x10 ) {
       wave_buffers[4][i] = ( ApuC5Reg[1]&0x01 ) + ( ApuC5DpcmValue << 1 );
+    } else {
+      wave_buffers[4][i] = 0;
     }
   }
 }
@@ -998,6 +998,8 @@ void InfoNES_pAPUInit(void)
   if ( !ApuEventQueue )
     ApuEventQueue = (struct ApuEvent_t *)heap_caps_malloc(
         APU_EVENT_MAX * sizeof( struct ApuEvent_t ), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT );
+  if (!ApuEventQueue) { APU_Mute = 1; return; }
+  APU_Mute = 0;
 #endif
   /* Sound Hardware Init */
   InfoNES_SoundInit();

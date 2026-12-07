@@ -17,6 +17,7 @@
 #include "pet_p4_query_reply.h"
 #include "pet_p4_appearance_session.h"
 #include "pet_p4_resources.h"
+#include "pet_p4_question_screen.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -128,6 +129,7 @@ typedef struct {
   unsigned long long approval_expires_ms;
   unsigned long long approval_started_ms;
   char approval_last_decided_id[PET_P4_APPROVAL_REQUEST_ID_MAX];
+  pet_question_screen_t question_screen;
   /* Ephemeral native touch diagnostic; never persisted or advertised as PetUI. */
   pet_p4_slice_t touch_test;
   unsigned long long touch_test_until_ms;

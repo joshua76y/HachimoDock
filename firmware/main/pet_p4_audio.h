@@ -74,6 +74,9 @@ bool pet_p4_audio_conversation_active(void);
 bool pet_p4_audio_conversation_video_ready(void);
 esp_err_t pet_p4_audio_stream_begin(const char *session_id);
 bool pet_p4_audio_stream_matches(const char *session_id);
+/* Lock-free ownership observation for the NES sample producer. */
+bool pet_p4_audio_stream_nes_owned(void);
+esp_err_t pet_p4_audio_stream_push_nes(const uint8_t *pcm, size_t length);
 esp_err_t pet_p4_audio_stream_push(const uint8_t *pcm, size_t length);
 esp_err_t pet_p4_audio_stream_end(void);
 void pet_p4_audio_stream_flush(void);
@@ -98,6 +101,8 @@ esp_err_t pet_p4_audio_play_event_cue(const char *family);
 void pet_p4_audio_send_status(void);
 /* Cold master-volume persistence gate. No hardware/flash work here. */
 bool pet_p4_audio_master_idle(void);
+/* Short, non-blocking touch feedback; returns false when audio is busy. */
+bool pet_p4_audio_touch_feedback(void);
 
 #ifdef __cplusplus
 }

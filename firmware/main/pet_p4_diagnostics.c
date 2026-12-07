@@ -233,6 +233,7 @@ static char *prepare_status(
   cJSON_AddNumberToObject(payload, "lastResetReasonCode", g_boot_record.last_reset_reason);
   cJSON_AddNumberToObject(payload, "lastResetRawReasonCpu0", g_raw_reset_reason[0]);
   cJSON_AddNumberToObject(payload, "lastResetRawReasonCpu1", g_raw_reset_reason[1]);
+  cJSON_AddNumberToObject(payload, "batteryMillivolts", pet_p4_battery_millivolts());
 /* Opt-in immutable early-boot metadata. No runtime MMIO, reset or NVS IO. */
   if(cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(request,"includeBootDma"))){
     pet_boot_dma_snapshot_t boot_dma={0};bool observed=pet_boot_dma_observe(&boot_dma);

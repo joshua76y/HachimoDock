@@ -34,6 +34,8 @@
 
 #include "driver/gpio.h"
 #include "esp_adc/adc_oneshot.h"
+#include "esp_adc/adc_cali.h"
+#include "esp_adc/adc_cali_scheme.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_timer.h"
@@ -46,6 +48,7 @@
 
 #include "pet_p4_audio.h"
 #include "pet_p4_input_core.h"
+#include "pet_p4_battery_core.h"
 #include "pet_p4_center_layout.h"
 #include "pet_p4_observation.h"
 #include "pet_p4_miniapp.h"
@@ -155,6 +158,9 @@ static pet_p4_input_config_t g_config;
 static atomic_uint g_dropped_events;
 static unsigned int g_event_sequence;
 static adc_oneshot_unit_handle_t g_joystick_adc;
+static adc_cali_handle_t g_battery_adc_calibration;
+/* Latest complete game D-pad level; sampled independently of UI events. */
+static atomic_uint g_game_joystick_mask;
 static volatile int g_battery_mv = -1;
 /* The existing input task is the only model writer. Diagnostics/providers read
  * only completed immutable observations, never these partially updated fields.
@@ -1057,6 +1063,10 @@ static void input_task(void *arg) {
     int joystick_y;
     if (read_joystick_axes(&joystick_x, &joystick_y)) {
       record_joystick_sample(joystick_x, joystick_y);
+      unsigned game_mask = joystick_calibrated
+        ? pet_p4_joystick_game_mask(&joystick, joystick_x, joystick_y,
+                                    atomic_load(&g_game_joystick_mask)) : 0;
+      atomic_store(&g_game_joystick_mask, game_mask);
       // An invalid startup calibration stays disarmed until reboot. Continue
       // sampling for diagnostics, but never generate directions from floating pins.
       pet_p4_joystick_direction_t previous_direction=joystick.direction;
@@ -1075,15 +1085,22 @@ static void input_task(void *arg) {
       }else if(previous_direction!=PET_P4_JOYSTICK_CENTER&&joystick.direction==PET_P4_JOYSTICK_CENTER){
         queue_event(PET_P4_INPUT_CONTROL_JOYSTICK,PET_P4_INPUT_GESTURE_DIRECTION,PET_P4_JOYSTICK_CENTER);
       }
+    } else {
+      atomic_store(&g_game_joystick_mask, 0);
     }
     if (++battery_tick >= 200) {
       battery_tick = 0;
       int raw = 0;
       if (adc_oneshot_read(g_joystick_adc, PET_P4_BATTERY_CHANNEL, &raw) == ESP_OK) {
-        /* 12dB 衰减满量程约 3.1V；单次读数毛刺多，和上次做一阶平滑 */
-        int mv = (raw * 3100) / 4095 * 3;
-        int prev = g_battery_mv;
-        g_battery_mv = prev < 0 ? mv : (prev * 3 + mv) / 4;
+        int adc_mv = 0;
+        if (g_battery_adc_calibration &&
+            adc_cali_raw_to_voltage(g_battery_adc_calibration, raw, &adc_mv) == ESP_OK) {
+          int mv = pet_p4_battery_pack_mv(adc_mv);
+          int prev = g_battery_mv;
+          g_battery_mv = prev < 0 ? mv : (prev * 3 + mv) / 4;
+        } else {
+          g_battery_mv = -1;
+        }
       }
     }
     vTaskDelayUntil(&last_wake, pdMS_TO_TICKS(PET_P4_INPUT_SAMPLE_MS));
@@ -1138,9 +1155,25 @@ esp_err_t pet_p4_input_init(void) {
     return err;
   }
 
+#if ADC_CALI_SCHEME_CURVE_FITTING_SUPPORTED
+  adc_cali_curve_fitting_config_t battery_cali = {
+    .unit_id = ADC_UNIT_1,
+    .chan = PET_P4_BATTERY_CHANNEL,
+    .atten = ADC_ATTEN_DB_12,
+    .bitwidth = ADC_BITWIDTH_DEFAULT,
+  };
+  if (adc_cali_create_scheme_curve_fitting(&battery_cali, &g_battery_adc_calibration) != ESP_OK) {
+    g_battery_adc_calibration = NULL;
+  }
+#endif
+
   load_persisted_config();
   g_event_queue = xQueueCreate(PET_P4_INPUT_QUEUE_LENGTH, sizeof(pet_p4_input_event_t));
   if (!g_event_queue) {
+#if ADC_CALI_SCHEME_CURVE_FITTING_SUPPORTED
+    if (g_battery_adc_calibration) adc_cali_delete_scheme_curve_fitting(g_battery_adc_calibration);
+    g_battery_adc_calibration = NULL;
+#endif
     adc_oneshot_del_unit(g_joystick_adc);
     g_joystick_adc = NULL;
     return ESP_ERR_NO_MEM;
@@ -1148,6 +1181,10 @@ esp_err_t pet_p4_input_init(void) {
   if (xTaskCreate(input_task, "pet_p4_input", 4096, NULL, PET_P4_INPUT_TASK_PRIORITY, NULL) != pdPASS) {
     vQueueDelete(g_event_queue);
     g_event_queue = NULL;
+#if ADC_CALI_SCHEME_CURVE_FITTING_SUPPORTED
+    if (g_battery_adc_calibration) adc_cali_delete_scheme_curve_fitting(g_battery_adc_calibration);
+    g_battery_adc_calibration = NULL;
+#endif
     adc_oneshot_del_unit(g_joystick_adc);
     g_joystick_adc = NULL;
     return ESP_ERR_NO_MEM;
@@ -1276,6 +1313,41 @@ bool pet_p4_input_approval_decide(pet_p4_runtime_state_t *state, pet_p4_send_lin
   send_approval_decision(send_line, ctx, request_id, allow);
   (void)pet_p4_audio_play_event_cue(allow ? "permission_approved" : "permission_denied");
   state->last_update_ms = now_ms;
+  return true;
+}
+
+bool pet_p4_input_question_action(pet_p4_runtime_state_t *state, pet_p4_send_line_fn send_line,
+    void *ctx, const char *action) {
+  if (!state || !send_line || !pet_question_screen_action(&state->question_screen, action)) return false;
+  pet_question_screen_t *q = &state->question_screen;
+  cJSON *root = cJSON_CreateObject(), *payload = cJSON_CreateObject();
+  if (!root || !payload) { cJSON_Delete(root); cJSON_Delete(payload); q->waiting = false; return false; }
+  cJSON_AddStringToObject(root, "topic", "question/action");
+  cJSON_AddStringToObject(payload, "requestId", q->request_id);
+  cJSON_AddStringToObject(payload, "sessionId", q->session_id);
+  cJSON_AddNumberToObject(payload, "revision", (double)q->revision);
+  cJSON_AddStringToObject(payload, "action", action);
+  cJSON_AddItemToObject(root, "payload", payload);
+  char *line = cJSON_PrintUnformatted(root);
+  bool sent = line != NULL;
+  if (line) send_line(line, ctx); else q->waiting = false;
+  cJSON_free(line); cJSON_Delete(root);
+  return sent;
+}
+
+static bool handle_question_input(pet_p4_runtime_state_t *state, pet_p4_send_line_fn send_line,
+    void *ctx, const pet_p4_input_event_t *event) {
+  if (!state || !event || !state->question_screen.active) return false;
+  const char *action = NULL;
+  if (event->control == PET_P4_INPUT_CONTROL_JOYSTICK && event->gesture == PET_P4_INPUT_GESTURE_DIRECTION) {
+    if (event->delta == PET_P4_JOYSTICK_UP || event->delta == PET_P4_JOYSTICK_LEFT) action = "previous";
+    if (event->delta == PET_P4_JOYSTICK_DOWN || event->delta == PET_P4_JOYSTICK_RIGHT) action = "next";
+  } else if (event->gesture == PET_P4_INPUT_GESTURE_SHORT_PRESS) {
+    if (event->control == PET_P4_INPUT_CONTROL_JOY_PRESS) action = pet_question_press_action(&state->question_screen);
+    if (event->control == PET_P4_INPUT_CONTROL_KEY1) action = "confirm";
+    if (event->control == PET_P4_INPUT_CONTROL_BOOT) action = "cancel";
+  }
+  if (action) (void)pet_p4_input_question_action(state, send_line, ctx, action);
   return true;
 }
 
@@ -1753,25 +1825,12 @@ static bool dispatch_nes_input(
     if (strcmp(event_name, "knob.rotate_ccw") == 0) { pet_p4_nes_picker_move(-1, 0); return true; }
     if (strcmp(event_name, "knob.rotate_cw") == 0) { pet_p4_nes_picker_move(1, 0); return true; }
     if (strcmp(event_name, "button.1.short_press") == 0
-        || strcmp(event_name, "button.3.short_press") == 0) {
+        || strcmp(event_name, "button.3.short_press") == 0
+        || strcmp(event_name, "button.4.short_press") == 0) {
       pet_p4_nes_picker_confirm(); return true;
     }
     /* Other keys ignored in the picker. */
     return true;
-  }
-
-  /* 1=Start, 2=Select, 3=A, 4=B. Short pulse so a tap produces one press. */
-  if (strcmp(event_name, "button.1.short_press") == 0) {
-    pet_p4_nes_pulse_buttons(PET_NES_BTN_START, 6); return true;
-  }
-  if (strcmp(event_name, "button.2.short_press") == 0) {
-    pet_p4_nes_pulse_buttons(PET_NES_BTN_SELECT, 6); return true;
-  }
-  if (strcmp(event_name, "button.3.short_press") == 0) {
-    pet_p4_nes_pulse_buttons(PET_NES_BTN_A, 6); return true;
-  }
-  if (strcmp(event_name, "button.4.short_press") == 0) {
-    pet_p4_nes_pulse_buttons(PET_NES_BTN_B, 6); return true;
   }
 
   /* Joystick directions -> NES D-pad. Hold a bit longer so diagonal movement
@@ -2059,13 +2118,37 @@ void pet_p4_input_process(
 ) {
   pet_p4_input_event_t event;
   if (!g_event_queue) return;
+  if (state && !strcmp(state->screen_page, "nes") && pet_p4_nes_active() && !pet_p4_nes_picker_active())
+    pet_p4_nes_set_direction((uint8_t)atomic_load(&g_game_joystick_mask));
   while (xQueueReceive(g_event_queue, &event, 0) == pdTRUE) {
     /* Preserve cancellation across several queued navigation events in one
      * loop, including leave-and-return before the worker finishes loading. */
     pet_p4_miniapp_activation_guard(state && !strcmp(state->screen_page, "components")
       && !pet_p4_conversation_active(state));
-    /* The pending DSH approval owns every physical event while it is visible. */
-    if (handle_approval_input(state, send_line, ctx, &event)) continue;
+    const bool nes_page = state && !strcmp(state->screen_page, "nes") && pet_p4_nes_active();
+    if (nes_page && !pet_p4_nes_picker_active()) {
+      if (event.control == PET_P4_INPUT_CONTROL_JOYSTICK
+          && (event.gesture == PET_P4_INPUT_GESTURE_DIRECTION || event.gesture == PET_P4_INPUT_GESTURE_REPEAT)) {
+        /* UI direction events are single-axis; game levels come from ADC. */
+        continue;
+      }
+      uint8_t key = 0;
+      switch (event.control) {
+        case PET_P4_INPUT_CONTROL_KEY1: key = PET_NES_BTN_START; break;
+        case PET_P4_INPUT_CONTROL_KEY2: key = PET_NES_BTN_SELECT; break;
+        case PET_P4_INPUT_CONTROL_KEY3: key = PET_NES_BTN_B; break;
+        case PET_P4_INPUT_CONTROL_KEY4: key = PET_NES_BTN_A; break;
+        default: break;
+      }
+      if (key) {
+        if (event.gesture == PET_P4_INPUT_GESTURE_DOWN || event.gesture == PET_P4_INPUT_GESTURE_UP)
+          pet_p4_nes_update_key(key, event.gesture == PET_P4_INPUT_GESTURE_DOWN);
+        continue;
+      }
+    }
+    /* Game controls take priority while the NES page is open. */
+    if (!nes_page && handle_approval_input(state, send_line, ctx, &event)) continue;
+    if (!nes_page && handle_question_input(state, send_line, ctx, &event)) continue;
     if (event.control == PET_P4_INPUT_CONTROL_JOYSTICK
         && (event.gesture == PET_P4_INPUT_GESTURE_DIRECTION||event.gesture==PET_P4_INPUT_GESTURE_REPEAT)) {
       static pet_p4_input_gate_t gate;

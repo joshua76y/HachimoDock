@@ -27,6 +27,7 @@
 const { createServer } = require('node:http')
 const { randomUUID } = require('node:crypto')
 const { secret, equal, writeDescriptor, prepareDirectory } = require('./capability')
+const { QuestionBroker } = require('./question-broker')
 
 /** Protocol version advertised by `GET /health`. */
 const PROTOCOL_VERSION = 2
@@ -280,6 +281,11 @@ class BridgeServer {
 
     /** @type {Map<string, {requestId:string, resolve:(outcome:string)=>void, timer:NodeJS.Timeout|null, removeAbort:Function|null, state:'pending'}>} */
     this.pending = new Map()
+    this.questions = new QuestionBroker({ emit: event => {
+      const relay = [...this.subscribers].find(s => !s.ended && s.role === 'relay' && s.questionCapable && s.clientId === event.owner && s.lease === event.lease)
+      if (!relay) throw new Error('question-relay-disconnected')
+      this.writeToSubscriber(relay, { ...event, seq: this.nextSeq++ })
+    } })
     /** @type {Map<string, {outcome:string, at:number, expired:boolean}>} */
     this.resolved = new Map()
   }
@@ -343,6 +349,7 @@ class BridgeServer {
    */
   async close() {
     for (const requestId of [...this.pending.keys()]) this.settleApproval(requestId, 'unavailable', { expired: true })
+    this.questions.close()
     for (const subscriber of [...this.subscribers]) this.closeSubscriber(subscriber)
     this.subscribers.clear()
     for (const c of this.injectControllers) c.abort()
@@ -402,6 +409,16 @@ class BridgeServer {
     return false
   }
 
+  hasQuestionSubscriber(sessionId) {
+    return [...this.subscribers].some(s => !s.ended && s.role === 'relay' && s.questionCapable && (!sessionId || s.questionSession === sessionId))
+  }
+
+  requestQuestion(request) {
+    const relay = [...this.subscribers].find(s => !s.ended && s.role === 'relay' && s.questionCapable && s.questionSession === request.sessionId)
+    if (!relay) throw new Error('question-relay-unavailable')
+    return this.questions.open({ ...request, owner: relay.clientId, lease: relay.lease, epoch: this.epoch })
+  }
+
   /**
    * Broadcast an approval prompt and wait for its one-shot decision.
    *
@@ -423,7 +440,7 @@ class BridgeServer {
   requestApproval(request) {
     const requestId = this.createRequestId()
     if (!validId(requestId) || requestId.length > 63 || this.pending.has(requestId) || this.resolved.has(requestId)) return { requestId, expiresAtMs: 0, outcome: Promise.resolve('unavailable') }
-    const relay = [...this.subscribers].find(s => !s.ended && s.role === 'relay')
+    const relay = [...this.subscribers].find(s => !s.ended && s.role === 'relay' && s.questionCapable && s.questionSession === request.sessionId)
     if (!relay || this.pending.size >= 16 || request.signal?.aborted) {
       return { requestId, expiresAtMs: 0, outcome: Promise.resolve(request.signal?.aborted ? 'cancelled' : 'unavailable') }
     }
@@ -589,6 +606,7 @@ class BridgeServer {
     subscriber.ended = true
     this.subscribers.delete(subscriber)
     if (subscriber.role === 'relay') {
+      this.questions.cancelLease(subscriber.lease)
       for (const [id, p] of this.pending) if (p.lease === subscriber.lease) this.cancelApproval(id)
     } else if (subscriber.role === 'web') {
       if (this.voiceOwners.get(subscriber.sessionId) === subscriber) this.voiceOwners.delete(subscriber.sessionId)
@@ -624,6 +642,7 @@ class BridgeServer {
   }
 
   retireSession(sessionId) {
+    this.questions.cancelSession(sessionId)
     for (const [id, p] of this.pending) if (p.sessionId === sessionId) this.cancelApproval(id)
     for (const s of [...this.subscribers]) if (s.sessionId === sessionId) this.closeSubscriber(s)
     for (const [id, u] of this.utterances) if (u.sessionId === sessionId) this.utterances.delete(id)
@@ -718,10 +737,18 @@ class BridgeServer {
     }
     req.caller = this.authenticate(req)
     if (!req.caller) return sendJson(res, 401, { ok: false, error: 'unpaired' })
-    const routes = { relay: ['/events', '/approval/decision', '/relay/close'], bus: ['/sessions', '/inject', '/interrupt'], voice: ['/voice/status', '/voice/begin', '/voice/draft', '/voice/submit', '/interrupt', '/pair/ticket'], web: ['/events', '/voice/ack'] }
+    const routes = { relay: ['/events', '/approval/decision', '/question/answer', '/question/cancel', '/relay/close'], bus: ['/sessions', '/inject', '/interrupt'], voice: ['/voice/status', '/voice/begin', '/voice/draft', '/voice/submit', '/interrupt', '/pair/ticket'], web: ['/events', '/voice/ack'] }
     if (!Object.values(routes).some(r => r.includes(path)) && path !== '/health') return sendJson(res, 404, { ok: false, error: 'not-found' })
     if (path === '/health') return sendJson(res, 405, { ok: false, error: 'method-not-allowed' })
     if (!routes[req.caller.role].includes(path)) return sendJson(res, 403, { ok: false, error: 'forbidden' })
+    if ((path === '/question/answer' || path === '/question/cancel') && method === 'POST') {
+      const body = await readJsonBody(req)
+      checkBody(body, path === '/question/answer' ? ['requestId', 'sessionId', 'epoch', 'lease', 'answers'] : ['requestId', 'sessionId', 'epoch', 'lease'])
+      const relay = [...this.subscribers].find(s => !s.ended && s.role === 'relay' && s.questionCapable && s.clientId === req.caller.clientId && s.lease === body.lease)
+      const scope = { sessionId: body.sessionId, epoch: body.epoch, lease: body.lease, owner: req.caller.clientId }
+      const ok = !!relay && (path === '/question/answer' ? this.questions.answer(body.requestId, scope, body.answers) : this.questions.cancelScoped(body.requestId, scope))
+      return sendJson(res, ok ? 200 : 409, { ok })
+    }
     if (path === '/relay/close' && method === 'POST') {
       const b = await readJsonBody(req); checkBody(b, ['epoch', 'lease'])
       const s = [...this.subscribers].find(s => s.role === 'relay' && s.clientId === req.caller.clientId && s.lease === b.lease && b.epoch === this.epoch)
@@ -1051,6 +1078,8 @@ class BridgeServer {
       ended: false,
       ...req.caller,
       lease: secret(),
+      questionCapable: req.caller.role === 'relay' && url.searchParams.get('question') === '1' && validId(url.searchParams.get('session')),
+      questionSession: url.searchParams.get('session'),
     }
     res.setHeader('x-hachimodock-lease', subscriber.lease)
     sendSseHeaders(res)

@@ -311,6 +311,8 @@ _Static_assert(PET_P4_UI_WIDTH == PET_COMPACT_FRAME_WIDTH, "compact underlay str
 _Static_assert(PET_P4_UI_HEIGHT == PET_COMPACT_ROI_Y + PET_COMPACT_ROI_HEIGHT + 16,
   "compact underlay geometry");
 static bool g_last_approval_visible;
+static bool g_last_question_visible;
+static uint64_t g_last_question_revision;
 static bool g_session_overlay_cache_allocation_failed;
 static uint8_t g_session_overlay_row_run_count[PET_P4_UI_HEIGHT];
 static uint16_t g_session_overlay_row_run_start[PET_P4_UI_HEIGHT][PET_P4_SESSION_CACHE_MAX_RUNS];
@@ -7369,6 +7371,36 @@ static void draw_approval_button(
 /* R5 DSH approval: a modal dark card over the current page. It never mutates
  * normal page rendering; it is the last paint before rotation so it covers the
  * home page, component center and mini-app frames identically. */
+static void draw_question_overlay(const pet_p4_runtime_state_t *state) {
+  if (!state || !state->question_screen.active) return;
+  const pet_question_screen_t *q = &state->question_screen;
+  uint16_t ink = rgb565(235, 238, 240), muted = rgb565(150, 160, 166);
+  uint16_t outline = rgb565(255, 176, 32), panel = rgb565(18, 22, 26);
+  char progress[64];
+  blend_rect(0, 0, PET_P4_UI_WIDTH, PET_P4_UI_HEIGHT, 0, 0, 0, 168);
+  fill_round_rect_outline(60, 64, 520, 352, 20, panel, outline);
+  snprintf(progress, sizeof(progress), "问题 %u/%u  页 %u/%u", q->question_index + 1,
+      q->question_count, q->page_index + 1, q->page_count);
+  draw_text_line("Agent 问询", 88, 90, 230, ink, 2, false);
+  draw_text_right(progress, 550, 96, 230, outline, 1);
+  fill_rect(88, 140, 464, 1, rgb565(58, 64, 70));
+  const char *label = !strcmp(q->kind, "header") ? "标题" : !strcmp(q->kind, "question") ? "问题" :
+    !strcmp(q->kind, "detail") ? "详细内容" : !strcmp(q->kind, "option") ? "选项" : "选项说明";
+  draw_text_line(label, 88, 158, 180, muted, 1, false);
+  if (q->option_index >= 0) {
+    snprintf(progress, sizeof(progress), "%u/%u %s", (unsigned)q->option_index + 1,
+        q->option_count, q->multi_select ? (q->selected ? "已勾选" : "未勾选") : "当前选项");
+    draw_text_right(progress, 550, 158, 210, q->selected ? rgb565(122, 236, 172) : muted, 1);
+  }
+  draw_card_body_lines(q->text, 88, 190, 464, ink, NULL);
+  const char *hint = q->multi_select ? "摇杆翻页 · 按下勾选 · 红键提交 · B键取消" :
+    q->option_index >= 0 ? "摇杆翻页 · 按下或红键提交当前选项 · B键取消" : "摇杆翻到选项后提交 · B键取消";
+  draw_text_line(q->waiting ? "等待电脑响应…" : hint, 88, 310, 464, muted, 1, false);
+  const char *labels[] = {"上页", "下页", q->multi_select ? "勾选" : "取消", "提交"};
+  for (int i = 0; i < 4; ++i) draw_approval_button(88 + i * 118, 354, 108, 46,
+      labels[i], rgb565(28, 36, 40), rgb565(90, 106, 110), ink);
+}
+
 static void draw_approval_overlay(
   const pet_p4_runtime_state_t *state,
   unsigned long long now_ms
@@ -7525,11 +7557,14 @@ esp_err_t pet_p4_renderer_render(
     g_last_realtime_conversation = realtime_mode;
   }
   const bool approval_visible = state && pet_p4_state_approval_pending(state, now_ms);
-  const bool approval_changed = approval_visible != g_last_approval_visible;
+  const bool question_visible = state && state->question_screen.active;
+  const bool approval_changed = approval_visible != g_last_approval_visible ||
+      question_visible != g_last_question_visible ||
+      (question_visible && state->question_screen.revision != g_last_question_revision);
 #if PET_P4_APP_RETAIN_LOGICAL
   /* A final retained APP frame includes common overlays. Never reuse or publish
    * that final frame across an approval modal/countdown; keep the clean texture. */
-  if (approval_visible || approval_changed) g_app_may_retain = false;
+  if (approval_visible || question_visible || approval_changed) g_app_may_retain = false;
 #endif
   if (approval_changed) {
     // The modal dims arbitrary pixels; repaint the page beneath from black so
@@ -7540,6 +7575,8 @@ esp_err_t pet_p4_renderer_render(
     g_main_appearance_ready = false;
     pet_compact_underlay_forget(&g_main_compact_underlay);
     g_last_approval_visible = approval_visible;
+    g_last_question_visible = question_visible;
+    g_last_question_revision = question_visible ? state->question_screen.revision : 0;
   }
   if (strcmp(page, "components") == 0) {
     render_component_center_page(view && view->component_loading);
@@ -7626,6 +7663,7 @@ esp_err_t pet_p4_renderer_render(
 #else
   if (!dedicated_page) draw_boot_diagnostic(now_ms);
 #endif
+  draw_question_overlay(state);
   draw_approval_overlay(state, now_ms);
   int64_t rotate_started_us = esp_timer_get_time();
   g_render_trace.common_overlay_us = elapsed_us_clamped(common_overlay_started_us, rotate_started_us);

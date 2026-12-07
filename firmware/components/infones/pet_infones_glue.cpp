@@ -8,6 +8,7 @@
 #include "InfoNES.h"
 #include "InfoNES_System.h"
 #include "InfoNES_pAPU.h"
+#include "pet_infones_mix.h"
 
 #include "esp_attr.h"
 #include "esp_heap_caps.h"
@@ -49,14 +50,25 @@ typedef void (*infones_audio_sink_t)(short sample);
 volatile unsigned int g_infones_frames;
 volatile unsigned int g_infones_pad1;
 
+static int s_failed_mapper = -1;
+
 /* ---- flat C interface: the core is C++, the firmware page is C ---- */
 extern "C" {
 
-void pet_infones_init(void) { InfoNES_Init(); }
-int pet_infones_load(const char *pszPath) { return InfoNES_Load(pszPath); }
+bool pet_infones_init(void) { InfoNES_Init(); return WorkFrame && ChrBuf && PPURAM && SRAM; }
+int pet_infones_load(const char *pszPath) { s_failed_mapper = -1; return InfoNES_Load(pszPath); }
+int pet_infones_failed_mapper(void) { return s_failed_mapper; }
 void pet_infones_cycle(void) { InfoNES_Cycle(); }
 void pet_infones_release(void) { InfoNES_ReleaseRom(); }
+void pet_infones_deinit(void) {
+    InfoNES_ReleaseRom();
+    if (WorkFrame) { heap_caps_free(WorkFrame); WorkFrame = nullptr; }
+    if (ChrBuf) { heap_caps_free(ChrBuf); ChrBuf = nullptr; }
+    if (PPURAM) { heap_caps_free(PPURAM); PPURAM = nullptr; }
+    if (SRAM) { heap_caps_free(SRAM); SRAM = nullptr; }
+}
 const unsigned short *pet_infones_frame(void) { return WorkFrame; }
+const void *pet_infones_pattern_buffer(void) { return ChrBuf; }
 void pet_infones_set_pad(unsigned int mask) { g_infones_pad1 = mask; }
 unsigned int pet_infones_frame_count(void) { return g_infones_frames; }
 void pet_infones_set_audio_sink(void (*sink)(short)) { g_infones_audio_sink = sink; }
@@ -84,6 +96,7 @@ int InfoNES_ReadRom(const char *pszFileName)
         return -1;
     }
 
+    if (NesHeader.byRomSize == 0) { fclose(fp); return -1; }
     memset(SRAM, 0, SRAM_SIZE);
 
     /* Trainer occupies 512 bytes between header and PRG. */
@@ -156,6 +169,7 @@ void InfoNES_MessageBox(char *pszMsg, ...)
     /* Flash budget is at its limit; the caller already reports the reason
      * through s_last_error, so skip the formatted copy here. */
     (void)pszMsg;
+    s_failed_mapper = MapperNo;
 }
 
 /* -------------------------------------------------------------- audio ---- */
@@ -163,14 +177,14 @@ void InfoNES_MessageBox(char *pszMsg, ...)
 /* InfoNES hands us five raw 8-bit wave buffers per video frame (one per APU
  * channel) at its own rate. We mix them to mono int16 and resample to the
  * board's fixed 16 kHz I2S path. */
-static unsigned int s_resample_acc;
+static pet_nes_mixer s_mixer;
 
 void InfoNES_SoundInit(void) {}
 int InfoNES_SoundOpen(int samples_per_sync, int sample_rate)
 {
     (void)samples_per_sync;
     (void)sample_rate;
-    s_resample_acc = 0;
+    s_mixer = {};
     return 0;
 }
 void InfoNES_SoundClose(void) {}
@@ -179,18 +193,18 @@ void InfoNES_SoundOutput(int samples, BYTE *wave1, BYTE *wave2, BYTE *wave3,
                          BYTE *wave4, BYTE *wave5)
 {
     /* ApuSampleRate is InfoNES' own rate (22050 or 44100 depending on quality). */
-    const unsigned int src_rate = (ApuSampleRate > 0) ? ApuSampleRate : 44100u;
-    const unsigned int dst_rate = INFONES_OUT_RATE;
+    /* InfoNES emits an integer sample count per 60 Hz frame (367 at its
+     * nominal 22.05 kHz setting). Resample at the actual produced rate to
+     * avoid a slow underrun caused by 22,020 vs 22,050 samples/second. */
+    const unsigned int src_rate = ApuSamplesPerSync ? ApuSamplesPerSync * 60u : 44100u;
     if (!g_infones_audio_sink)
         return;
 
     for (int i = 0; i < samples; i++) {
-        int mix = ((int)wave1[i] + (int)wave2[i] + (int)wave3[i] +
-                   (int)wave4[i] + (int)wave5[i]) / 5 - 128;
-        s_resample_acc += dst_rate;
-        if (s_resample_acc >= src_rate) {
-            s_resample_acc -= src_rate;
-            g_infones_audio_sink((short)(mix * 180));
+        short output;
+        if (pet_nes_mix_sample(&s_mixer, src_rate, wave1[i], wave2[i], wave3[i],
+                               wave4[i], wave5[i], &output)) {
+            g_infones_audio_sink(output);
         }
     }
 }

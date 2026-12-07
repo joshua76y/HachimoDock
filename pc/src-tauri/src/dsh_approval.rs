@@ -24,7 +24,7 @@ use crate::usb_serial::UsbSerialManager;
 const APPROVAL_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_PENDING: usize = 16;
 static WORKERS: AtomicUsize = AtomicUsize::new(0);
-static MODAL: Mutex<()> = Mutex::new(());
+pub(crate) static MODAL: Mutex<()> = Mutex::new(());
 struct WorkerPermit;
 impl WorkerPermit {
     fn acquire() -> Option<Self> {
@@ -54,6 +54,7 @@ struct Pending {
     usb: UsbSerialManager,
     board: String,
     generation: u64,
+    session: String,
     presented: bool,
 }
 fn pending_decisions() -> &'static Mutex<HashMap<String, Pending>> {
@@ -263,6 +264,7 @@ fn wait_for_device_decision(
     connection: (String, u64),
 ) {
     let id = request["requestId"].as_str().unwrap_or_default();
+    let session = request["sessionId"].as_str().unwrap_or_default();
     let never = request["neverExpires"].as_bool().unwrap_or(false)
         || request["timeoutMs"].as_u64() == Some(99999);
     let remaining = request["expiresAtMs"].as_u64().unwrap_or(0).saturating_sub(
@@ -290,6 +292,7 @@ fn wait_for_device_decision(
             Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
         if usb.approval_connection().as_ref() != Some(&connection)
+            || usb.question_follow_session(&connection.0, connection.1).as_deref() != Some(session)
             || (!never && start.elapsed() >= timeout)
         {
             take_terminal(id, Terminal::Expired);
@@ -303,6 +306,10 @@ fn wait_for_device_decision(
         .map(|p| p.contains_key(id))
         .unwrap_or(false);
     if !still_pending {
+        return;
+    }
+    if usb.question_follow_session(&connection.0, connection.1).as_deref() != Some(session) {
+        take_terminal(id, Terminal::Disconnected);
         return;
     }
     if usb
@@ -323,7 +330,8 @@ fn wait_for_device_decision(
             Err(mpsc::RecvTimeoutError::Disconnected) => break None,
             Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
-        if usb.approval_connection().as_ref() != Some(&connection) {
+        if usb.approval_connection().as_ref() != Some(&connection)
+            || usb.question_follow_session(&connection.0, connection.1).as_deref() != Some(session) {
             take_terminal(id, Terminal::Disconnected);
             break None;
         }
@@ -333,7 +341,8 @@ fn wait_for_device_decision(
         }
     };
     if let Some(Terminal::Decision(decision)) = outcome {
-        if usb.approval_connection().as_ref() == Some(&connection) {
+        if usb.approval_connection().as_ref() == Some(&connection)
+            && usb.question_follow_session(&connection.0, connection.1).as_deref() == Some(session) {
             if post_decision(&cap, &event, &decision).is_err() {
                 eprintln!("[dsh-approval] decision delivery unknown; no resend");
             }
@@ -377,7 +386,8 @@ pub fn handle_device_decision(payload: &Value) -> bool {
     });
     if let Some(sender) = sender {
         let normalized = if decision == "allow" { "allow" } else { "deny" };
-        if sender.usb.approval_connection() == Some((sender.board.clone(), sender.generation)) {
+        if sender.usb.approval_connection() == Some((sender.board.clone(), sender.generation))
+            && sender.usb.question_follow_session(&sender.board, sender.generation).as_deref() == Some(sender.session.as_str()) {
             let _ = sender
                 .sender
                 .send(Terminal::Decision(normalized.to_string()));
@@ -390,10 +400,18 @@ pub fn handle_device_decision(payload: &Value) -> bool {
     true
 }
 
+fn question_session_for_connection(usb: &UsbSerialManager, connection: &(String, u64)) -> Option<String> {
+    let status = usb.status();
+    if status.capabilities["questionSelection"] != "p4-question-v1" { return None; }
+    usb.question_follow_session(&connection.0, connection.1)
+}
+
 fn run_event_stream(usb: UsbSerialManager, cap: Capability) -> Result<(), String> {
     let connection = usb.approval_connection().ok_or("USB unavailable")?;
-    let response = dsh_auth::client(Duration::from_secs(600))?
-        .get(format!("{}/events", cap.base_url))
+    let question_session = question_session_for_connection(&usb, &connection);
+    let mut request = dsh_auth::client(Duration::from_secs(600))?.get(format!("{}/events", cap.base_url));
+    if let Some(session) = question_session.as_deref() { request = request.query(&[("question", "1"), ("session", session)]); }
+    let response = request
         .bearer_auth(&cap.token)
         .send()
         .map_err(|_| "DSH SSE unavailable")?;
@@ -417,15 +435,18 @@ fn run_event_stream(usb: UsbSerialManager, cap: Capability) -> Result<(), String
         let epoch = cap.epoch.clone();
         let cap = cap.clone();
         let lease = lease.clone();
+        let question_session = question_session.clone();
         thread::spawn(move || {
             while !finished.load(Ordering::Acquire) {
                 if usb.approval_connection().as_ref() != Some(&connection)
+                    || question_session_for_connection(&usb, &connection) != question_session
                     || dsh_auth::load("relay")
                         .map(|c| c.epoch != epoch)
                         .unwrap_or(true)
                 {
                     revoked.store(true, Ordering::Release);
                     drain_epoch(&epoch);
+                    crate::dsh_question::cancel_epoch(&epoch);
                     let _ =
                         dsh_auth::post(&cap, "/relay/close", &json!({"epoch":epoch,"lease":lease}));
                     break;
@@ -459,11 +480,22 @@ fn run_event_stream(usb: UsbSerialManager, cap: Capability) -> Result<(), String
                 .trim_end_matches(&['\r', '\n'][..]);
             if consume_sse_line(line, &mut event, &mut data) {
                 if let Some(payload) = parse_sse_block(&event, &data) {
-                    if event == "approval"
+                    if event == "question"
+                        && payload["epoch"] == cap.epoch && payload["lease"] == lease
+                        && payload["owner"] == "native-relay"
+                        && payload["sessionId"].as_str().is_some()
+                    {
+                        crate::dsh_question::admit(usb.clone(), cap.clone(), payload, connection.clone())?;
+                    } else if event == "question-cancel" && payload["epoch"] == cap.epoch
+                        && payload["lease"] == lease && payload["owner"] == "native-relay"
+                    {
+                        if let Some(id) = payload["requestId"].as_str() { crate::dsh_question::cancel_request(id); }
+                    } else if event == "approval"
                         && payload["epoch"] == cap.epoch
                         && payload["lease"] == lease
                         && payload["owner"] == "native-relay"
                         && payload["sessionId"].as_str().is_some()
+                        && payload["sessionId"].as_str() == question_session.as_deref()
                     {
                         if let Some(request) = device_request_payload(&payload) {
                             let id = request["requestId"]
@@ -486,6 +518,7 @@ fn run_event_stream(usb: UsbSerialManager, cap: Capability) -> Result<(), String
                                             usb: usb.clone(),
                                             board: connection.0.clone(),
                                             generation: connection.1,
+                                            session: payload["sessionId"].as_str().unwrap_or_default().to_string(),
                                             presented: false,
                                         },
                                     );
@@ -536,6 +569,7 @@ fn run_event_stream(usb: UsbSerialManager, cap: Capability) -> Result<(), String
     finished.store(true, Ordering::Release);
     let _ = watcher.join();
     drain_epoch(&cap.epoch);
+    crate::dsh_question::cancel_epoch(&cap.epoch);
     result
 }
 
@@ -578,6 +612,7 @@ mod tests {
                 usb: UsbSerialManager::new(),
                 board: "offline-test".into(),
                 generation: 1,
+                session: "session-a".into(),
                 presented: false,
             },
             rx,
@@ -642,6 +677,20 @@ mod tests {
             rx.recv_timeout(Duration::from_millis(50)).unwrap(),
             Terminal::Disconnected
         );
+    }
+    #[test]
+    fn switching_session_cannot_submit_a_stale_approval() {
+        let _lock = TEST_PENDING.lock().unwrap();
+        let (usb, _frames) = UsbSerialManager::question_test_connection("session-a");
+        usb.question_test_switch_agent("deepseek-harness");
+        let (tx, rx) = mpsc::channel();
+        pending_decisions().lock().unwrap().insert("switched".into(), Pending {
+            sender: tx, epoch: "test".into(), usb: usb.clone(), board: "test-board".into(),
+            generation: 1, presented: true, session: "session-a".into(),
+        });
+        usb.question_test_switch_session("session-b");
+        handle_device_decision(&json!({"requestId":"switched","decision":"allow"}));
+        assert_eq!(rx.recv_timeout(Duration::from_millis(50)).unwrap(), Terminal::Disconnected);
     }
     #[test]
     fn admission_has_hard_worker_bound_and_releases_permits() {

@@ -31,6 +31,8 @@ extern "C" {
 /* Idempotent. Returns false when no card is present or the FAT volume cannot
  * be mounted; a failed attempt is remembered so boot is not retried in a loop. */
 bool pet_p4_sd_init(void);
+/* Retry a previously failed mount without formatting or replacing files. */
+bool pet_p4_sd_retry(void);
 bool pet_p4_sd_mounted(void);
 /* Unmount, FAT32-format the card, and mount it again. Destructive: every
  * caller must gate the request behind an explicit confirmation. */

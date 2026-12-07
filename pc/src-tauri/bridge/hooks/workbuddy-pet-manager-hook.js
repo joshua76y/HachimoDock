@@ -3,6 +3,38 @@
 const { postStateToRunningServer } = require("./server-config");
 const { hookDisplay, readCompletionReceipt } = require("./workbuddy-display");
 const { createHash } = require("node:crypto");
+const path = require("node:path");
+const { spawn, execFileSync } = require("node:child_process");
+const { trace } = require("./workbuddy-relay-diagnostic");
+function findWorkbuddyOwnerPid(pid = process.ppid) {
+  if (process.platform !== "darwin") return null;
+  for (let i = 0; i < 5 && Number.isSafeInteger(pid) && pid > 1; i++) {
+    try {
+      const command = execFileSync("/bin/ps", ["-p", String(pid), "-o", "command="], { encoding: "utf8", timeout: 300 });
+      if (command.includes("/cli/bin/codebuddy")) return pid;
+      pid = Number(execFileSync("/bin/ps", ["-p", String(pid), "-o", "ppid="], { encoding: "utf8", timeout: 300 }).trim());
+    } catch { return null; }
+  }
+  return null;
+}
+function launchQuestionRelay(payload, options = {}) {
+  const record = options.spawn ? () => {} : trace;
+  const password = options.password ?? process.env.CODEBUDDY_GATEWAY_PASSWORD;
+  if (payload?.hook_event_name !== "Notification" || payload.message !== "needs your permission to use AskUserQuestion") return false;
+  if (typeof payload.session_id !== "string" || typeof payload.transcript_path !== "string" || !password) { record("relay_missing_context"); return false; }
+  const ownerPid = options.ownerPid ?? findWorkbuddyOwnerPid();
+  if (!Number.isSafeInteger(ownerPid) || ownerPid <= 1) { record("relay_owner_unavailable"); return false; }
+  try {
+    const child = (options.spawn || spawn)(options.executable || process.execPath, [path.join(__dirname, "workbuddy-live-question-worker.js")], {
+      detached: true, stdio: ["pipe", "ignore", "ignore"],
+      env: { ...process.env, CODEBUDDY_GATEWAY_PASSWORD: password, HACHIMI_WB_OWNER_PID: String(ownerPid) },
+    });
+    child.on?.("error", () => {}); child.stdin.on?.("error", () => {});
+    child.stdin.end(JSON.stringify({ hook_event_name: payload.hook_event_name, message: payload.message,
+      session_id: payload.session_id, transcript_path: payload.transcript_path }));
+    child.unref(); record("relay_worker_started"); return true;
+  } catch { record("relay_worker_failed"); return false; }
+}
 const STATES = {
   SessionStart: "idle", SessionEnd: "sleeping", UserPromptSubmit: "working",
   PreToolUse: "working", PostToolUse: "working", PostToolUseFailure: "error",
@@ -41,7 +73,7 @@ function main() {
     if (finished) return;
     finished = true;
     const body = stateForHook(payload);
-    const done = () => { process.stdout.write("{}\n"); process.exit(0); };
+    const done = () => { launchQuestionRelay(payload); process.stdout.write("{}\n"); process.exit(0); };
     if (body) postStateToRunningServer(JSON.stringify(body), { timeoutMs: 100 }, done);
     else done();
   };
@@ -59,4 +91,4 @@ function main() {
   });
 }
 if (require.main === module) main();
-module.exports = { stateForHook };
+module.exports = { stateForHook, launchQuestionRelay };

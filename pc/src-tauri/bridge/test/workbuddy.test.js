@@ -53,6 +53,11 @@ test("WorkBuddy hooks preserve user config, back up, update paths and are idempo
   assert.equal(config.unrelated.custom, true);
   assert.equal(config.hooks.Stop[0].hooks[0].command, "user-hook");
   for (const event of EVENTS) assert.ok(config.hooks[event].some(e => e.hooks.some(h => h.command.includes("workbuddy-pet-manager-hook.js"))));
+  const permissionHook = config.hooks.PermissionRequest.flatMap(e => e.hooks).find(h => h.command.includes("workbuddy-device-permission-hook.js"));
+  assert.equal(permissionHook.timeout, 100);
+  const questionEntry = config.hooks.PreToolUse.find(e => e.hooks.some(h => h.command.includes("workbuddy-device-question-hook.js")));
+  assert.equal(questionEntry.matcher, "^AskUserQuestion$");
+  assert.equal(questionEntry.hooks[0].timeout, 100);
   assert.equal(syncWorkBuddyHooks(f.options).updated, false);
   assert.equal(fs.readFileSync(f.settings, "utf8"), installed);
   syncWorkBuddyHooks({ ...f.options, nodeBin: "/new path/node" });

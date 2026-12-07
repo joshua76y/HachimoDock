@@ -96,6 +96,7 @@ static const char *TAG = "pet-p4";
 #define PET_P4_PROTOCOL_QUEUE_DEPTH 24
 #define PET_P4_MAIN_RENDER_INTERVAL_MS 50ULL
 #define PET_P4_MAIN_LOOP_DELAY_MS 1
+#define PET_P4_NES_RENDER_INTERVAL_MS 16ULL
 #define PET_P4_MAIN_RX_HEALTH_TIMEOUT_MS 1000ULL
 
 #ifndef PET_P4_STATE_EXTERNAL
@@ -2227,8 +2228,15 @@ void app_main(void) {
 #if PET_P4_GAP_PEAK_CONTEXT
     int64_t loop_miniapp_started_us = pet_p4_gap_clock_us();
 #endif
-    pet_p4_miniapp_process(now_ms,!strcmp(g_state.screen_page,"app")&&!pet_p4_conversation_active(&g_state));
-    pet_p4_miniapp_host_process(now_ms,!strcmp(g_state.screen_page,"app")&&!pet_p4_conversation_active(&g_state));
+    /* Hide a formerly visible component once, then park its background pump
+     * during the game. Resume on the first loop after leaving the NES page. */
+    static bool nes_background_paused;
+    bool nes_page = !strcmp(g_state.screen_page, "nes");
+    if (!nes_page || !nes_background_paused) {
+      pet_p4_miniapp_process(now_ms,!strcmp(g_state.screen_page,"app")&&!pet_p4_conversation_active(&g_state));
+      pet_p4_miniapp_host_process(now_ms,!strcmp(g_state.screen_page,"app")&&!pet_p4_conversation_active(&g_state));
+      nes_background_paused = nes_page;
+    }
 #if PET_P4_GAP_PEAK_CONTEXT
     uint32_t loop_miniapp_us = (uint32_t)(pet_p4_gap_clock_us() - loop_miniapp_started_us);
 #endif
@@ -2269,14 +2277,16 @@ void app_main(void) {
     pet_p4_audio_instrument_set(instrument_open&&!g_state.asset_transfer_active
       &&!pet_p4_ota_transfer_active()&&!pet_p4_audio_conversation_active(),
       instrument_effect,instrument_ambience);
-    pet_bubble_pixels_maintain(now_ms,
-      pet_p4_audio_active() || pet_p4_audio_playback_active() || pet_p4_audio_music_active()
-      || pet_p4_audio_conversation_active() || pet_p4_ota_active() || g_state.asset_transfer_active);
-    pet_bubble_need_t need;
-    if(pet_bubble_pixels_next_need(now_ms,&need)){
-      char notice[256];
-      int count=snprintf(notice,sizeof(notice),"{\"topic\":\"ui/text-pixels/need\",\"payload\":{\"boot\":\"%s\",\"client\":\"%s\",\"id\":\"%s\",\"style\":%u,\"page\":%u}}",need.boot,need.client,need.id,need.style,need.page);
-      if(count>0&&(size_t)count<sizeof(notice))transport_send_line(notice,(void*)need.route);
+    if (strcmp(g_state.screen_page, "nes") != 0) {
+      pet_bubble_pixels_maintain(now_ms,
+        pet_p4_audio_active() || pet_p4_audio_playback_active() || pet_p4_audio_music_active()
+        || pet_p4_audio_conversation_active() || pet_p4_ota_active() || g_state.asset_transfer_active);
+      pet_bubble_need_t need;
+      if(pet_bubble_pixels_next_need(now_ms,&need)){
+        char notice[256];
+        int count=snprintf(notice,sizeof(notice),"{\"topic\":\"ui/text-pixels/need\",\"payload\":{\"boot\":\"%s\",\"client\":\"%s\",\"id\":\"%s\",\"style\":%u,\"page\":%u}}",need.boot,need.client,need.id,need.style,need.page);
+        if(count>0&&(size_t)count<sizeof(notice))transport_send_line(notice,(void*)need.route);
+      }
     }
     /* p4-sfx-v1 cues: same preconditions as the instrument path, no AEC involvement. */
     pet_p4_miniapp_sfx_process(now_ms,!strcmp(g_state.screen_page,"app")&&!g_state.asset_transfer_active
@@ -2302,7 +2312,7 @@ void app_main(void) {
     firmware_transfer_active = pet_p4_ota_transfer_active();
     bool transfer_active = g_state.asset_transfer_active || firmware_transfer_active;
     pet_p4_renderer_set_asset_preparation_suspended(transfer_active || pet_p4_miniapp_storage_busy()
-      || pet_p4_appearance_active());
+      || pet_p4_appearance_active() || !strcmp(g_state.screen_page, "nes"));
     if (transfer_was_active && !transfer_active) {
       pet_p4_renderer_reset_playback();
     }
@@ -2340,8 +2350,10 @@ void app_main(void) {
       render_transfer_frame = true;
       last_transfer_render_ms = now_ms;
     } else if (lcd_err == ESP_OK && !transfer_active
-        && now_ms - last_render_ms >= ((!strcmp(g_state.screen_page,"app") && (pet_p4_miniapp_slicing_active() || pet_p4_miniapp_media_surface_animated())) || !strcmp(g_state.screen_page, "touch_test") || !strcmp(g_state.screen_page, "nes")
-          ? 33ULL : PET_P4_MAIN_RENDER_INTERVAL_MS)) {
+        && now_ms - last_render_ms >= (!strcmp(g_state.screen_page, "nes")
+          ? PET_P4_NES_RENDER_INTERVAL_MS
+          : ((!strcmp(g_state.screen_page,"app") && (pet_p4_miniapp_slicing_active() || pet_p4_miniapp_media_surface_animated())) || !strcmp(g_state.screen_page, "touch_test")
+            ? 33ULL : PET_P4_MAIN_RENDER_INTERVAL_MS))) {
       memcpy(g_render_state, &g_state, sizeof(*g_render_state));
       pet_p4_build_view_model(g_render_state, &render_view);
       render_view.component_loading = pet_p4_miniapp_activation_pending();

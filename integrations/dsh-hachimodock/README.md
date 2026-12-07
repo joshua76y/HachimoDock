@@ -84,6 +84,23 @@ Cancel/expiry/disconnect remove and wake waiters, including timeout sentinel
 starts a new lease without replaying approval/voice commands. Unknown decision
 POST outcomes are logged generically and never automatically resent.
 
+## Question relay
+
+The optional `question=1` relay negotiates structured questions separately from
+the existing approval relay. A supported request is bound to its exact session,
+relay owner, lease, epoch and one-shot request id; its answer must name every
+question exactly once and select only labels in the original request. Question
+events are sent only to the owning live subscriber, never stored for replay.
+Aborts, session removal and relay disconnect retire the pending question. A
+request that is unsupported before it is claimed delegates to the DSH answerer.
+The desktop advertises this capability only for a connected device declaring
+`p4-question-v1` and an explicitly followed DeepSeek session. The device shows
+one bounded text page at a time; navigation, selection and confirmation carry
+the original request/session and the exact page revision. Free-text-only
+requests remain with the original answerer. Automated protocol tests and a
+physical screen capture have passed; physical button and live DSH answer
+round-trip still require user-driven acceptance.
+
 ## Legacy plugin voice protocol and receipt semantics
 
 The following describes the retained explicit-ticket/InputActions compatibility

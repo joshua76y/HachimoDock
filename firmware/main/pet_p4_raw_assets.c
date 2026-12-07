@@ -944,6 +944,18 @@ bool pet_p4_raw_assets_open_tf(const char *pack_id, char *error, size_t error_si
   return true;
 }
 
+/* TF writes require internal DMA-capable staging, never a PSRAM pointer.
+ * Reserve it only during a transaction; fall back to smaller chunks safely. */
+static unsigned char *tf_dma_buffer_alloc(size_t *bytes) {
+  *bytes = PET_P4_TF_IO_CHUNK;
+  unsigned char *p = NULL;
+  while (*bytes >= 4096U && !p) {
+    p = heap_caps_malloc(*bytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
+    if (!p) *bytes /= 2U;
+  }
+  return p;
+}
+
 /* Copy a flash slot image onto the card so it can later be played without any
  * desktop transfer. Used by control/appearance-tf copy and by PC M2 later. */
 bool pet_p4_raw_assets_export_to_tf(int from_slot, const char *pack_id,
@@ -993,18 +1005,27 @@ bool pet_p4_raw_assets_export_to_tf(int from_slot, const char *pack_id,
   tf_path_for(pack_id, name, sizeof(name));
   snprintf(path, sizeof(path), "%s/%s", PET_P4_TF_APP_DIR, name);
 
+  /* This DMA staging buffer is only needed during the copy. Allocate it
+   * before opening the destination, and keep it in internal DMA-capable RAM. */
+  size_t chunk_bytes;
+  unsigned char *chunk = tf_dma_buffer_alloc(&chunk_bytes);
+  if (!chunk) {
+    set_error(error, error_size, "TF DMA buffer unavailable");
+    tf_record(false, "TF DMA buffer unavailable");
+    return false;
+  }
   FILE *file = fopen(path, "wb");
   if (!file) {
+    heap_caps_free(chunk);
     snprintf(error, error_size, "cannot create TF image errno=%d path=%s", errno, path);
     tf_record(false, "cannot create the TF image");
     return false;
   }
-  static unsigned char chunk[PET_P4_TF_IO_CHUNK];
   uint32_t done = 0;
   bool ok = true;
   while (done < data_end) {
     size_t want = data_end - done;
-    if (want > sizeof(chunk)) want = sizeof(chunk);
+    if (want > chunk_bytes) want = chunk_bytes;
     if (esp_partition_read(partition, done, chunk, want) != ESP_OK
         || fwrite(chunk, 1, want, file) != want) {
       ok = false;
@@ -1015,6 +1036,7 @@ bool pet_p4_raw_assets_export_to_tf(int from_slot, const char *pack_id,
     vTaskDelay(1);
   }
   if (fclose(file) != 0) ok = false;
+  heap_caps_free(chunk);
   if (!ok) {
     unlink(path);
     set_error(error, error_size, "TF write failed");
@@ -1112,6 +1134,15 @@ bool pet_p4_raw_assets_tf_write_commit(uint32_t bytes,
     set_error(error, error_size, "TF image checksum or size mismatch");
     return false;
   }
+  /* Reserve DMA before closing the active image or changing staging ownership.
+   * If memory is scarce the caller can retry or abort the intact transaction. */
+  size_t block_bytes;
+  unsigned char *block = tf_dma_buffer_alloc(&block_bytes);
+  if (!block) {
+    set_error(error, error_size, "TF DMA buffer unavailable");
+    tf_record(false, "TF DMA buffer unavailable");
+    return false;
+  }
   /* Take ownership before the one sequential card write so a failure frees
    * the buffer exactly once; abort() no longer sees an active staging. */
   g_tf_write_data = NULL;
@@ -1123,6 +1154,7 @@ bool pet_p4_raw_assets_tf_write_commit(uint32_t bytes,
   if (!file) {
     snprintf(error, error_size, "cannot create TF image errno=%d path=%s", errno, g_tf_write_tmp);
     tf_record(false, "cannot create the TF image");
+    heap_caps_free(block);
     free(data);
     return false;
   }
@@ -1132,12 +1164,11 @@ bool pet_p4_raw_assets_tf_write_commit(uint32_t bytes,
    * also serves the C6 WiFi co-processor (slot 1): yield between blocks so
    * the WiFi SDIO RX path is not starved — without this the hosted driver's
    * double-buffer allocation asserts (sdio_rx_get_buffer) and reboots. */
-  static unsigned char block[PET_P4_TF_IO_CHUNK];  /* internal RAM */
   uint32_t done = 0;
   bool ok = true;
   while (done < bytes) {
     size_t want = bytes - done;
-    if (want > PET_P4_TF_IO_CHUNK) want = PET_P4_TF_IO_CHUNK;
+    if (want > block_bytes) want = block_bytes;
     memcpy(block, data + done, want);
     if (fwrite(block, 1, want, file) != want) {
       ok = false;
@@ -1147,6 +1178,7 @@ bool pet_p4_raw_assets_tf_write_commit(uint32_t bytes,
     vTaskDelay(1);
   }
   if (fclose(file) != 0) ok = false;
+  heap_caps_free(block);
   free(data);
   if (!ok) {
     unlink(g_tf_write_tmp);

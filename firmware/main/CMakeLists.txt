@@ -371,3 +371,14 @@ if(NOT pet_restart_count EQUAL 1)
   message(FATAL_ERROR "P4 restart target must contain exactly one pinned source")
 endif()
 set_property(TARGET ${pet_restart_lib} PROPERTY SOURCES "${pet_restart_replaced}")
+
+# NES menus and resource lifecycle favour size; hot frame paths retain O2.
+set_source_files_properties("pet_p4_nes.c" PROPERTIES COMPILE_OPTIONS "-Os")
+# TF card management is I/O-bound; save OTA space without slowing game stepping.
+set_source_files_properties("pet_p4_sd.c" PROPERTIES COMPILE_OPTIONS "-Os")
+# Input dispatch is event-driven rather than per-pixel or per-sample work.
+set_source_files_properties("pet_p4_input.c" PROPERTIES COMPILE_OPTIONS "-Os")
+
+# Protocol dispatch is mostly bounded JSON/storage coordination rather than a
+# per-pixel or sample loop; use size optimization to preserve OTA headroom.
+set_source_files_properties("pet_p4_protocol.c" PROPERTIES COMPILE_OPTIONS "-Os")

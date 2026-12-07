@@ -4,6 +4,14 @@
 #include "pet_p4_slice_core.h"
 
 static void decoder_tests(void) {
+  pet_p4_touch_event_t tap = { .gesture = PET_P4_TOUCH_TAP, .ts_ms = 100 };
+  assert(pet_p4_touch_feedback_due(&tap, 100));
+  assert(pet_p4_touch_feedback_due(&tap, 250));
+  assert(!pet_p4_touch_feedback_due(&tap, 251));
+  assert(!pet_p4_touch_feedback_due(&tap, 99));
+  tap.gesture = PET_P4_TOUCH_LONG_PRESS; assert(!pet_p4_touch_feedback_due(&tap, 120));
+  tap.gesture = PET_P4_TOUCH_SWIPE_LEFT; assert(!pet_p4_touch_feedback_due(&tap, 120));
+  assert(!pet_p4_touch_feedback_due(NULL, 120));
   /* CST826 shares this report layout: DOWN (0), contact (2), UP (1).
    * A stale second slot must not become a second finger when count is one. */
   uint8_t cst[13] = {1, 0, 120, 0x11, 44, 0, 0, 0xff, 0xff, 0xff, 0xff};

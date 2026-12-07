@@ -1,6 +1,7 @@
 #include "pet_p4_touch.h"
 #include "pet_p4_conversation.h"
 #include "pet_p4_input.h"
+#include "pet_p4_audio.h"
 #include "pet_p4_approval_geometry.h"
 
 #include <stdatomic.h>
@@ -63,6 +64,10 @@ static bool g_app_stroke;
 static bool g_approval_stroke;
 static int g_approval_choice;
 static char g_approval_request[PET_P4_APPROVAL_REQUEST_ID_MAX];
+static bool g_question_stroke;
+static int g_question_choice;
+static uint64_t g_question_revision;
+static char g_question_request[64];
 
 void pet_p4_touch_health(pet_p4_touch_health_t *out) {
   if (!out) return;
@@ -516,6 +521,8 @@ void pet_p4_touch_process(
   touch_sample_t sample;
   if (!g_touch_queue) return;
   while (xQueueReceive(g_touch_queue, &sample, 0) == pdTRUE) {
+    if (sample.has_gesture && pet_p4_touch_feedback_due(&sample.gesture, monotonic_ms()))
+      (void)pet_p4_audio_touch_feedback();
     /* The modal owns the entire touch stroke, even over a running component.
      * Require a fresh down and up in the same button for the same request. */
     if ((state && state->approval_active) || g_approval_stroke) {
@@ -539,6 +546,30 @@ void pet_p4_touch_process(
       if (sample.has_pointer && (sample.pointer.kind == PET_P4_POINTER_UP
           || sample.pointer.kind == PET_P4_POINTER_CANCEL)) {
         g_approval_stroke = false; g_approval_choice = 0; g_approval_request[0] = '\0';
+      }
+      g_test_stroke = g_component_stroke = g_app_stroke = false;
+      continue;
+    }
+    if ((state && state->question_screen.active) || g_question_stroke) {
+      if (sample.has_pointer && sample.pointer.kind == PET_P4_POINTER_DOWN) {
+        g_question_stroke = state && state->question_screen.active;
+        g_question_choice = 0; g_question_revision = 0; g_question_request[0] = '\0';
+        if (g_question_stroke && monotonic_ms() - sample.pointer.ts_ms <= 150) {
+          g_question_choice = pet_question_button_hit(sample.pointer.x, sample.pointer.y);
+          g_question_revision = state->question_screen.revision;
+          snprintf(g_question_request, sizeof(g_question_request), "%s", state->question_screen.request_id);
+        }
+      }
+      if (sample.has_gesture && sample.gesture.gesture == PET_P4_TOUCH_TAP && g_question_stroke && g_question_choice &&
+          state && state->question_screen.active && g_question_revision == state->question_screen.revision &&
+          !strcmp(g_question_request, state->question_screen.request_id) &&
+          pet_question_button_hit(sample.gesture.x, sample.gesture.y) == g_question_choice &&
+          monotonic_ms() - sample.gesture.ts_ms <= 150) {
+        const char *action = pet_question_touch_action(&state->question_screen, g_question_choice);
+        if (action) (void)pet_p4_input_question_action(state, send_line, ctx, action);
+      }
+      if (sample.has_pointer && (sample.pointer.kind == PET_P4_POINTER_UP || sample.pointer.kind == PET_P4_POINTER_CANCEL)) {
+        g_question_stroke = false; g_question_choice = 0; g_question_revision = 0; g_question_request[0] = '\0';
       }
       g_test_stroke = g_component_stroke = g_app_stroke = false;
       continue;
