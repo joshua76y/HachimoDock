@@ -253,6 +253,10 @@ static void add_conversation_metadata(cJSON *payload) {
   cJSON_AddNumberToObject(payload, "dspFrames", dsp.frames);
   cJSON_AddNumberToObject(payload, "dspLastUs", dsp.last_us);
   cJSON_AddNumberToObject(payload, "dspMaxUs", dsp.max_us);
+  cJSON_AddNumberToObject(payload, "dspP95Us", dsp.p95_us);
+  cJSON_AddNumberToObject(payload, "dspP99Us", dsp.p99_us);
+  cJSON_AddNumberToObject(payload, "dspWindowSamples", dsp.window_samples);
+  cJSON_AddNumberToObject(payload, "dspOver20msFrames", dsp.over_20ms_frames);
   cJSON_AddNumberToObject(payload, "dspAecUs", dsp.aec_us);
   cJSON_AddNumberToObject(payload, "dspNsUs", dsp.ns_us);
   cJSON_AddNumberToObject(payload, "dspVadUs", dsp.vad_us);

@@ -1,4 +1,5 @@
 #include "pet_p4_audio_frontend.h"
+#include "pet_p4_latency_window.h"
 #include <stdatomic.h>
 #include <math.h>
 #include <string.h>
@@ -11,6 +12,14 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
 #include "freertos/task.h"
+
+#if defined(CONFIG_ESP32P4_REV_MIN_FULL) && CONFIG_ESP32P4_REV_MIN_FULL >= 300
+/* ESP-SR's P4 vector copy can fault on its initial 128-bit load of an
+ * AEC FFT buffer. Use the IDF libc copy for these buffers on revision 3. */
+void *__wrap_dl_esp32p4_sr_memcpy(void *dst, const void *src, size_t bytes) {
+  return memcpy(dst, src, bytes);
+}
+#endif
 
 /* DeskBot V2's microphone/reference topology and cancel boundaries, adapted to
  * ESP-IDF P4 codecs. Standalone ESP-SR DSP avoids unused neural/offline models
@@ -55,11 +64,15 @@ static unsigned measured_frames;
 static uint64_t processing_us, maximum_us;
 static uint64_t aec_us, ns_us, vad_us;
 static pet_p4_afe_metrics_t metrics;
+static pet_latency_window_t latency;
 pet_p4_afe_metrics_t pet_p4_afe_metrics(void) {
   portENTER_CRITICAL(&ref_lock);
   pet_p4_afe_metrics_t copy = metrics;
   copy.reference_samples = ref_count;
+  pet_latency_window_t snapshot = latency;
   portEXIT_CRITICAL(&ref_lock);
+  copy.window_samples = snapshot.count;
+  pet_latency_percentiles(&snapshot, &copy.p95_us, &copy.p99_us);
   return copy;
 }
 /* Opt-in bench calibration: no recorded audio leaves the device. */
@@ -165,6 +178,7 @@ bool pet_p4_afe_prepare(void) {
     processing_us = maximum_us = aec_us = ns_us = vad_us = 0;
     portENTER_CRITICAL(&ref_lock);
     memset(&metrics, 0, sizeof(metrics));
+    memset(&latency, 0, sizeof(latency));
     portEXIT_CRITICAL(&ref_lock);
     pet_p4_afe_reference_abort();
 #ifdef PET_P4_AUDIO_ALIGNMENT_DIAGNOSTICS
@@ -259,6 +273,8 @@ bool pet_p4_afe_feed(const int16_t *mic) {
   uint64_t elapsed = (uint64_t)esp_timer_get_time() - started;
   portENTER_CRITICAL(&ref_lock);
   ++metrics.frames;
+  pet_latency_record(&latency, elapsed);
+  if (elapsed > 20000 && metrics.over_20ms_frames != UINT32_MAX) ++metrics.over_20ms_frames;
   metrics.last_us = elapsed;
   if (elapsed > metrics.max_us) metrics.max_us = elapsed;
   metrics.aec_us = aec_us - aec_before;

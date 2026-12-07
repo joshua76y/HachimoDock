@@ -2837,7 +2837,7 @@ def test_realtime_speaker_uses_full_scale_and_reports_readback():
     init=function(audio,'pet_p4_audio_init')
     assert init.index('pet_audio_volume_boot_load()')<init.index('pet_audio_volume_attach(g_speaker, g_stream_lock, i2c_bus)')
     boot=function(volume,'pet_audio_volume_boot_load')
-    assert 'uint8_t stored = 100;' in boot and 'nvs_get_u8(handle, MASTER_KEY, &stored)' in boot
+    assert '#define MASTER_DEFAULT_VOLUME 80U' in volume and 'uint8_t stored;' in boot and 'nvs_get_u8(handle, MASTER_KEY, &stored)' in boot
     assert 'boot_volume = durable_volume = stored;' in boot and 'stored <= 100' in boot
     attach=function(volume,'pet_audio_volume_attach')
     assert attach.index('apply(boot_volume)')<attach.index('atomic_store_explicit(&ready,true,memory_order_release)')
