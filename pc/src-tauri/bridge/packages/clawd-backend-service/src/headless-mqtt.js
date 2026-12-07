@@ -9,6 +9,7 @@
  */
 
 const crypto = require("crypto");
+const { execFile } = require("node:child_process");
 const fs = require("fs");
 const http = require("http");
 const os = require("os");
@@ -1727,6 +1728,44 @@ function publishClawdState(config, payload) {
   config.publisher.publishSource(enriched);
 }
 
+function workBuddyInWindowsSession(output, ownPid = process.pid) {
+  const rows = output.split(/\r?\n/).map(line => (
+    /^"([^"]+)","(\d+)","[^"]*","(\d+)"/.exec(line.trim())
+  )).filter(Boolean);
+  const ownProcess = rows.find(row => Number(row[2]) === ownPid);
+  if (!ownProcess) return null;
+  return rows.some(row => row[3] === ownProcess[3] && row[1].toLowerCase() === "workbuddy.exe");
+}
+
+function reconcileWorkBuddyDesktopExit(config, running, checkedAt) {
+  if (running !== false) return;
+  for (const session of config.metricsTracker.sessionStatuses("workbuddy")) {
+    if (session.sessionClosed || session.updatedAt >= checkedAt) continue;
+    publishClawdState(config, {
+      agent_id: "workbuddy", event: "DesktopExited", state: "sleeping", session_id: session.id,
+    });
+  }
+}
+
+function startWorkBuddyWindowsExitMonitor(config) {
+  const tasklist = path.win32.join(process.env.SystemRoot || "C:\\Windows", "System32", "tasklist.exe");
+  let pending = false;
+  let stopped = false;
+  const timer = setInterval(() => {
+    if (pending || !config.metricsTracker.sessionStatuses("workbuddy").some(session => !session.sessionClosed)) return;
+    pending = true;
+    const checkedAt = Date.now();
+    execFile(tasklist, ["/FO", "CSV", "/NH"], {
+      windowsHide: true, timeout: 2000, maxBuffer: 4 * 1024 * 1024,
+    }, (error, output) => {
+      pending = false;
+      if (!stopped && !error) reconcileWorkBuddyDesktopExit(config, workBuddyInWindowsSession(output), checkedAt);
+    });
+  }, 4000);
+  timer.unref();
+  return () => { stopped = true; clearInterval(timer); };
+}
+
 function buildWorkBuddyHookDisplay(payload, status, event) {
   const { displayText } = require("../../../hooks/workbuddy-display");
   const content = displayText(payload?.display_content) || {
@@ -2307,6 +2346,9 @@ async function main() {
     localStateDir: config.localPublisher.localStateDir,
   });
   publisher.start();
+  const stopWorkBuddyExitMonitor = process.platform === "win32"
+    ? startWorkBuddyWindowsExitMonitor({ publisher, metricsTracker })
+    : () => {};
 
   const server = new HookHttpServer({
     port: config.http.port,
@@ -2490,6 +2532,7 @@ async function main() {
     shuttingDown = true;
     log("info", "shutdown requested", { signal });
     parentWatchdog.stop();
+    stopWorkBuddyExitMonitor();
     queuedHardwareInputs.stop();
     if (agentBus) {
       Promise.resolve(agentBus.stop()).catch(() => {});
@@ -2531,6 +2574,8 @@ if (require.main === module) {
 }
 
 module.exports = {
+  workBuddyInWindowsSession,
+  reconcileWorkBuddyDesktopExit,
   LocalStatePublisher,
   writeSnapshotAtomicSync,
   HookHttpServer,
