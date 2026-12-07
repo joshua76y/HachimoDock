@@ -98,6 +98,7 @@ mod inbound_owner;
 #[cfg(test)]
 mod lifecycle_safety_tests;
 mod widget_transaction;
+pub(crate) mod center_thumb;
 pub(crate) mod catalog;
 pub(crate) mod program_autostart_host;
 #[cfg(test)]
@@ -2849,6 +2850,10 @@ impl UsbSerialManager {
                     let board=status_snapshot.try_lock().ok().map(|s|s.board_device_id.clone()).unwrap_or_default();
                     crate::program_autostart::native::preempt_rx(&board,connection_id);
                 }
+                if msg.topic == "wasm/uv_request" {
+                    crate::wasm_uv::requested(connection_id);
+                    continue;
+                }
                 resolve_widget_ack(&widget_ack_waiters, &msg.topic, &msg.payload);
                 resolve_firmware_ack(&firmware_ack_waiters, &msg.topic, &msg.payload);
                 resolve_firmware_status(&firmware_status_waiters, &msg.topic, &msg.payload);
@@ -3504,6 +3509,9 @@ impl UsbSerialManager {
         if topic == "system/heartbeat" && conn.capabilities["widgetLocalTools"] == "p4-local-tools-v1" && payload.is_object() {
             let now=chrono::Local::now();
             payload["clock"]=serde_json::json!({"unixSeconds":now.timestamp(),"utcOffsetMinutes":now.offset().local_minus_utc()/60});
+            if conn.capabilities["widgetWasm"] == "hachi-wasm-v1" {
+                payload["wasmUv"] = crate::wasm_uv::heartbeat(conn.connection_id, now.timestamp());
+            }
         }
         let msg = serde_json::json!({
             "topic": topic,
@@ -5780,6 +5788,28 @@ impl UsbSerialManager {
             Ok(())
         }
         walk(widget_dir, widget_dir, &mut entries)?;
+        if let Some((_, bytes)) = entries.iter().find(|(path, _)| path == "runtime/app.wasm") {
+            if install_status.capabilities["widgetWasm"] != "hachi-wasm-v1" {
+                return Err("这台设备需要先升级支持 .hachiapp / PetUI WASM 的固件".into());
+            }
+            let validation = crate::clawpkg::validate_clawpkg_at_path(widget_dir)?;
+            if !validation.ok {
+                return Err(validation.errors.join("；"));
+            }
+            widget_transaction::check_wasm_device_budget(bytes, &install_status.capabilities)?;
+            let manifest = entries
+                .iter()
+                .find(|(path, _)| path == "runtime/widget.json")
+                .ok_or("WASM 组件缺少运行清单")?;
+            let manifest: serde_json::Value =
+                serde_json::from_slice(&manifest.1).map_err(|e| e.to_string())?;
+            use sha2::{Digest, Sha256};
+            if manifest["hachiWasm"].as_str()
+                != Some(format!("{:x}", Sha256::digest(bytes)).as_str())
+            {
+                return Err("准备发送的 WASM 与清单不匹配，请重新导入组件".into());
+            }
+        }
 
         // The package keeps author-friendly PNG sheets for validation and the
         // desktop preview. P4 receives compact RGB565+alpha runtime files
@@ -5791,6 +5821,19 @@ impl UsbSerialManager {
             .map(|(_, bytes)| bytes.as_slice())
             .ok_or_else(|| "component package is missing runtime/widget.json".to_string())?;
         let widget_definition: serde_json::Value = serde_json::from_slice(widget_source).map_err(|e| e.to_string())?;
+        let wasm_bytes = entries
+            .iter()
+            .find(|(path, _)| path == "runtime/app.wasm")
+            .map(|(_, bytes)| bytes.as_slice());
+        crate::clawpkg::validate_component_services(&widget_definition, wasm_bytes)?;
+        crate::clawpkg::validate_wasm_render_declarations(&widget_definition, wasm_bytes)?;
+        crate::clawpkg::ComponentSyncRequirements::from_runtime(&widget_definition)
+            .check_usb(&install_status.capabilities)?;
+        if widget_definition["hachiCanvas"] == crate::clawpkg::HACHI_NATIVE_CANVAS
+            && install_status.capabilities["widgetWasmCanvas"] != crate::clawpkg::HACHI_NATIVE_CANVAS
+        {
+            return Err("该组件需要支持 WASM 640×480 原生画布的固件".into());
+        }
         // Optional advertised features/hardware do not prohibit installation.
         // Keep executable/package/resource validation; firmware remains the
         // authority for parsing/accepting the actual uploaded component.
@@ -5805,6 +5848,20 @@ impl UsbSerialManager {
         }
         let compiled_sprites = prepare_p4_widget_sprite_files(widget_dir, widget_source)?;
         let compiled_media=crate::component_capability_ext::prepare_p4_widget_media_files(widget_dir,&widget_definition)?;
+        if widget_definition["hachiAudio"] == crate::wasm_audio::PROFILE {
+            use sha2::{Digest, Sha256};
+            let (path, bank) = entries
+                .iter_mut()
+                .find(|(path, _)| path == crate::wasm_audio::ASSET)
+                .ok_or("组件缺少离线语音资源")?;
+            crate::wasm_audio::validate(bank)?;
+            if widget_definition["hachiAudioSha256"].as_str()
+                != Some(format!("{:x}", Sha256::digest(bank.as_slice())).as_str())
+            {
+                return Err("准备发送的语音资源与清单不匹配，请重新导入组件".into());
+            }
+            *path = crate::wasm_audio::DEVICE_PATH.to_owned();
+        }
         entries.retain(|(relative_path, _)| !relative_path.starts_with("assets/"));
         entries.extend(compiled_sprites);
         entries.extend(compiled_media);
@@ -5864,10 +5921,23 @@ impl UsbSerialManager {
 
         // 3) begin - register ack waiter BEFORE sending so we don't miss
         //    a very-fast reply on a healthy board (~50ms).
-        // The same connection snapshot that binds every send negotiates this
-        // optimization. Old peers retain their exact legacy begin envelope;
-        // repairs always take the original physical repair transaction.
-        let begin_payload=widget_transaction::build_widget_begin_payload(&transfer_id,widget_id,repair_resources,&install_status.capabilities);
+        // Use p4-widget-files-v2 when negotiated (required for WASM speech & chunked files).
+        let use_files_v2 = !repair_resources
+            && widget_transaction::supports_sorted_widget_transfer(&install_status.capabilities, &entries);
+        let mut v2_digest = String::new();
+        let mut begin_payload = widget_transaction::build_widget_begin_payload(
+            &transfer_id, widget_id, repair_resources, &install_status.capabilities,
+        );
+        if use_files_v2 {
+            entries.retain(|(_, bytes)| !bytes.is_empty());
+            entries.sort_by(|a, b| a.0.cmp(&b.0));
+            let (digest, total_bytes) = widget_transaction::widget_package_digest(&entries)?;
+            begin_payload["transferProtocol"] = widget_transaction::WIDGET_FILE_TRANSFER.into();
+            begin_payload["packageSha256"] = digest.clone().into();
+            begin_payload["fileCount"] = entries.len().into();
+            begin_payload["totalBytes"] = total_bytes.into();
+            v2_digest = digest;
+        }
         let begin_rx = self.register_widget_ack_waiter(&transfer_id, "begin", None, None)?;
         let begin_started = std::time::Instant::now();
         record_phase("phase_started", "begin", begin_started,
@@ -5908,12 +5978,20 @@ impl UsbSerialManager {
         let b64 = base64::engine::general_purpose::STANDARD;
         let total = entries.len() as u32;
         let mut sent_bytes: u64 = 0;
+        let mut v2_sequence: usize = 0;
         for (i, (rel, bytes)) in entries.iter().enumerate() {
             if bytes.is_empty() {
                 continue;
             }
-            for (chunk_index,bytes) in bytes.chunks(if rel.starts_with("runtime/images/"){4096}else{bytes.len()}).enumerate(){
-            let chunk_index=chunk_index as u32;
+            let chunk_size = if use_files_v2 {
+                widget_transaction::WIDGET_FILE_CHUNK_BYTES
+            } else {
+                widget_transaction::legacy_chunk_bytes(rel, bytes.len())
+            };
+            let file_len = bytes.len();
+            for (chunk_index, bytes) in bytes.chunks(chunk_size).enumerate() {
+            let chunk_index_usize = chunk_index;
+            let chunk_index = chunk_index as u32;
             let encoded = b64.encode(bytes);
             let checksum = asset_checksum_hex(bytes);
             {
@@ -5928,7 +6006,15 @@ impl UsbSerialManager {
                     "timeoutMs": WIDGET_CHUNK_ACK_TIMEOUT.as_millis(),
                 });
                 record_phase("phase_started", "chunk", chunk_started, chunk_metadata(None));
-                if let Err(error) = send_bound("widget/chunk",&build_widget_chunk_payload(&transfer_id,rel,&encoded,chunk_index,bytes.len(),&checksum)) {
+                let mut chunk_payload = build_widget_chunk_payload(&transfer_id, rel, &encoded, chunk_index, bytes.len(), &checksum);
+                if use_files_v2 {
+                    chunk_payload["fileIndex"] = i.into();
+                    chunk_payload["fileBytes"] = file_len.into();
+                    chunk_payload["offset"] = (chunk_index_usize * chunk_size).into();
+                    chunk_payload["sequence"] = v2_sequence.into();
+                    v2_sequence += 1;
+                }
+                if let Err(error) = send_bound("widget/chunk", &chunk_payload) {
                     record_phase("phase_send_failed", "chunk", chunk_started, chunk_metadata(None));
                     #[cfg(test)] installer_acceptance::outcome(&transfer_id,rel,chunk_index,"send_failed_unknown");
                     self.remove_widget_ack_waiter(&transfer_id, "chunk", Some(rel), Some(chunk_index));
@@ -5977,7 +6063,11 @@ impl UsbSerialManager {
         record_phase("phase_started", "commit", commit_started,
             serde_json::json!({"timeoutMs": WIDGET_COMMIT_ACK_TIMEOUT.as_millis(),
                 "files": total, "encodedBytes": sent_bytes}));
-        if let Err(error)=send_bound("widget/commit",&serde_json::json!({"transferId":transfer_id,"widgetId":widget_id})){
+        let mut commit_payload = serde_json::json!({"transferId": transfer_id, "widgetId": widget_id});
+        if use_files_v2 {
+            commit_payload["packageSha256"] = v2_digest.into();
+        }
+        if let Err(error) = send_bound("widget/commit", &commit_payload) {
             record_phase("phase_send_failed", "commit", commit_started, serde_json::json!({}));
             self.remove_widget_ack_waiter(&transfer_id,"commit",None,None);return Err(error);
         }

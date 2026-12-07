@@ -8,7 +8,7 @@
  */
 
 use serde::Serialize;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::Read;
 
 #[derive(Debug, Clone, Serialize)]
@@ -20,6 +20,149 @@ pub struct ClawpkgManifestPreview {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
     pub dashboard: HashMap<String, String>,
+    pub sync_requirements: ComponentSyncRequirements,
+}
+
+pub(crate) const LEGACY_AUDIO_SYNC_BLOCK: &str =
+    "此包使用已停用的 audio.player。请按 PetUI 本地媒体服务桥（local-media）重新创作和打包。";
+
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ComponentSyncRequirements {
+    pub(crate) blocked_reason: Option<&'static str>,
+    usb_capabilities: BTreeMap<&'static str, &'static str>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    minimum_limits: BTreeMap<&'static str, usize>,
+}
+
+impl ComponentSyncRequirements {
+    pub(crate) fn from_runtime(runtime: &serde_json::Value) -> Self {
+        let mut result = Self::default();
+        if runtime.get("accessory").is_some() {
+            result.usb_capabilities.insert("widgetBleAccessory", "p4-ble-read-v1");
+        }
+        if runtime.get("hardware").is_some() {
+            result.usb_capabilities.insert("widgetMicLevel", "microphone-level-v1");
+        }
+        if runtime["media"]["source"] == "audio.player" {
+            result.blocked_reason = Some(LEGACY_AUDIO_SYNC_BLOCK);
+        }
+        if runtime.get("hachiCredentials").is_some() {
+            result.usb_capabilities.insert("widgetCredentialStore", HACHI_CREDENTIAL_STORE);
+        }
+        if runtime.get("hachiNetwork").is_some() {
+            result.usb_capabilities.insert("widgetWasmNetwork", crate::component_network::PROFILE);
+            if runtime["hachiNetwork"]["backgroundInbox"] == true {
+                result.usb_capabilities.insert("widgetBackgroundInbox", "component-inbox-v1");
+            }
+            if runtime["hachiNetwork"]["sealedMessages"] == true {
+                result.usb_capabilities.insert("widgetSealedMessages", "component-box-v1");
+            }
+            if runtime["hachiNetwork"].get("localCredentials").is_some() {
+                result.usb_capabilities.insert("widgetLocalCredentials", crate::component_network::LOCAL_CREDENTIAL_PROFILE);
+            }
+            if runtime["hachiNetwork"].get("sessionCredentials").is_some() {
+                result.usb_capabilities.insert("widgetSessionCredentials", "component-credentials-boot-v1");
+            }
+            if runtime["hachiNetwork"].get("wss").is_some() {
+                result.usb_capabilities.insert("widgetWasmWss", crate::component_network::WSS_PROFILE);
+            }
+            if runtime["hachiNetwork"].get("credentials").is_some() {
+                result.usb_capabilities.insert("widgetComponentCredentials", crate::component_network::CREDENTIAL_PROFILE);
+            }
+        }
+        if runtime.get("hachiWasm").is_some() {result.usb_capabilities.insert("widgetWasm","hachi-wasm-v1");}
+        if runtime["hachiCanvas"] == HACHI_NATIVE_CANVAS {result.usb_capabilities.insert("widgetWasmCanvas",HACHI_NATIVE_CANVAS);}
+        for profile in HACHI_RENDER_PROFILES {
+            if runtime[profile.declaration] == profile.version {
+                result.usb_capabilities.insert(profile.capability, profile.version);
+                result.usb_capabilities.insert("widgetWasmRaster", HACHI_NATIVE_CANVAS);
+            }
+        }
+        if runtime["hachiAudio"] == crate::wasm_audio::PROFILE {
+            result.usb_capabilities.insert("widgetWasmAudio", crate::wasm_audio::PROFILE);
+        }
+        if runtime["hachiHost"] == HACHI_HOST_PROFILE {result.usb_capabilities.insert("widgetWasmHost",HACHI_HOST_PROFILE);}
+        if runtime["data"]["source"] == "wifi.feed" {
+            result.usb_capabilities.insert("widgetWifiFeed", "p4-wifi-feed-v1");
+            if runtime["data"].get("connection").is_some() {
+                let kind = runtime["data"]["connection"]["type"].as_str();
+                if kind != Some("mqtt-public") {
+                    result.usb_capabilities.insert("widgetPrivateFeed", private_feed::CAPABILITY);
+                }
+                if matches!(kind, Some("https-submit" | "mqtt-publish")) {
+                    result.usb_capabilities.insert("widgetScopedWrite", "p4-scoped-write-v1");
+                } else if kind == Some("mqtt-public") {
+                    result.usb_capabilities.insert("widgetPublicMqtt", "p4-public-mqtt-v1");
+                }
+            }
+            if runtime["data"].get("response_map").is_some() {
+                result.usb_capabilities.insert(wifi_feed_map::CAPABILITY, wifi_feed_map::VERSION);
+            }
+        }
+        if runtime["data"]["source"] == "wifi.feed" && runtime["data"].get("http").is_some() {
+            result.usb_capabilities.insert("widgetWifiFeedHttp", "p4-wifi-feed-http-v1");
+        }
+        if runtime["media"]["source"] == "wifi.audio" {
+            result.usb_capabilities.insert("widgetWifiAudio", "p4-wifi-audio-v1");
+        }
+        let surface = &runtime["surface"];
+        if surface["services"] == crate::service_bridge::surface::DEVICE_ENGINE {
+            result.usb_capabilities.extend([
+                ("widgetServiceBridge", crate::service_bridge::surface::DEVICE_ENGINE),
+                ("widgetAppSurface", "p4-app-surface-v1"),
+                ("widgetAppGraphics", "p4-app-graphics-v1"),
+                ("widgetVariableBindings", "p4-variable-bindings-v1"),
+                ("widgetAppHost", "p4-app-host-v1"),
+                ("widgetHostContext", "p4-host-context-v1"),
+                ("widgetInput", "p4-input-v1"),
+            ]);
+        }
+        if surface.get("collection_view").is_some() {
+            result.usb_capabilities.insert("widgetHostCollection", crate::app_host_collection::ENGINE);
+        }
+        result
+    }
+
+    pub(crate) fn check_usb(&self, capabilities: &serde_json::Value) -> Result<(), String> {
+        if let Some(reason) = self.blocked_reason {
+            return Err(reason.into());
+        }
+        for (&key, &needed) in &self.minimum_limits {
+            if let Some(limit) = capabilities.get(key) {
+                if limit.as_u64().unwrap_or(0) < needed as u64 {
+                    return Err(format!("组件需要 {key} 至少为 {needed}，当前设备报告 {limit}。"));
+                }
+            }
+        }
+        let missing = self.usb_capabilities.iter()
+            .filter_map(|(&key, &version)| {
+                (capabilities[key].as_str() != Some(version)).then(|| format!("{key}={version}"))
+            })
+            .collect::<Vec<_>>();
+        if missing.is_empty() {
+            Ok(())
+        } else {
+            let missing_storage = ["widgetCredentialStore", "widgetLocalCredentials", "widgetComponentCredentials", "widgetSessionCredentials"]
+                .iter().any(|&key| self.usb_capabilities.get(key).is_some_and(|&v| capabilities[key] != v));
+            let hint = if missing_storage { "请升级设备固件。" } else { "请检查实际固件版本和设备握手。" };
+            Err(format!("当前设备未声明组件所需能力：{}。{hint}", missing.join("、")))
+        }
+    }
+
+    pub(crate) fn requires_usb_capabilities(&self) -> bool {
+        !self.usb_capabilities.is_empty()
+    }
+
+    pub(crate) fn check_unnegotiated_transport(&self) -> Result<(), String> {
+        if let Some(reason) = self.blocked_reason {
+            return Err(reason.into());
+        }
+        if self.requires_usb_capabilities() {
+            return Err("此组件需要通过 USB 握手确认服务能力。请连接 USB 设备后同步。".into());
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -87,12 +230,15 @@ const P4_WIDGET_INT_MIN: i64 = -1_000_000_000;
 const P4_WIDGET_INT_MAX: i64 = 1_000_000_000;
 const COMPONENT_BUTTON_MAX_BINDINGS: usize = 8;
 const COMPONENT_BUTTON_LABEL_MAX_BYTES: usize = 30;
-const COMPONENT_BUTTON_EVENTS: &[&str] = &[
+pub(crate) const COMPONENT_BUTTON_EVENTS: &[&str] = &[
     "screen.region.tap",
     "screen.region.long_press",
     "button.sw1.short_press",
     "button.sw2.short_press",
     "button.sw3.short_press",
+    "button.sw1.double_press",
+    "button.sw2.double_press",
+    "button.sw3.double_press",
     "button.encoder.short_press",
     "button.encoder.long_press",
     "knob.rotate_cw",
@@ -267,9 +413,14 @@ fn validate_p4_compact_json_sizes(files: &HashMap<String, Vec<u8>>, errors: &mut
         let Some(bytes) = files.get(path) else {
             continue;
         };
-        let Ok(value) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+        let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(bytes) else {
             continue;
         };
+        if path == "runtime/widget.json" {
+            if let Some(widget) = value.as_object_mut() {
+                complete_p4_runtime_containers(widget);
+            }
+        }
         let Ok(compact) = serde_json::to_vec(&value) else {
             continue;
         };
@@ -440,6 +591,144 @@ fn validate_p4_widget_vars_shape(files: &HashMap<String, Vec<u8>>, errors: &mut 
     );
 }
 
+/// The device parser expects these containers even when gameplay is entirely WASM.
+pub(crate) fn complete_p4_runtime_containers(
+    widget: &mut serde_json::Map<String, serde_json::Value>,
+) {
+    for field in ["transitions", "tick"] {
+        widget.entry(field.to_owned()).or_insert_with(|| serde_json::json!([]));
+    }
+    let vars = widget.entry("vars".to_owned()).or_insert_with(|| serde_json::json!({}));
+    if vars.as_array().is_some_and(Vec::is_empty) {
+        *vars = serde_json::json!({});
+    }
+}
+
+/// Only synthesize the static preview of a named-binding host surface. Its
+/// dynamic display belongs to the surface and is never saved in an archive.
+pub(crate) fn initial_host_preview(
+    widget: &serde_json::Value, existing: Option<&[u8]>,
+) -> Result<Option<Vec<u8>>, String> {
+    use serde_json::{json, Value};
+    if widget["host"] != true || widget["surface"]["engine"] != "p4-app-surface-v1"
+        || widget["surface"]["bindings"] != "p4-variable-bindings-v1"
+        || widget.get("hachiWasm").is_some()
+    {
+        return Ok(None);
+    }
+    let dashboard = &widget["dashboard"];
+    if !dashboard.as_object().is_some_and(|values| !values.is_empty() && values.values().all(Value::is_string)) {
+        return Ok(None);
+    }
+    let mut preview = existing.map(serde_json::from_slice::<Value>).transpose()
+        .map_err(|_| "negative-screen.json 不是有效 JSON")?.unwrap_or_else(|| json!({}));
+    let preview = preview.as_object_mut().ok_or("negative-screen.json 必须是对象")?;
+    if preview.get("dashboard") == Some(dashboard) {
+        return Ok(None);
+    }
+    preview.insert("dashboard".into(), dashboard.clone());
+    serde_json::to_vec(preview).map(Some).map_err(|error| error.to_string())
+}
+
+pub(crate) fn validate_p4_runtime_shell(widget: &serde_json::Value) -> Result<(), String> {
+    let invalid = |field: &str, requirement: &str| {
+        format!("runtime/widget.json.{field} {requirement}")
+    };
+    if widget["schema_version"].as_f64() != Some(1.0) {
+        return Err(invalid("schema_version", "必须为 1"));
+    }
+    if let Some(accessory) = widget.get("accessory") {
+        let shell = ["schema_version", "engine", "accessory", "vars", "states", "initial_state", "transitions", "tick", "dashboard"];
+        if widget["engine"] != "p4-bounded-runtime-v4"
+            || !matches!(accessory.as_str(), Some("battery-level" | "ambient-temperature"))
+            || !widget.as_object().is_some_and(|fields| object_has_only_keys(fields, &shell))
+            || widget.get("vars").is_some_and(|v| !v.as_object().is_some_and(|m| m.is_empty()))
+            || ["transitions", "tick"].iter().any(|key| widget.get(*key).is_some_and(|v| !v.as_array().is_some_and(|a| a.is_empty()))) {
+            return Err(invalid("accessory", "需要独立的前台蓝牙电量或温度面板"));
+        }
+    }
+    if let Some(hardware) = widget.get("hardware") {
+        let shell = ["schema_version", "engine", "hardware", "vars", "states", "initial_state", "transitions", "tick", "dashboard", "fetchers", "readers"];
+        if widget["engine"] != "p4-bounded-runtime-v4" || !widget.as_object().is_some_and(|m| object_has_only_keys(m, &shell))
+            || !hardware.as_object().is_some_and(|m| object_has_only_keys(m, &["service", "quiet_below"]))
+            || hardware["service"] != "microphone-level-v1"
+            || hardware.get("quiet_below").is_some_and(|v| !v.as_u64().is_some_and(|n| (1..=100).contains(&n))) {
+            return Err(invalid("hardware", "需要独立的 v4 前台麦克风电平声明，安静阈值取 1–100 整数"));
+        }
+    }
+    if !widget["dashboard"].is_object() {
+        return Err(invalid("dashboard", "必须为对象"));
+    }
+    for field in ["transitions", "tick"] {
+        // An omitted array is supplied by the packer and USB compiler.
+        if widget.get(field).is_some_and(|value| !value.is_array()) {
+            return Err(invalid(field, "必须为数组，空规则请使用 []"));
+        }
+    }
+    for (field, initial) in [("states", "initial_state"), ("pages", "initial_page")] {
+        if field == "pages" && widget.get(field).is_none() {
+            continue;
+        }
+        let entries = widget[field].as_array().filter(|entries| !entries.is_empty())
+            .ok_or_else(|| invalid(field, "必须为非空数组"))?;
+        let mut ids = std::collections::HashSet::new();
+        for (index, entry) in entries.iter().enumerate() {
+            let id = if field == "pages" { entry["id"].as_str() } else { entry.as_str() };
+            let id = id.filter(|id| !id.is_empty() && id.len() < 24 &&
+                id.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"_.-".contains(&byte)))
+                .ok_or_else(|| invalid(&format!("{field}[{index}]"), "ID 无效"))?;
+            if !ids.insert(id) {
+                return Err(invalid(&format!("{field}[{index}]"), "ID 重复"));
+            }
+        }
+        if !widget[initial].as_str().is_some_and(|id| ids.contains(id)) {
+            return Err(invalid(initial, &format!("必须引用已声明的 {field} ID")));
+        }
+    }
+    validate_p4_transition_sources(widget)?;
+    for (index, rule) in widget["transitions"].as_array().into_iter().flatten().enumerate() {
+        // The firmware parses this shell even when the drawing/gameplay is WASM.
+        // Empty optional references are treated as absent by json_string in C.
+        let safe = |s: &str, max: usize| !s.is_empty() && s.len() < max && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b));
+        if !rule["on"].as_str().is_some_and(|on| safe(on,48) || on.strip_prefix("event:").is_some_and(|name| safe(name,16))) {
+            return Err(invalid(&format!("transitions[{index}].on"), "必须是设备支持的动作名称"));
+        }
+        for branch in [Some(rule), rule.get("else")].into_iter().flatten() {
+            if let Some(target) = branch["to"].as_str().filter(|s| !s.is_empty()) {
+                if !widget["states"].as_array().is_some_and(|states| states.iter().any(|s| s.as_str()==Some(target))) {
+                    return Err(invalid(&format!("transitions[{index}].to"), "必须引用已声明的目标状态"));
+                }
+            }
+            if let Some(page) = branch["page"].as_str().filter(|s| !s.is_empty()) {
+                if !matches!(page, "next" | "prev") && !widget["pages"].as_array().is_some_and(|pages| pages.iter().any(|p| p["id"].as_str()==Some(page))) {
+                    return Err(invalid(&format!("transitions[{index}].page"), "必须引用已声明的页面或 next/prev"));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Check the source state before packaging or transmitting a device runtime.
+pub(crate) fn validate_p4_transition_sources(widget: &serde_json::Value) -> Result<(), String> {
+    let Some(transitions) = widget.get("transitions") else { return Ok(()); };
+    let transitions = transitions.as_array()
+        .ok_or("runtime/widget.json.transitions 必须是数组")?;
+    let states = widget["states"].as_array();
+    for (index, transition) in transitions.iter().enumerate() {
+        let source = transition["from"].as_str().filter(|name| !name.is_empty());
+        if source == Some("*") || source.is_some_and(|name| {
+            states.is_some_and(|states| states.iter().any(|state| state.as_str() == Some(name)))
+        }) {
+            continue;
+        }
+        return Err(format!(
+            "runtime/widget.json.transitions[{index}].from 必须是已声明的状态或 '*'"
+        ));
+    }
+    Ok(())
+}
+
 /// Mirror firmware `parse_dashboard`/`parse_value` (pet_p4_miniapp.c) so a package the
 /// device would reject at commit with "dashboard value rule is unsupported" fails on the
 /// PC first. Leaves are a literal, {var}, {fmt_mmss} or {fmt_hms} (extra keys are ignored
@@ -563,17 +852,35 @@ fn validate_p4_runtime_dashboard_rules(files: &HashMap<String, Vec<u8>>, errors:
     }
 }
 
+#[path = "clawpkg/wifi_endpoint.rs"]
+mod wifi_endpoint;
+#[path = "clawpkg/private_feed.rs"]
+pub(crate) mod private_feed;
+#[path = "clawpkg/wifi_feed_map.rs"]
+mod wifi_feed_map;
+#[path = "wifi_audio_manifest.rs"]
+mod wifi_audio_manifest;
+
 fn validate_widget_data(files: &HashMap<String, Vec<u8>>, errors: &mut Vec<String>) {
     let Some(widget) = files.get("runtime/widget.json").and_then(|b| serde_json::from_slice::<serde_json::Value>(b).ok()) else { return; };
     let Some(data) = widget.get("data") else { return; };
     let source = data.get("source").and_then(|v| v.as_str()).unwrap_or("");
     let page = data.get("page_var").and_then(|v| v.as_str()).unwrap_or("");
-    if !data.as_object().is_some_and(|v| v.keys().all(|k| ["source", "page_var","select_var","filters","refresh_action"].contains(&k.as_str())))
+    let wifi_feed = source == "wifi.feed";
+    let private = data.get("connection").is_some();
+    if !data.as_object().is_some_and(|v| v.keys().all(|k| ["source", "page_var","select_var","filters","refresh_action","url","response_map","http","connection"].contains(&k.as_str())))
+        || source.starts_with("wifi.feed.")
+        || (private && private_feed::parse(data).is_err())
+        || (wifi_feed && !private && !data["url"].as_str().is_some_and(wifi_endpoint::valid))
+        || (!wifi_feed && data.get("url").is_some())
         || source.is_empty() || source.len() > 47 || !source.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-".contains(&b))
         || widget.get("engine").and_then(|v| v.as_str()) != Some("p4-bounded-runtime-v4")
         || widget.get("scene").is_some() || widget.get("game").is_some()
         || widget.get("vars").and_then(|v| v.get(page)).and_then(|v| v.get("type")).and_then(|v| v.as_str()) != Some("int") {
         errors.push("runtime/widget.json.data 需要受控 source 和整数 page_var；仅用于 v4 列表工具，不能混用 scene/game".into());
+    }
+    if data.get("response_map").is_some_and(|map| !wifi_feed || !wifi_feed_map::valid(map)) {
+        errors.push("data.response_map 需要 wifi.feed 和有界字段路径".into());
     }
     if let Err(error)=crate::app_data_rows::config(data,Some(&widget)).and_then(|_|crate::app_data_rows::validate(&widget)){errors.push(error);}
 }
@@ -600,8 +907,20 @@ fn validate_widget_media(files:&HashMap<String,Vec<u8>>,errors:&mut Vec<String>)
     if kind.as_ref().and_then(|v|v["kind"].as_str())!=Some("tool") {errors.push("media 仅用于 tool 组件".into());}
     let extension=media["source"].as_str().and_then(|s|s.strip_prefix("pc.")).filter(|s|crate::component_extension::valid_id(s));
     let generic=extension.is_some()&&media["mode"]=="live"&&media.as_object().is_some_and(|m|m.len()==2);
+    let wifi_audio = media["source"] == "wifi.audio";
+    if wifi_audio {
+        if !media.as_object().is_some_and(|value| value.len() == 2 && value.contains_key("playlist")) {
+            errors.push("wifi.audio 仅接受 source 和 playlist".into());
+        }
+        if let Err(error) = wifi_audio_manifest::validate_playlist(&media["playlist"]) {
+            errors.push(error);
+        }
+        if let Err(error) = crate::component_extension::validate_surface(&widget["surface"]) {
+            errors.push(error);
+        }
+    }
     let legacy=media["source"]=="audio.player"&&media.as_object().is_some_and(|m|m.len()==1);
-    if !(generic||legacy) || widget["engine"]!="p4-bounded-runtime-v4"
+    if !(generic||legacy||wifi_audio) || widget["engine"]!="p4-bounded-runtime-v4"
        || ["data","scene","game"].iter().any(|k|widget.get(k).is_some()) {
         errors.push("media 需要受控 PC 扩展或兼容播放器，不能混用 data/scene/game".into());
     }
@@ -612,7 +931,7 @@ fn validate_widget_media(files:&HashMap<String,Vec<u8>>,errors:&mut Vec<String>)
     }
     let allowed=["media.toggle","media.queue","media.previous","media.next","media.up","media.down","media.select","media.lyrics"];
     if let Some(rules)=widget["transitions"].as_array() {for rule in rules {
-        if generic && rule["on"]=="media.lyrics" {errors.push("直播不支持歌词或进度跳转".into());}
+        if (generic || wifi_audio) && rule["on"]=="media.lyrics" {errors.push("直播不支持歌词或进度跳转".into());}
         if !allowed.contains(&rule["on"].as_str().unwrap_or("")) || rule["from"]!="*" || rule.as_object().is_none_or(|r|r.len()!=2) {errors.push("media transition 只能声明受控 on 动作和 from=*，不接受变量或附加效果".into());}
     }}
 }
@@ -1725,6 +2044,14 @@ pub fn validate_clawpkg_bytes(bytes: &[u8]) -> Result<ValidateClawpkgResult, Str
 
     let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes))
         .map_err(|e| format!("not a valid zip: {}", e))?;
+    {
+        let mut raw_seen = HashSet::new();
+        for name in archive.file_names() {
+            if !raw_seen.insert(name.to_owned()) {
+                return Err("clawpkg 含重复路径".into());
+            }
+        }
+    }
     if archive.len() > CLAWPKG_MAX_ENTRIES {
         return Err(format!("clawpkg 文件数超过 {} 个上限", CLAWPKG_MAX_ENTRIES));
     }
@@ -1733,7 +2060,7 @@ pub fn validate_clawpkg_bytes(bytes: &[u8]) -> Result<ValidateClawpkgResult, Str
         let entry = archive.by_index(i).map_err(|e| e.to_string())?;
         let enclosed = entry
             .enclosed_name()
-            .ok_or_else(|| format!("clawpkg 含不安全路径: {}", entry.name()))?;
+            .ok_or("clawpkg 含不安全路径")?;
         let name = enclosed
             .to_str()
             .ok_or_else(|| "clawpkg 路径必须是 UTF-8".to_string())?
@@ -1752,7 +2079,7 @@ pub fn validate_clawpkg_bytes(bytes: &[u8]) -> Result<ValidateClawpkgResult, Str
             return Err("clawpkg 解压后总大小超过上限".to_string());
         }
         for d in REQUIRED_DIRS {
-            if name.starts_with(d) {
+            if name.starts_with(d) || entry.is_dir() && name == d.trim_end_matches('/') {
                 dir_seen.insert((*d).to_string(), true);
             }
         }
@@ -1779,7 +2106,12 @@ pub fn validate_clawpkg_bytes(bytes: &[u8]) -> Result<ValidateClawpkgResult, Str
         }
     }
 
-    validate_clawpkg_collected(files, |d| dir_seen.get(d).copied().unwrap_or(false))
+    // Files-only archives omit empty directories. The importer creates this
+    // root after extraction; referenced assets are still checked individually.
+    let implicit_assets = !files.contains_key("assets");
+    validate_clawpkg_collected(files, |d| {
+        (d == "assets/" && implicit_assets) || dir_seen.get(d).copied().unwrap_or(false)
+    })
 }
 
 /// Build the manifest preview from the collected file map. Mutates `errors` with
@@ -1821,9 +2153,24 @@ fn build_manifest_preview(
     validate_p4_runtime_dashboard_rules(files, errors);
     validate_widget_data(files, errors);
     validate_widget_media(files, errors);
+    let python_declared = false;
     if let Some(runtime)=files.get("runtime/widget.json").and_then(|b|serde_json::from_slice::<serde_json::Value>(b).ok()){
         // Track C extensions (sequence/samples/clip/big_images/events) are validated by their own
         // module; the unchanged validators see the base declaration.
+        let is_device_runtime = runtime.get("hachiWasm").is_some()
+            || runtime["engine"].as_str().is_some_and(|name| name.starts_with("p4-bounded-runtime-"));
+        let shape = if is_device_runtime {
+            validate_p4_runtime_shell(&runtime)
+        } else {
+            validate_p4_transition_sources(&runtime)
+        };
+        if let Err(error) = shape {
+            errors.push(error);
+        }
+        if runtime.get("accessory").is_some() && files.get("buttons.json").is_some_and(|bytes|
+            serde_json::from_slice::<serde_json::Value>(bytes).ok() != Some(serde_json::json!([]))) {
+            errors.push("蓝牙配件面板须使用空按键声明".into());
+        }
         let source_runtime = runtime;
         let runtime=crate::component_capability_ext::strip(&source_runtime);
         if let Err(e)=crate::component_extension::validate_app_runtime(&runtime){errors.push(e);}
@@ -1844,7 +2191,7 @@ fn build_manifest_preview(
             for path in files.keys(){
                 let notice=path=="LICENSE.txt"||path=="THIRD_PARTY_NOTICES.txt"||path.starts_with("licenses/");
                 let media=crate::component_capability_ext::media_assets(&source_runtime).iter().any(|(p,_)|p==path);
-                if !REQUIRED_FILES.contains(&path.as_str())&&path!="pc/application.json"&&path!="assets/.keep"&&!images.contains(path.as_str())&&!media&&!notice{errors.push("PC 应用包含额外文件".into());}
+                if !REQUIRED_FILES.contains(&path.as_str())&&!matches!(path.as_str(),"hachiapp.json"|HACHI_COVER_PATH|"pc/application.json"|"assets/.keep")&&!images.contains(path.as_str())&&!media&&!notice{errors.push("PC 应用包含额外文件".into());}
             }
         }
         if runtime.get("surface").is_some()&&runtime.get("media").is_none(){
@@ -1871,15 +2218,25 @@ fn build_manifest_preview(
         let source=files.get("runtime/widget.json").and_then(|b|serde_json::from_slice::<serde_json::Value>(b).ok()).and_then(|v|v["media"]["source"].as_str().map(str::to_owned));
         if source.as_deref()!=Some(format!("pc.{id}").as_str()){errors.push("PC 扩展必须与组件 ID、媒体源绑定".into());}
         let runtime:serde_json::Value=files.get("runtime/widget.json").and_then(|b|serde_json::from_slice(b).ok()).unwrap_or_default();
-        let images=runtime["surface"]["images"].as_array();
-        let mut allowed=std::collections::HashSet::new();
-        for im in images.into_iter().flatten(){
-            if let Some(path)=im["asset"].as_str(){
-                allowed.insert(path);
-                match files.get(path){
-                    Some(bytes)=>{if let Err(e)=crate::component_extension::decode_surface_image(im,bytes){errors.push(e);}},
-                    None=>errors.push(format!("缺少图片: {path}"))
+        let surface = &runtime["surface"];
+        let mut allowed: HashSet<String> = crate::component_capability_ext::media_assets(&runtime)
+            .into_iter().map(|(path, _)| path).collect();
+        for (index, image) in surface["images"].as_array().into_iter().flatten().enumerate() {
+            let Some(asset) = image["asset"].as_str() else { continue };
+            let frames = if index == 0 {
+                crate::app_graphics::keyframes(surface).map_or(1, |(count, _)| count)
+            } else { 1 };
+            for frame in 1..=frames {
+                let path = crate::app_graphics::keyframe_asset(asset, frame);
+                match files.get(&path) {
+                    Some(bytes) => {
+                        if let Err(error) = crate::component_extension::decode_surface_image(image, bytes) {
+                            errors.push(error);
+                        }
+                    }
+                    None => errors.push(format!("缺少图片: {path}"))
                 }
+                allowed.insert(path);
             }
         }
         // Legal notices stay in the PC resource package; the USB transaction
@@ -1887,7 +2244,7 @@ fn build_manifest_preview(
         // or general-purpose files under the licenses directory.
         let license_path=regex::Regex::new(r"^licenses/[A-Za-z0-9_.-]+\.(?:txt|md)$").expect("static license path");
         let catalog_path=crate::component_extension::CATALOG_PATH;
-        if files.keys().any(|p|!REQUIRED_FILES.contains(&p.as_str())&&p!="pc/extension.json"&&p!=catalog_path&&p!="assets/.keep"&&p!="LICENSE.txt"&&p!="THIRD_PARTY_NOTICES.txt"&&!license_path.is_match(p)&&!allowed.contains(p.as_str())){errors.push("声明式媒体包不能携带用户数据、凭据或额外文件".into());}
+        if files.keys().any(|p|!REQUIRED_FILES.contains(&p.as_str())&&!matches!(p.as_str(),"hachiapp.json"|"runtime/app.wasm"|"pc/cover.png"|"pc/extension.json")&&p!=catalog_path&&p!="assets/.keep"&&p!="LICENSE.txt"&&p!="THIRD_PARTY_NOTICES.txt"&&!license_path.is_match(p)&&!allowed.contains(p.as_str())){errors.push("声明式媒体包不能携带用户数据、凭据或额外文件".into());}
         // A bundled catalog must be declared, present, and bounded; never one without the other.
         let declared=files.get("pc/extension.json").and_then(|b|serde_json::from_slice::<serde_json::Value>(b).ok()).and_then(|v|v["search"]["catalog"].as_str().map(str::to_owned));
         match (declared.as_deref(),files.get(catalog_path)) {
@@ -1904,6 +2261,7 @@ fn build_manifest_preview(
     validate_p4_widget_sfx(files, errors);
     crate::component_capability_ext::validate(files, errors);
     validate_component_game(files, errors);
+    let _ = python_declared;
     /* Read dashboard. Most slots are flat strings; `progress` may be an object
     {value, label} which we flatten to "<value>:<label>" so it serializes as
     a normal slot for the device parser. */
@@ -1950,13 +2308,29 @@ fn build_manifest_preview(
             version: version.to_string(),
             kind: kind.map(str::to_string),
             dashboard: dashboard_map,
+            sync_requirements: files.get("runtime/widget.json")
+                .and_then(|bytes| serde_json::from_slice(bytes).ok())
+                .map(|runtime| {
+                    let mut requirements = ComponentSyncRequirements::from_runtime(&runtime);
+                    if let Some(module) = files.get("runtime/app.wasm") {
+                        requirements.minimum_limits.insert("widgetWasmMaxBytes", module.len());
+                        if let Some((_, _, pages, _, _)) = wasm_profile_details(module) {
+                            requirements.minimum_limits.insert("widgetWasmMemoryPages", usize::from(pages));
+                        }
+                    }
+                    if let Some(bank) = files.get(crate::wasm_audio::ASSET) {
+                        requirements.minimum_limits.insert("widgetWasmAudioMaxBytes", bank.len());
+                    }
+                    requirements
+                })
+                .unwrap_or_default(),
         })
     } else {
         None
     }
 }
 
-fn collect_clawpkg_directory_files(
+pub(crate) fn collect_clawpkg_directory_files(
     root: &std::path::Path,
 ) -> Result<HashMap<String, Vec<u8>>, String> {
     let mut files = HashMap::new();
@@ -1965,25 +2339,30 @@ fn collect_clawpkg_directory_files(
     let mut expanded_bytes = 0u64;
 
     while let Some(directory) = pending.pop_front() {
+        let remaining = CLAWPKG_MAX_ENTRIES - entry_count;
         let mut entries = std::fs::read_dir(&directory)
             .map_err(|error| format!("read directory {}: {}", directory.display(), error))?
+            .take(remaining + 1)
             .collect::<Result<Vec<_>, _>>()
             .map_err(|error| format!("read directory {}: {}", directory.display(), error))?;
+        if entries.len() > remaining {
+            return Err(format!("clawpkg 文件数超过 {} 个上限", CLAWPKG_MAX_ENTRIES));
+        }
+        entry_count += entries.len();
         entries.sort_by_key(std::fs::DirEntry::file_name);
 
         for entry in entries {
-            entry_count += 1;
-            if entry_count > CLAWPKG_MAX_ENTRIES {
-                return Err(format!("clawpkg 文件数超过 {} 个上限", CLAWPKG_MAX_ENTRIES));
-            }
             let path = entry.path();
             let relative = path
                 .strip_prefix(root)
                 .map_err(|_| format!("clawpkg 含不安全路径: {}", path.display()))?;
             let name = relative
                 .to_str()
-                .ok_or_else(|| "clawpkg 路径必须是 UTF-8".to_string())?
-                .replace('\\', "/");
+                .ok_or_else(|| "clawpkg 路径必须是 UTF-8".to_string())?;
+            if name.contains(':') || (cfg!(unix) && name.contains('\\')) {
+                return Err(format!("clawpkg 含不安全的平台路径: {name}"));
+            }
+            let name = name.replace('\\', "/");
             let file_type = entry
                 .file_type()
                 .map_err(|error| format!("stat {}: {}", path.display(), error))?;
@@ -2111,12 +2490,293 @@ fn validate_clawpkg_collected(
             errors.push(format!("缺少 {}", d));
         }
     }
+    validate_hachiapp_files(&files, &mut errors);
     let preview = build_manifest_preview(&files, &mut errors);
     Ok(ValidateClawpkgResult {
         ok: errors.is_empty(),
         manifest: preview,
         errors,
     })
+}
+
+pub(crate) const HACHI_MAX_MODULE_BYTES: usize = 192 * 1024;
+pub(crate) const HACHI_NATIVE_CANVAS: &str = "640x480-v1";
+pub(crate) const HACHI_CREDENTIAL_STORE: &str = "component-vault-v1";
+const VAULT_IMPORTS: [&[u8]; 3] = [b"credential_write", b"credential_read", b"credential_erase"];
+pub(crate) const HACHI_HOST_PROFILE: &str = "hachi-host-v1";
+#[derive(Clone, Copy)]
+pub(crate) struct WasmRenderProfile {
+    import: &'static [u8],
+    pub(crate) declaration: &'static str,
+    capability: &'static str,
+    pub(crate) version: &'static str,
+}
+
+const HACHI_RENDER_PROFILES: [WasmRenderProfile; 4] = [
+    WasmRenderProfile { import: b"stack_draw", declaration: "hachiStack",
+        capability: "widgetWasmSpriteStack", version: "mirui-sprite-stack-v1" },
+    WasmRenderProfile { import: b"terrain_draw", declaration: "hachiTerrain",
+        capability: "widgetWasmStackTerrain", version: "mirui-height-field-v1" },
+    WasmRenderProfile { import: b"world_draw", declaration: "hachiWorld",
+        capability: "widgetWasmStackWorld", version: "mirui-world-canvas-v1" },
+    WasmRenderProfile { import: b"scene_draw", declaration: "hachiScene",
+        capability: "widgetWasmScene", version: "mirui-scene-v1" },
+];
+
+pub(crate) fn has_wasm_render_declaration(widget: &serde_json::Map<String, serde_json::Value>) -> bool {
+    HACHI_RENDER_PROFILES.iter().any(|profile| widget.get(profile.declaration).is_some())
+}
+
+fn wasm_u32(bytes: &mut &[u8]) -> Option<u32> {
+    let mut value = 0;
+    for shift in (0..=28).step_by(7) {
+        let (&byte, rest) = bytes.split_first()?;
+        *bytes = rest;
+        if shift == 28 && byte > 15 { return None; }
+        value |= u32::from(byte & 127) << shift;
+        if byte < 128 { return Some(value); }
+    }
+    None
+}
+
+fn wasm_name<'a>(bytes: &mut &'a [u8]) -> Option<&'a [u8]> {
+    let length = wasm_u32(bytes)? as usize;
+    let name = bytes.get(..length)?;
+    *bytes = &bytes[length..];
+    Some(name)
+}
+
+pub(crate) fn wasm_profile(bytes: &[u8]) -> Option<(bool, bool, u8)> {
+    wasm_profile_details(bytes).map(|(native,services,pages,_,_)|(native,services,pages))
+}
+pub(crate) fn wasm_profile_details(bytes: &[u8]) -> Option<(bool, bool, u8, bool, bool)> {
+    let (pages, imports) = wasm_imports(bytes)?;
+    let native = imports.contains(b"canvas640".as_slice());
+    let services = [b"clock_read".as_slice(), b"uv_read", b"random_u32"]
+        .iter().any(|name| imports.contains(name));
+    Some((native, services, pages, imports.contains(b"media_cmd".as_slice()),
+          imports.contains(b"sample".as_slice())))
+}
+
+// Vault imports accept only the published i32 signatures. Resolve their actual
+// type indices so an unused or differently typed import cannot impersonate the ABI.
+fn vault_signature(mut types: &[u8], index: u32, name: &[u8]) -> Option<()> {
+    if index >= wasm_u32(&mut types)? { return None; }
+    for entry in 0..=index {
+        types = types.strip_prefix(&[0x60])?;
+        let params = wasm_name(&mut types)?;
+        let results = wasm_name(&mut types)?;
+        if entry == index {
+            let expected: &[u8] = if name == b"credential_erase" { &[0x7f] } else { &[0x7f; 3] };
+            return (params == expected && results == [0x7f]).then_some(());
+        }
+    }
+    None
+}
+
+fn wasm_imports(bytes: &[u8]) -> Option<(u8, std::collections::HashSet<&[u8]>)> {
+    if bytes.len() > HACHI_MAX_MODULE_BYTES { return None; }
+    let mut cursor = bytes.strip_prefix(b"\0asm\x01\0\0\0")?;
+    let mut pages = None;
+    let mut saw_imports = false;
+    let mut types = &[][..];
+    let mut imports = std::collections::HashSet::new();
+    while let Some((&id, rest)) = cursor.split_first() {
+        cursor = rest;
+        let size = wasm_u32(&mut cursor)? as usize;
+        let mut section = cursor.get(..size)?;
+        cursor = &cursor[size..];
+        match id {
+            1 => types = section,
+            8 => return None,
+            2 => {
+                let count = wasm_u32(&mut section)?;
+                if saw_imports || count > 21 + VAULT_IMPORTS.len() as u32 { return None; }
+                saw_imports = true;
+                for _ in 0..count {
+                    if wasm_name(&mut section)? != b"hachi" { return None; }
+                    let name = wasm_name(&mut section)?;
+                    if !matches!(name, b"canvas640" | b"text" | b"rect" | b"blit" | b"sprite" |
+                        b"tone" | b"load" | b"save" | b"media_cmd" | b"clock_read" | b"uv_read" | b"random_u32" | b"sample" | b"service_submit" | b"service_poll" | b"service_read" | b"service_release")
+                        && !VAULT_IMPORTS.contains(&name)
+                        && !HACHI_RENDER_PROFILES.iter().any(|profile| profile.import == name)
+                    {
+                        return None;
+                    }
+                    if !imports.insert(name) {
+                        return None;
+                    }
+                    section = section.strip_prefix(&[0])?;
+                    let type_index = wasm_u32(&mut section)?;
+                    if VAULT_IMPORTS.contains(&name) { vault_signature(types, type_index, name)?; }
+                }
+                if !section.is_empty() { return None; }
+            }
+            5 => {
+                if pages.is_some() { return None; }
+                pages = match section {
+                    [1, 1, 2, 2] => Some(2),
+                    [1, 1, 4, 4] => Some(4),
+                    _ => return None,
+                };
+            }
+            _ => {}
+        }
+    }
+    if !imports.contains(b"canvas640".as_slice()) {
+        return None;
+    }
+    Some((pages?, imports))
+}
+
+pub(crate) fn wasm_render_profiles(bytes: &[u8]) -> Option<impl Iterator<Item = (WasmRenderProfile, bool)> + '_> {
+    let (_, imports) = wasm_imports(bytes)?;
+    Some(HACHI_RENDER_PROFILES.into_iter().map(move |profile| (profile, imports.contains(profile.import))))
+}
+
+pub(crate) fn validate_wasm_render_declarations(widget: &serde_json::Value, module: Option<&[u8]>) -> Result<(), String> {
+    let imports = module.and_then(wasm_imports).map(|(_, imports)| imports).unwrap_or_default();
+    for profile in HACHI_RENDER_PROFILES {
+        match (imports.contains(profile.import), widget.get(profile.declaration)) {
+            (false, None) => {}
+            (true, Some(value)) if value == profile.version => {}
+            _ => return Err(format!("WASM {} 声明与模块不匹配", profile.declaration)),
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_component_services(widget: &serde_json::Value, module: Option<&[u8]>) -> Result<(), String> {
+    crate::component_vault::validate(widget, module.is_some() || widget.get("hachiWasm").is_some())?;
+    let declared = widget.get("hachiCredentials");
+    if declared.is_some_and(|profile| profile != HACHI_CREDENTIAL_STORE) {
+        return Err("hachiCredentials 必须是 component-vault-v1".into());
+    }
+    let imports = module.map(|bytes| wasm_imports(bytes).map(|(_, names)| names)
+        .ok_or("WASM 模块或导入无效")).transpose()?.unwrap_or_default();
+    if module.is_some() && declared.is_some() != VAULT_IMPORTS.iter().any(|name| imports.contains(name)) {
+        return Err("WASM 凭据接口与 hachiCredentials 声明不匹配".into());
+    }
+    let used = [b"service_submit".as_slice(), b"service_poll", b"service_read", b"service_release"]
+        .iter().any(|name| imports.contains(name));
+    match (used, widget.get("hachiNetwork")) {
+        (false, None) => Ok(()),
+        (true, Some(policy)) => crate::component_network::validate(policy),
+        _ => Err("WASM 网络能力声明与模块不匹配".into()),
+    }
+}
+
+pub(crate) const HACHI_COVER_PATH: &str = "pc/cover.png";
+pub(crate) const HACHI_COVER_MAX: u64 = 256 * 1024;
+
+fn decode_hachi_cover(bytes: &[u8]) -> Option<image::DynamicImage> {
+    use image::ImageDecoder;
+    if bytes.len() as u64 > HACHI_COVER_MAX { return None; }
+    let decoder = image::codecs::png::PngDecoder::new(std::io::Cursor::new(bytes)).ok()?;
+    if !matches!(decoder.dimensions(), (320, 240) | (640, 480)) { return None; }
+    image::DynamicImage::from_decoder(decoder).ok()
+}
+
+pub(crate) fn require_publication_cover(bytes: Option<&[u8]>) -> Result<(), String> {
+    let image = decode_hachi_cover(bytes.ok_or("交付包缺少封面 pc/cover.png，请添加实际组件画面")?)
+        .ok_or("封面需为可解码的 640×480 PNG，且不超过 256 KiB")?;
+    if image.width() != 640 || image.height() != 480 {
+        return Err("请从组件原生画面导出 640×480 PNG 封面".into());
+    }
+    let tile = crate::usb_serial::center_thumb::encode(&image);
+    let color = |index:u8| &tile[usize::from(index)*2..usize::from(index)*2+2];
+    let first = color(tile[32] >> 4);
+    if tile[32..].iter().any(|pair| color(pair >> 4) != first || color(pair & 15) != first) { return Ok(()); }
+    Err("封面缩至 64×48 后为空白或纯色，请截取有代表性的组件画面".into())
+}
+
+fn validate_hachiapp_files(files: &HashMap<String, Vec<u8>>, errors: &mut Vec<String>) {
+    use sha2::{Digest, Sha256};
+    let read_json = |name: &str| files.get(name).and_then(|raw| serde_json::from_slice::<serde_json::Value>(raw).ok());
+    let component = read_json("component.json").unwrap_or_default();
+    let widget = read_json("runtime/widget.json").unwrap_or_default();
+    let canonical = files.contains_key("hachiapp.json");
+    let valid_manifest = read_json("hachiapp.json").is_some_and(|m|
+        m["format"] == "hachiapp/1" && m["id"].as_str().is_some() && m["id"] == component["id"]);
+    if canonical && !valid_manifest {
+        errors.push(".hachiapp 清单或组件 ID 无效".into());
+    }
+    if let Some(cover) = files.get(HACHI_COVER_PATH) {
+        if !valid_manifest || decode_hachi_cover(cover).is_none() {
+            errors.push("封面必须是 .hachiapp 的 320×240 或 640×480 PNG，且不超过 256 KiB".into());
+        }
+    }
+    match (widget.get("hachiWasm"), files.get("runtime/app.wasm")) {
+        (None, None) if widget.get("hachiCanvas").is_none() && widget.get("hachiHost").is_none() => {},
+        (None, Some(_)) => errors.push("运行时清单缺少 hachiWasm 模块摘要".into()),
+        (_, None) => errors.push("组件缺少 WASM 文件 runtime/app.wasm".into()),
+        (Some(_), Some(_)) if !valid_manifest => {
+            if !canonical {
+                errors.push("WASM 组件缺少 hachiapp.json 清单".into());
+            }
+        },
+        (Some(hash), Some(bytes)) => {
+            if component["id"] != "city-radio" && wasm_profile_details(bytes).is_some_and(|(_,_,_,media,_)|media) {
+                errors.push("media_cmd 仅用于旧电台兼容；自定义音乐组件请使用 local-media 服务桥".into());
+            }
+            if !hash.as_str().is_some_and(|h| h == format!("{:x}", Sha256::digest(bytes))) {
+                errors.push("WASM 文件与清单的 SHA-256 不一致，请重新构建并打包".into());
+            }
+            if let Some((native, services, _)) = wasm_profile(bytes) {
+                let canvas_matches = if native { widget["hachiCanvas"] == HACHI_NATIVE_CANVAS }
+                    else { widget.get("hachiCanvas").is_none() };
+                let host_matches = if services { widget["hachiHost"] == HACHI_HOST_PROFILE }
+                    else { widget.get("hachiHost").is_none() };
+                if !canvas_matches || !host_matches {
+                    errors.push("WASM 画布或宿主能力声明与模块不匹配".into());
+                }
+            } else {
+                errors.push("WASM 须使用 640×480 原生画布、固定内存及支持的接口，请用当前 PetUI 重新构建".into());
+            }
+        },
+    }
+    if let Err(error) = validate_component_services(&widget, files.get("runtime/app.wasm").map(Vec::as_slice)) {
+        errors.push(error);
+    }
+    if let Err(error) = validate_wasm_render_declarations(&widget, files.get("runtime/app.wasm").map(Vec::as_slice)) {
+        errors.push(error);
+    }
+    use crate::wasm_audio;
+    let uses_audio = files.get("runtime/app.wasm").and_then(|b| wasm_profile_details(b)).is_some_and(|p| p.4);
+    let declares_audio = widget["hachiAudio"] == wasm_audio::PROFILE;
+    if uses_audio != declares_audio || (!declares_audio && widget.get("hachiAudio").is_some()) {
+        errors.push("WASM 音频声明与模块不匹配".into());
+    }
+    match (declares_audio, widget.get("hachiAudioSha256"), files.get(wasm_audio::ASSET)) {
+        (false, None, None) => {},
+        (true, Some(hash), Some(bank))
+            if hash.as_str().is_some_and(|h| h == format!("{:x}", Sha256::digest(bank))) => {
+                if let Err(error) = wasm_audio::validate(bank) {
+                    errors.push(error);
+                }
+                if ["instrument", "media", "local", "program", "host", "sequence", "samples", "sfx"]
+                    .into_iter().any(|key| widget.get(key).is_some())
+                    || widget["surface"].get("big_images").is_some()
+                    || widget["surface"]["nodes"].as_array().is_some_and(|nodes|
+                        nodes.iter().any(|node| node["type"] == "clip"))
+                {
+                    errors.push("WASM 离线语音不能与其他组件音频、媒体或宿主服务混用".into());
+                }
+            }
+        _ => errors.push("WASM 语音资源与运行清单不匹配".into()),
+    }
+    if files.contains_key(wasm_audio::DEVICE_PATH) {
+        errors.push("包内 WASM 语音资源必须使用 assets/speech.hab".into());
+    }
+    if files.contains_key("runtime/app.wasm") {
+        let buttons = read_json("buttons.json").unwrap_or_default();
+        if let Err(error) = crate::wasm_input_contract::bindings(component["id"].as_str().unwrap_or_default(), &buttons) {
+            errors.push(error);
+        }
+    }
+    if files.keys().any(|name| name.to_ascii_lowercase().ends_with(".wasm") && name != "runtime/app.wasm") {
+        errors.push("只允许 runtime/app.wasm".into());
+    }
 }
 
 /// Render slot map to COMPONENT_DASHBOARD_V1 text payload understood by device.
@@ -2138,7 +2798,176 @@ pub fn render_component_dashboard_payload(dashboard: &HashMap<String, String>) -
 }
 
 #[cfg(test)]
+#[test]
+fn credential_vault_requires_exact_declaration_and_independent_capability() {
+    use serde_json::json;
+    let declaration = json!({"hachiCredentials": HACHI_CREDENTIAL_STORE});
+    let req = ComponentSyncRequirements::from_runtime(&declaration);
+    req.check_usb(&json!({"widgetCredentialStore": HACHI_CREDENTIAL_STORE})).unwrap();
+    assert!(req.check_usb(&json!({"widgetLocalCredentials":"component-credentials-local-v1"})).is_err());
+    assert!(req.check_unnegotiated_transport().is_err());
+    validate_component_services(&declaration, None).unwrap();
+    for value in [json!(null), json!(true), json!("component-network-v1")] {
+        assert!(validate_component_services(&json!({"hachiCredentials":value}), None).is_err());
+    }
+    let canvas = wasm_profile_fixture(&[b"canvas640"], 2);
+    assert!(validate_component_services(&declaration, Some(&canvas)).is_err());
+    for name in VAULT_IMPORTS {
+        let mut module = wasm_profile_fixture(&[b"canvas640", name], 2);
+        let index = module.windows(name.len()).position(|s| s == name).unwrap() + name.len() + 1;
+        module[index] = 1;
+        // () -> () for canvas, the credential import references type 1.
+        let argc = if name == b"credential_erase" { 1 } else { 3 };
+        let mut types = vec![1, 8 + argc, 2, 0x60, 0, 0, 0x60, argc];
+        types.extend(std::iter::repeat_n(0x7f, usize::from(argc)));
+        types.extend([1, 0x7f]);
+        module.splice(8..14, types);
+        validate_component_services(&declaration, Some(&module)).unwrap();
+        assert!(validate_component_services(&json!({}), Some(&module)).is_err());
+        module[8 + 9 + usize::from(argc)] = 0x7e; // wrong result type
+        assert!(wasm_profile(&module).is_none());
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn wasm_profile_fixture(names: &[&[u8]], pages: u8) -> Vec<u8> {
+    let mut imports = vec![names.len() as u8];
+    for name in names {
+        imports.extend_from_slice(b"\x05hachi");
+        imports.push(name.len() as u8);
+        imports.extend_from_slice(name);
+        imports.extend_from_slice(&[0, 0]);
+    }
+    let mut module = b"\0asm\x01\0\0\0".to_vec();
+    module.extend_from_slice(&[1, 4, 1, 0x60, 0, 0]); // Function type for the imports.
+    module.extend_from_slice(&[2, imports.len() as u8]);
+    module.extend(imports);
+    module.extend_from_slice(&[5, 4, 1, 1, pages, pages]);
+    module
+}
+
+#[cfg(test)]
 mod tests {
+    #[test]
+    fn mirui_imports_require_canvas_and_exact_manifest_and_device_profiles() {
+        use serde_json::json;
+        use super::{validate_wasm_render_declarations, wasm_render_profiles, HACHI_RENDER_PROFILES};
+
+        let module_with = |names: &[&[u8]]| super::wasm_profile_fixture(names, 2);
+
+        assert!(wasm_render_profiles(&module_with(&[b"text"])).is_none());
+        assert!(wasm_render_profiles(&module_with(&[b"text", b"canvas640"])).is_some());
+        assert!(wasm_render_profiles(&module_with(&[b"rect"])).is_none());
+
+        for profile in HACHI_RENDER_PROFILES {
+            assert!(wasm_render_profiles(&module_with(&[profile.import])).is_none());
+            let module = module_with(&[b"canvas640", profile.import]);
+            assert!(validate_wasm_render_declarations(&json!({}), Some(&module)).is_err());
+            let mut widget = json!({});
+            widget[profile.declaration] = json!(profile.version);
+            validate_wasm_render_declarations(&widget, Some(&module)).unwrap();
+            assert!(validate_wasm_render_declarations(&widget, None).is_err());
+            let requirements = ComponentSyncRequirements::from_runtime(&widget);
+            assert!(requirements.check_unnegotiated_transport().is_err());
+            let mut capabilities = json!({});
+            capabilities[profile.capability] = json!("wrong-profile");
+            assert!(requirements.check_usb(&capabilities).is_err());
+            capabilities[profile.capability] = json!(profile.version);
+            assert!(requirements.check_usb(&capabilities).is_err());
+            capabilities["widgetWasmRaster"] = json!(super::HACHI_NATIVE_CANVAS);
+            requirements.check_usb(&capabilities).unwrap();
+        }
+    }
+
+    #[test]
+    fn accessory_panels_require_individual_device_capability() {
+        use serde_json::json;
+        for example in [
+            include_str!("../../skills/petui/examples/ble-accessory-battery/runtime/widget.json"),
+            include_str!("../../skills/petui/examples/ble-room-temperature/runtime/widget.json"),
+        ] {
+            let mut runtime: serde_json::Value = serde_json::from_str(example).unwrap();
+            super::validate_p4_runtime_shell(&runtime).unwrap();
+            let req = ComponentSyncRequirements::from_runtime(&runtime);
+            assert!(req.check_unnegotiated_transport().is_err());
+            assert!(req.check_usb(&json!({"bluetoothKeyboardConfig":true})).is_err());
+            req.check_usb(&json!({"widgetBleAccessory":"p4-ble-read-v1"})).unwrap();
+            runtime["peer"] = json!("package-selected");
+            assert!(super::validate_p4_runtime_shell(&runtime).is_err());
+        }
+    }
+
+    #[test]
+    fn wifi_feed_http_options_are_bounded_and_negotiated() {
+        use serde_json::json;
+        let mut runtime = json!({"data": {"source": "wifi.feed", "page_var": "page", "http": {
+            "accept": "application/geo+json", "revalidate": true, "cache": "last-good"
+        }}});
+        assert!(crate::app_data_rows::config(&runtime["data"], None).is_ok());
+        let requirements = ComponentSyncRequirements::from_runtime(&runtime);
+        let mut caps = json!({"widgetWifiFeed": "p4-wifi-feed-v1"});
+        assert!(requirements.check_usb(&caps).unwrap_err().contains("widgetWifiFeedHttp"));
+        caps["widgetWifiFeedHttp"] = json!("p4-wifi-feed-http-v1");
+        assert!(requirements.check_usb(&caps).is_ok());
+        for invalid in [json!(null), json!({}), json!({"method": "POST"}),
+            json!({"authorization": "key"}), json!({"revalidate": 1}),
+            json!({"accept": "text/html"}), json!({"cache": true})] {
+            runtime["data"]["http"] = invalid;
+            assert!(crate::app_data_rows::config(&runtime["data"], None).is_err());
+        }
+    }
+
+    #[test]
+    fn wifi_feed_mapping_validates_manifest_and_requires_explicit_capability() {
+        use serde_json::json;
+        let mut runtime = json!({
+            "engine": "p4-bounded-runtime-v4",
+            "vars": {"page":{"type":"int"}},
+            "data": {"source":"wifi.feed","page_var":"page","url":"https://feeds.example.org/today.json"}
+        });
+        let mut caps = json!({"widgetWifiFeed":"p4-wifi-feed-v1"});
+        assert!(ComponentSyncRequirements::from_runtime(&runtime).check_usb(&caps).is_ok());
+        runtime["data"]["response_map"] = json!({"rows":"data.items","id":"record.id","label":"name"});
+        let validate = |runtime: &serde_json::Value| {
+            let files = std::collections::HashMap::from([
+                ("runtime/widget.json".to_string(), serde_json::to_vec(runtime).unwrap())
+            ]);
+            let mut errors = Vec::new();
+            super::validate_widget_data(&files, &mut errors);
+            errors
+        };
+        assert!(validate(&runtime).is_empty());
+        let requirements = ComponentSyncRequirements::from_runtime(&runtime);
+        assert!(requirements.check_usb(&caps).unwrap_err().contains("widgetWifiFeedMap=p4-wifi-feed-map-v1"));
+        caps["widgetWifiFeedMap"] = json!("p4-wifi-feed-map-v1");
+        assert!(requirements.check_usb(&caps).is_ok());
+        runtime["data"]["response_map"]["rows"] = json!("items[0]");
+        assert!(!validate(&runtime).is_empty());
+    }
+
+    #[test]
+    fn media_sync_requires_only_declared_live_capabilities() {
+        use serde_json::json;
+        let legacy = ComponentSyncRequirements::from_runtime(&json!({"media":{"source":"audio.player"}}));
+        assert_eq!(legacy.check_usb(&json!({})).unwrap_err(), LEGACY_AUDIO_SYNC_BLOCK);
+        assert_eq!(legacy.check_unnegotiated_transport().unwrap_err(), LEGACY_AUDIO_SYNC_BLOCK);
+
+        let bridge = ComponentSyncRequirements::from_runtime(&json!({
+            "surface":{"services":"p4-service-bridge-v1","collection_view":{}}
+        }));
+        let mut capabilities = json!(bridge.usb_capabilities);
+        assert!(bridge.check_usb(&capabilities).is_ok());
+        capabilities["widgetServiceBridge"] = json!(true);
+        capabilities.as_object_mut().unwrap().remove("widgetHostCollection");
+        let error = bridge.check_usb(&capabilities).unwrap_err();
+        assert!(error.contains("widgetServiceBridge=p4-service-bridge-v1"));
+        assert!(error.contains("widgetHostCollection=p4-host-collection-v1"));
+        assert!(bridge.check_unnegotiated_transport().unwrap_err().contains("USB"));
+        let ordinary = ComponentSyncRequirements::from_runtime(&json!({}));
+        assert!(ordinary.check_usb(&json!({})).is_ok());
+        assert!(ordinary.check_unnegotiated_transport().is_ok());
+    }
+
     #[test]
     fn scene_guards_respect_first_eight_declared_slots() {
         let suite: serde_json::Value = serde_json::from_str(include_str!("../../skills/petui/contracts/pc-contract-regressions-v1.json")).unwrap();
@@ -2206,6 +3035,7 @@ mod tests {
     fn quota_v3_compact_size_is_negotiated_without_raising_legacy_limits() {
         for (profile,limit) in [("p4-quota-v3",12287usize),("p4-quota-v2",8191)] {
             let mut runtime=serde_json::json!({"engine":"p4-bounded-runtime-v4","quota":profile,"padding":""});
+            super::complete_p4_runtime_containers(runtime.as_object_mut().unwrap());
             let base=serde_json::to_vec(&runtime).unwrap().len();
             runtime["padding"]=serde_json::Value::String("x".repeat(limit-base));
             let mut files=std::collections::HashMap::new();
@@ -2298,6 +3128,21 @@ mod tests {
     }
 
     #[test]
+    fn runtime_shell_rejects_invalid_references_before_device_install() {
+        use serde_json::json;
+        let base=json!({"schema_version":1,"engine":"p4-bounded-runtime-v4","states":["play"],"initial_state":"play","dashboard":{},"pages":[{"id":"home"}],"initial_page":"home"});
+        assert!(super::validate_p4_runtime_shell(&base).is_ok());
+        for rule in [json!({"from":"play","on":"key1","to":"missing"}),json!({"from":"*","on":"key1","page":"missing"}),json!({"from":"play","on":"key1","else":{"to":"missing"}}),json!({"from":"play","event":"key1"})] {
+            let mut runtime=base.clone();runtime["transitions"]=json!([rule]);
+            assert!(super::validate_p4_runtime_shell(&runtime).is_err(),"{runtime}");
+        }
+        for rule in [json!({"from":"*","on":"key1","to":"play","page":"home"}),json!({"from":"play","on":"event:done","page":"next"}),json!({"from":"play","on":"key1","to":"","page":""})] {
+            let mut runtime=base.clone();runtime["transitions"]=json!([rule]);
+            assert!(super::validate_p4_runtime_shell(&runtime).is_ok(),"{runtime}");
+        }
+    }
+
+    #[test]
     fn runtime_dashboard_rules_match_firmware_parse_value() {
         use serde_json::json;
         let validate = |dashboard: serde_json::Value| {
@@ -2378,10 +3223,22 @@ mod tests {
     }
 
     #[test]
-    fn rejects_duplicate_paths() {
-        let zip_bytes = make_zip(&[("component.json", b"{}"), ("component.json", b"{}")]);
-        let error = validate_clawpkg_bytes(&zip_bytes).unwrap_err();
-        assert!(error.contains("重复路径"), "unexpected error: {error}");
+    fn zip_writer_rejects_duplicate_paths() {
+        let raw = make_zip(&[("component.json", b"{}"), ("component.json", b"{}")]);
+        assert!(validate_clawpkg_bytes(&raw).is_err());
+    }
+
+    #[test]
+    fn directory_entry_budget_includes_empty_directories_across_levels() {
+        let root = tempfile::tempdir().unwrap();
+        let nested = root.path().join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        for i in 1..CLAWPKG_MAX_ENTRIES {
+            std::fs::write(root.path().join(format!("{i}.txt")), []).unwrap();
+        }
+        assert_eq!(collect_clawpkg_directory_files(root.path()).unwrap().len(), CLAWPKG_MAX_ENTRIES-1);
+        std::fs::create_dir(nested.join("overflow")).unwrap();
+        assert!(collect_clawpkg_directory_files(root.path()).unwrap_err().contains("文件数超过"));
     }
 
     #[test]

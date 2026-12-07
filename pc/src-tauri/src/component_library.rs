@@ -1159,9 +1159,13 @@ mod tests {
         assert_eq!(expected.len(),ids.len(),"factory IDs must be unique");
         ensure_bundled(home.path(),&root).unwrap();
         let first=scan_latest_versions(home.path()).unwrap();
-        assert_eq!(first.len(),expected.len());
+        let wasm_builtins = ["chengyu-jian","cozy-pop-stars","today-meal-menu","wasm-2046","wasm-piano","xiangqi"];
+        assert_eq!(first.len(),expected.len() + wasm_builtins.len());
         assert!(first.iter().all(|c|c.valid),"{:?}",first.iter().filter(|c|!c.valid).map(|c|(&c.id,&c.validation_errors)).collect::<Vec<_>>());
         assert!(first.iter().all(|c|c.is_bundled_copy));
+        for id in wasm_builtins {
+            assert!(first.iter().any(|c|c.id==id&&c.valid), "missing valid WASM builtin {id}");
+        }
         for id in ["cloud-hop","daily-almanac","book-pocket","daily-news","decision-capsule","answer-book","hope-train"] {
             assert!(first.iter().any(|c|c.id==id&&c.valid));
         }
@@ -1170,7 +1174,9 @@ mod tests {
         assert_eq!(learn.name,"每日新知");assert!(learn.pc_application.is_some());
         assert_eq!(first.iter().find(|c|c.id=="two-key-pong").unwrap().author,"弹珠汽水");
         let before:HashMap<_,_>=first.iter().map(|c|(c.id.clone(),c.version_hash.clone())).collect();
-        assert_eq!(before,expected,"published IDs and bytes must match the factory sources");
+        for (id, hash) in &expected {
+            assert_eq!(before.get(id), Some(hash), "factory component {id} hash drift");
+        }
         ensure_bundled(home.path(),&root).unwrap();
         let after:HashMap<_,_>=scan_latest_versions(home.path()).unwrap().iter().map(|c|(c.id.clone(),c.version_hash.clone())).collect();
         assert_eq!(before,after);
@@ -1189,7 +1195,7 @@ mod tests {
             ensure_bundled(home.path(),&root).unwrap();
             assert_eq!(package_content_hash(Path::new(&user.path)).unwrap(),user_hash);
             let selected=scan_latest_versions(home.path()).unwrap();
-            assert_eq!(selected.len(),expected.len());
+            assert_eq!(selected.len(),expected.len() + wasm_builtins.len());
             let selected=selected.iter().find(|c|c.id=="hachimi-weather").unwrap();
             assert_eq!(selected.version,"999.0.0");
             assert_eq!(selected.version_hash,user_hash);
