@@ -5,7 +5,7 @@
  * [Sync] If this file changes, update `pc/src/dashboard/.folder.md` and `pc/src/.folder.md`.
  */
 
-import { useEffect, useReducer, useRef } from "react";
+import { useEffect, useMemo, useReducer, useRef } from "react";
 import {
   fetchAgentSessionEvents,
   fetchAgentSessions,
@@ -124,7 +124,8 @@ export function useAgentSessionFeed({ agentId, displayEnabled, dismissedSessions
   const terminalQueuePendingRef = useRef(false);
   const matchesAgent = state.agentId === agentId;
   const sessions = matchesAgent ? state.sessions : EMPTY_SESSIONS;
-  const routingSessions = matchesAgent ? state.routingSessions : EMPTY_SESSIONS;
+  const mergedSessions = matchesAgent ? state.routingSessions : EMPTY_SESSIONS;
+  const routingSessions = useMemo(() => mergedSessions.filter(session => !session.sessionClosed), [mergedSessions]);
   const loaded = matchesAgent && state.loaded;
 
   terminalQueuePendingRef.current = sessions.some((session) => (

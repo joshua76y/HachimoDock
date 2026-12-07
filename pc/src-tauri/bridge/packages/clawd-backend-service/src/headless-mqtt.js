@@ -1723,6 +1723,7 @@ function publishClawdState(config, payload) {
   };
 
   const enriched = enrichPayloadMetrics(config.metricsTracker, out);
+  if (enriched.ignoredClosedSession) return;
   config.publisher.publishSource(enriched);
 }
 

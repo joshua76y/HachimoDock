@@ -24,7 +24,7 @@ function retainNewerLifecycle(previous, incoming, merged) {
   const before = Number(previous?.statusUpdatedAt);
   const after = Number(incoming?.statusUpdatedAt);
   if (!Number.isFinite(before) || !Number.isFinite(after) || before <= 0 || after <= 0 || after >= before) return;
-  for (const key of ["state", "statusUpdatedAt", "displayTitle", "displayContent", "status", "active", "activitySource", "stateDetailUnknown"]) {
+  for (const key of ["state", "statusUpdatedAt", "displayTitle", "displayContent", "status", "active", "activitySource", "stateDetailUnknown", "sessionClosed"]) {
     if (Object.hasOwn(previous, key)) merged[key] = previous[key];
     else delete merged[key];
   }
@@ -165,6 +165,7 @@ export function mergeP4SessionSnapshot(previousSessions, incomingSessions) {
       Number(next.statusUpdatedAt || 0),
     );
     retainNewerLifecycle(previous, session, next);
+    if (next.sessionClosed) delete next.displayContent;
     return next;
   });
   return buildP4RoutingSessions(merged);
@@ -187,6 +188,7 @@ export function mergeP4SessionEvent(previousSessions, incomingSession) {
     ),
   };
   retainNewerLifecycle(previous, incomingSession, merged);
+  if (merged.sessionClosed) delete merged.displayContent;
   return buildP4RoutingSessions([
     merged,
     ...(Array.isArray(previousSessions) ? previousSessions : [])
@@ -200,11 +202,13 @@ export function buildP4ConversationQueue(
   nowMs = Date.now(),
   { authoritativeSnapshot = false } = {},
 ) {
-  const eligibleSessions = buildP4RoutingSessions(sessions).filter((session) => (
+  const routed = buildP4RoutingSessions(sessions);
+  const closedIds = new Set(routed.filter(session => session.sessionClosed).map(session => session.id));
+  const eligibleSessions = routed.filter((session) => !session.sessionClosed && (
     !isActiveDeviceSession(session) || p4SessionHasMeaningfulTitle(session)
   ));
   return reconcileDeviceSessionQueue(
-    previousQueue,
+    previousQueue.filter(session => !closedIds.has(session.id)),
     eligibleSessions,
     nowMs,
     P4_DEVICE_SESSION_LIMIT,

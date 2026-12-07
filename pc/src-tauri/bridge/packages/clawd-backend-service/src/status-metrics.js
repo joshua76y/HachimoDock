@@ -149,8 +149,21 @@ class SessionMetricsTracker {
       nowMs,
       scope === "source" ? null : sourceFallbackKey
     );
+    const workbuddySession = source === "workbuddy" && scope.startsWith("session:");
+    const workbuddyClosing = workbuddySession && ["SessionEnd", "DesktopExited"].includes(payload.event);
+    if (workbuddySession && record.sessionClosed && !workbuddyClosing && payload.event !== "SessionStart") {
+      return { ...payload, ignoredClosedSession: true };
+    }
+    if (workbuddySession) {
+      record.sessionClosed = workbuddyClosing;
+      if (workbuddyClosing) {
+        record.turn = null;
+        record.displayContent = "";
+        delete record.taskCorrelation;
+      }
+    }
     const previousState = record.lastState;
-    const preserveTerminalState = shouldPreserveTerminalState(
+    const preserveTerminalState = !workbuddyClosing && !(workbuddySession && payload.event === "SessionStart") && shouldPreserveTerminalState(
       payload,
       incomingState,
       previousState
@@ -162,7 +175,7 @@ class SessionMetricsTracker {
     // Legacy/polling events carry no generation receipt. Never reuse metadata
     // from an earlier hook just because they share a session record.
     if (source === "workbuddy" && !payload.taskCorrelation) delete record.taskCorrelation;
-    if ((source === "codex" || source === "workbuddy") && payload.taskCorrelation) {
+    if (!workbuddyClosing && (source === "codex" || source === "workbuddy") && payload.taskCorrelation) {
       const { userHash, turnId, turnActive } = payload.taskCorrelation;
       record.taskCorrelation = {
         userHash: typeof userHash === "string" && /^[a-f0-9]{64}$/.test(userHash) ? userHash : "",
@@ -196,7 +209,7 @@ class SessionMetricsTracker {
     if (!preserveTerminalState) {
       record.lastSeenAt = nowMs;
       if (displayTitle) record.displayTitle = displayTitle;
-      if (displayContent) record.displayContent = displayContent;
+      if (displayContent && !workbuddyClosing) record.displayContent = displayContent;
     }
     const sessionTitle = typeof payload.sessionTitle === "string" ? payload.sessionTitle.trim() : "";
     const cwd = typeof payload.cwd === "string" ? payload.cwd.trim() : "";
@@ -296,6 +309,7 @@ class SessionMetricsTracker {
       if (!key.startsWith(prefix)) continue;
       statuses.push({
         id: key.slice(prefix.length),
+        ...(normalizedSource === "workbuddy" ? { sessionClosed: Boolean(record.sessionClosed) } : {}),
         state: record.lastState || "idle",
         updatedAt: record.lastSeenAt || 0,
         ...(record.displayTitle ? { displayTitle: record.displayTitle } : {}),
@@ -363,6 +377,7 @@ class SessionMetricsTracker {
   _statusToEventSession(status) {
     return {
       id: status.id,
+      ...(typeof status.sessionClosed === "boolean" ? { sessionClosed: status.sessionClosed } : {}),
       state: status.state || "idle",
       statusUpdatedAt: status.updatedAt || 0,
       ...(status.title ? { name: status.title, summary: status.title } : {}),
@@ -380,6 +395,7 @@ class SessionMetricsTracker {
     const state = normalizeLower(payload?.state) || "idle";
     const status = {
       id,
+      ...(source === "workbuddy" ? { sessionClosed: Boolean(record.sessionClosed) } : {}),
       state,
       updatedAt: record.lastSeenAt || nowMs,
       ...(record.displayTitle ? { displayTitle: record.displayTitle } : {}),
@@ -391,6 +407,7 @@ class SessionMetricsTracker {
     const signatureKey = `${source}|${id}`;
     const signature = JSON.stringify([
       state,
+      status.sessionClosed,
       status.displayTitle || "",
       status.displayContent || "",
       status.title || "",

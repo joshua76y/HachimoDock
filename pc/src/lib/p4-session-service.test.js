@@ -22,6 +22,21 @@ import {
   p4ScopedSessionId,
 } from "./p4-session-service.js";
 
+test("closed session removes the device card and stale snapshots cannot reopen it", () => {
+  const active = { id: "wb-a", name: "测试", state: "working", displayContent: "旧回复", statusUpdatedAt: 100 };
+  const closed = { id: "wb-a", state: "idle", sessionClosed: true, statusUpdatedAt: 200 };
+  const previousQueue = buildP4ConversationQueue([active], [], 100);
+  const sessions = mergeP4SessionEvent([active], closed);
+  assert.equal(sessions[0].displayContent, undefined);
+  assert.deepEqual(buildP4ConversationQueue(sessions, previousQueue, 201), []);
+  const stale = mergeP4SessionSnapshot(sessions, [{ ...active, statusUpdatedAt: 150 }]);
+  assert.equal(stale[0].sessionClosed, true);
+  assert.equal(stale[0].displayContent, undefined);
+  const reopened = mergeP4SessionEvent(sessions, { ...active, sessionClosed: false, statusUpdatedAt: 300 });
+  assert.equal(reopened[0].sessionClosed, false);
+  assert.equal(buildP4ConversationQueue(reopened, [], 301).length, 1);
+});
+
 test("multi-Agent routing keeps equal source IDs distinct and reversible", () => {
   const sessions = buildP4MultiAgentRoutingSessions([
     {
