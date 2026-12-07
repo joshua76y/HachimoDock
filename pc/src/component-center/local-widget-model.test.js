@@ -26,7 +26,7 @@ test("todo mutations use stable identity and revision rather than title matching
 test("both UI and realtime route through the same typed local tools", () => {
   const read = path => readFileSync(new URL(path, import.meta.url), "utf8");
   assert.match(read("./LocalDataPanel.jsx"), /local_tool_execute/);
-  assert.match(read("../../src-tauri/src/persona_llm.rs"), /local_turn\.execute_async\(tool_name,input,read_only_batch\)\.await/);
+  assert.match(read("../../src-tauri/src/persona_llm.rs"), /local_turn\s*\.execute_async\(tool_name,\s*input,\s*read_only_batch\)\s*\.await/);
   assert.match(read("../../src-tauri/src/lib.rs"), /local_tools::local_tool_execute/);
   assert.match(read("./LocalDataPanel.jsx"), /截止时间用于排序与展示，暂不提供到点提醒/);
   assert.doesNotMatch(read("./LocalDataPanel.jsx"), /最近待办/);
