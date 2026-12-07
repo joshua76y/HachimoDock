@@ -47,6 +47,9 @@ mod unix {
         if tool == "Bash" {
             let command = object.get("command")?.as_str()?;
             if command.trim().is_empty() || command.chars().any(char::is_control) { return None; }
+        } else if tool == "run_command" {
+            let command = object.get("CommandLine")?.as_str()?;
+            if command.trim().is_empty() || command.chars().any(char::is_control) { return None; }
         }
         Some((outer, session, tool, cwd, input_json))
     }
@@ -81,7 +84,9 @@ mod unix {
         Some((outer, session, questions))
     }
     pub fn device_action(v: &Value) -> bool {
-        let Some(id) = v.get("requestId").and_then(Value::as_str).filter(|id| id.starts_with("wb-") || id.starts_with("cd-")) else { return false; };
+        let Some(id) = v.get("requestId").and_then(Value::as_str).filter(|id| {
+            id.starts_with("wb-") || id.starts_with("cd-") || id.starts_with("ag-") || id.starts_with("gm-")
+        }) else { return false; };
         if let Ok(guard) = pending().lock() {
             if let Some(p) = guard.as_ref().filter(|p| p.id == id && p.usb.approval_connection() == Some((p.board.clone(), p.generation))) {
                 let _ = p.tx.try_send(v.clone());
@@ -89,15 +94,22 @@ mod unix {
         }
         true
     }
-    fn read_request(stream: UnixStream) -> Option<(UnixStream, bool, &'static str, Value)> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum RouteKind { Permission, Question, Bubble }
+    fn read_request(stream: UnixStream) -> Option<(UnixStream, RouteKind, &'static str, Value)> {
         stream.set_read_timeout(Some(Duration::from_secs(2))).ok()?;
         let mut reader = BufReader::new(stream);
         let mut line = String::new();
         reader.read_line(&mut line).ok()?;
-        let (question, agent) = match line.as_str() {
-            "POST /workbuddy/permission HTTP/1.1\r\n" => (false, "workbuddy"),
-            "POST /workbuddy/question HTTP/1.1\r\n" => (true, "workbuddy"),
-            "POST /codex/permission HTTP/1.1\r\n" => (false, "codex"),
+        let (kind, agent) = match line.as_str() {
+            "POST /workbuddy/permission HTTP/1.1\r\n" => (RouteKind::Permission, "workbuddy"),
+            "POST /workbuddy/question HTTP/1.1\r\n" => (RouteKind::Question, "workbuddy"),
+            "POST /codex/permission HTTP/1.1\r\n" => (RouteKind::Permission, "codex"),
+            "POST /codex/question HTTP/1.1\r\n" => (RouteKind::Question, "codex"),
+            "POST /antigravity/permission HTTP/1.1\r\n" => (RouteKind::Permission, "antigravity"),
+            "POST /antigravity/question HTTP/1.1\r\n" => (RouteKind::Question, "antigravity"),
+            "POST /gemini-app/question HTTP/1.1\r\n" => (RouteKind::Question, "gemini-app"),
+            "POST /gemini-app/bubble HTTP/1.1\r\n" => (RouteKind::Bubble, "gemini-app"),
             _ => return None,
         };
         let mut length = None;
@@ -117,7 +129,7 @@ mod unix {
         // individual question is within the device's display limits.
         let n = length.filter(|n| *n > 0 && *n <= 65536)?;
         let mut body = vec![0; n]; reader.read_exact(&mut body).ok()?;
-        Some((reader.into_inner(), question, agent, serde_json::from_slice(&body).ok()?))
+        Some((reader.into_inner(), kind, agent, serde_json::from_slice(&body).ok()?))
     }
     fn respond(mut stream: UnixStream, id: &str, result: Option<Value>) {
         let mut body = result.filter(Value::is_object).unwrap_or_else(|| json!({}));
@@ -125,31 +137,64 @@ mod unix {
         let body = body.to_string();
         let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
     }
-    fn wait_for_question_scope(usb: &UsbSerialManager, conn: &(String, u64), session: &str, timeout: Duration) -> bool {
+    fn wait_for_question_scope(usb: &UsbSerialManager, conn: &(String, u64), agent: &str, session: &str, timeout: Duration) -> bool {
         let started = Instant::now();
         loop {
             if usb.approval_connection().as_ref() != Some(conn) { return false; }
-            if let Some(bound) = usb.exact_follow_session(&conn.0, conn.1, "workbuddy") { return bound == session; }
-            let state = usb.follow_scope_diagnostic(&conn.0, conn.1, "workbuddy");
+            if let Some(bound) = usb.exact_follow_session(&conn.0, conn.1, agent) { return bound == session; }
+            let state = usb.follow_scope_diagnostic(&conn.0, conn.1, agent);
             if !matches!(state, "scope_absent" | "scope_session_absent") || started.elapsed() >= timeout { return false; }
             std::thread::sleep(Duration::from_millis(40));
         }
     }
+    fn agent_prefix(agent: &str) -> &'static str {
+        match agent {
+            "codex" => "cd",
+            "antigravity" => "ag",
+            "gemini-app" => "gm",
+            _ => "wb",
+        }
+    }
+    fn agent_display(agent: &str) -> &'static str {
+        match agent {
+            "codex" => "Codex",
+            "antigravity" => "Antigravity",
+            "gemini-app" => "Gemini",
+            _ => "WorkBuddy",
+        }
+    }
+    fn decode_bubble(v: &Value) -> Option<(&str, &str)> {
+        let outer = v.get("requestId")?.as_str()?;
+        if outer.len() != 32 || !outer.bytes().all(|b| b.is_ascii_hexdigit()) { return None; }
+        let text = v.get("request")?.get("text")?.as_str()?.trim();
+        if text.is_empty() || text.len() > 1024 { return None; }
+        Some((outer, text))
+    }
     fn handle(stream: UnixStream, usb: UsbSerialManager) {
-        let Some((stream, is_question, agent, data)) = read_request(stream) else { trace("invalid_http"); return; };
-        let prefix = if agent == "codex" { "cd" } else { "wb" };
+        let Some((stream, kind, agent, data)) = read_request(stream) else { trace("invalid_http"); return; };
+        if kind == RouteKind::Bubble {
+            let Some((outer, text)) = decode_bubble(&data) else { trace("invalid_bubble"); respond(stream, "", None); return; };
+            let ok = usb.send_speech(text).is_ok();
+            trace(if ok { "bubble_sent" } else { "bubble_send_failed" });
+            respond(stream, outer, Some(json!({ "ok": ok })));
+            return;
+        }
+        let is_question = kind == RouteKind::Question;
+        let prefix = agent_prefix(agent);
         let (outer, session, event) = if is_question {
             let Some((outer, session, questions)) = decode_question(&data) else { trace("invalid_question"); respond(stream, "", None); return; };
-            (outer, session, json!({"requestId":format!("wb-{outer}"),"sessionId":session,"questions":questions}))
+            (outer, session, json!({"requestId":format!("{prefix}-{outer}"),"sessionId":session,"questions":questions}))
         } else {
             let Some((outer, session, tool, cwd, input_json)) = decode(&data) else { trace("invalid_request"); respond(stream, "", None); return; };
             (outer, session, json!({"requestId":format!("{prefix}-{outer}"),"sessionId":session,"questions":[{
-                "id":format!("{agent}-permission"), "header":format!("{} {tool} 授权", if agent == "codex" { "Codex" } else { "WorkBuddy" }),
+                "id":format!("{agent}-permission"), "header":format!("{} {tool} 授权", agent_display(agent)),
                 "question":format!("工作目录: {cwd}"), "detail":format!("工具输入: {input_json}"),
                 "options":[{"label":"允许"},{"label":"拒绝"}]}]}))
         };
         let Some(conn) = usb.approval_connection() else { trace("device_disconnected"); respond(stream, outer, None); return; };
-        let bound = if is_question { wait_for_question_scope(&usb, &conn, session, Duration::from_millis(1500)) }
+        let direct_mcp = agent == "gemini-app" && session == "gemini-app";
+        let bound = if direct_mcp { true }
+            else if is_question || agent == "antigravity" { wait_for_question_scope(&usb, &conn, agent, session, Duration::from_millis(1500)) }
             else { usb.exact_follow_session(&conn.0, conn.1, agent).as_deref() == Some(session) };
         if !bound { trace(usb.follow_scope_diagnostic(&conn.0, conn.1, agent)); respond(stream, outer, None); return; }
         let Ok(_modal) = MODAL.try_lock() else { trace("device_modal_busy"); respond(stream, outer, None); return; };
@@ -164,7 +209,9 @@ mod unix {
         let _ = stream.set_read_timeout(Some(Duration::from_millis(10)));
         let start = Instant::now();
         while active {
-            if usb.approval_connection().as_ref() != Some(&conn) || usb.exact_follow_session(&conn.0, conn.1, agent).as_deref() != Some(session) || start.elapsed() >= Duration::from_secs(90) { break; }
+            if usb.approval_connection().as_ref() != Some(&conn)
+                || (!direct_mcp && usb.exact_follow_session(&conn.0, conn.1, agent).as_deref() != Some(session))
+                || start.elapsed() >= Duration::from_secs(90) { break; }
             match rx.try_recv() {
                 Ok(action) => {
                     let screen = match model.screen() { Ok(v) => v, Err(_) => break };
@@ -197,7 +244,8 @@ mod unix {
         }
         if let Ok(mut p) = pending().lock() { if p.as_ref().is_some_and(|p| p.id == id) { p.take(); } }
         let _ = usb.send_approval_bound(&conn.0, conn.1, "question/cancel", &json!({"requestId":id}));
-        if usb.approval_connection().as_ref() != Some(&conn) || usb.exact_follow_session(&conn.0, conn.1, agent).as_deref() != Some(session) { result = None; }
+        if usb.approval_connection().as_ref() != Some(&conn)
+            || (!direct_mcp && usb.exact_follow_session(&conn.0, conn.1, agent).as_deref() != Some(session)) { result = None; }
         trace(if result.is_some() { "decision_returned" } else { "no_decision" });
         respond(stream, outer, result);
     }
@@ -265,9 +313,9 @@ mod unix {
             let other = usb.clone();
             let setter = std::thread::spawn(move || { std::thread::sleep(Duration::from_millis(80)); other.question_test_switch_session("session-a"); });
             let conn = ("test-board".to_string(), 1);
-            assert!(wait_for_question_scope(&usb, &conn, "session-a", Duration::from_millis(500)));
+            assert!(wait_for_question_scope(&usb, &conn, "workbuddy", "session-a", Duration::from_millis(500)));
             setter.join().unwrap();
-            assert!(!wait_for_question_scope(&usb, &conn, "other", Duration::from_millis(500)));
+            assert!(!wait_for_question_scope(&usb, &conn, "workbuddy", "other", Duration::from_millis(500)));
         }
         #[test] fn javascript_hook_contract_round_trips_through_native_relay() {
             let (usb, frames) = UsbSerialManager::question_test_connection("session-a");
@@ -401,8 +449,8 @@ mod unix {
                 let mut client = client;
                 write!(client,"POST /workbuddy/question HTTP/1.1\r\nContent-Length: {}\r\n\r\n{}",body.len(),body).unwrap();
             });
-            let (_, is_question, _, parsed) = read_request(server).expect("valid bounded request");
-            assert!(is_question && decode_question(&parsed).is_some());
+            let (_, kind, _, parsed) = read_request(server).expect("valid bounded request");
+            assert!(kind == RouteKind::Question && decode_question(&parsed).is_some());
             writer.join().unwrap();
         }
         #[test] fn question_contract_rejects_hidden_or_duplicate_data() {
@@ -450,6 +498,66 @@ mod unix {
                 model.apply_action("wb-test", "s", rev, "next").unwrap();
                 pages += 1;
             }
+        }
+        #[test] fn codex_and_antigravity_and_gemini_questions_route_and_answer() {
+            for (route, agent, session) in [
+                ("/codex/question", "codex", "codex-s1"),
+                ("/antigravity/question", "antigravity", "ag-conv-1"),
+                ("/gemini-app/question", "gemini-app", "gemini-app"),
+            ] {
+                let (usb, frames) = UsbSerialManager::question_test_connection(session);
+                usb.question_test_switch_agent(if agent == "gemini-app" { "codex" } else { agent });
+                let (mut client, server) = UnixStream::pair().unwrap();
+                client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let worker = std::thread::spawn(move || handle(server, usb));
+                let body = json!({"requestId":"0123456789abcdef0123456789abcdef", "request":{
+                    "sessionId": session, "callId":"call-1", "questions":[{
+                        "id":"q0","question":"选择方案？","header":"方案","multiSelect":false,
+                        "options":[{"label":"方案A","description":"稳妥"},{"label":"方案B","description":"激进"}]
+                    }]
+                }}).to_string();
+                write!(client,"POST {route} HTTP/1.1\r\nContent-Length: {}\r\n\r\n{}",body.len(),body).unwrap();
+                loop {
+                    let frame = frames.recv_timeout(Duration::from_secs(3)).expect("question screen");
+                    if frame["topic"] != "question/screen" { continue; }
+                    let page = &frame["payload"];
+                    let action = if page["kind"] == "option" && page["optionIndex"] == 1 {
+                        if page["selected"] == true { "confirm" } else { "select" }
+                    } else { "next" };
+                    assert!(device_action(&json!({"requestId":page["requestId"],"sessionId":page["sessionId"],"revision":page["revision"],"action":action})));
+                    if action == "confirm" { break; }
+                }
+                let mut response = String::new(); client.read_to_string(&mut response).unwrap();
+                let response: Value = serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap();
+                assert_eq!(response["answers"][0]["selected"][0], "方案B");
+                worker.join().unwrap();
+            }
+        }
+        #[test] fn antigravity_run_command_permission_routes_and_approves() {
+            let (usb, frames) = UsbSerialManager::question_test_connection("ag-s1");
+            usb.question_test_switch_agent("antigravity");
+            let (mut client, server) = UnixStream::pair().unwrap();
+            client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let worker = std::thread::spawn(move || handle(server, usb));
+            let body = json!({"requestId":"fedcba9876543210fedcba9876543210", "request":{
+                "sessionId":"ag-s1", "callId":"toolu-1", "tool":"run_command", "cwd":"/tmp",
+                "inputJson":"{\"CommandLine\":\"npm test\"}"
+            }}).to_string();
+            write!(client,"POST /antigravity/permission HTTP/1.1\r\nContent-Length: {}\r\n\r\n{}",body.len(),body).unwrap();
+            loop {
+                let frame = frames.recv_timeout(Duration::from_secs(3)).expect("ag approval screen");
+                if frame["topic"] != "question/screen" { continue; }
+                let page = &frame["payload"];
+                let action = if page["kind"] == "option" && page["optionIndex"] == 0 {
+                    if page["selected"] == true { "confirm" } else { "select" }
+                } else { "next" };
+                assert!(device_action(&json!({"requestId":page["requestId"],"sessionId":page["sessionId"],"revision":page["revision"],"action":action})));
+                if action == "confirm" { break; }
+            }
+            let mut response = String::new(); client.read_to_string(&mut response).unwrap();
+            let response: Value = serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap();
+            assert_eq!(response["decision"], "allow");
+            worker.join().unwrap();
         }
     }
 }

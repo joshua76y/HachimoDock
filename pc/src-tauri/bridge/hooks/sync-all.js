@@ -33,6 +33,9 @@ function syncAllHooks(options = {}) {
   if (options.syncWorkBuddy === true) {
     run("workbuddy", () => require("./workbuddy-install.js").syncWorkBuddyHooks());
   }
+  if (options.syncAntigravity === true) {
+    run("antigravity", () => require("./antigravity-install.js").syncAntigravityHooks());
+  }
 
   return outcomes;
 

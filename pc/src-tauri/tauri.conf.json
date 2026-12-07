@@ -54,6 +54,7 @@
       "bridge/packages/agent-session-bus/src": "bridge/packages/agent-session-bus/src",
       "bridge/agents": "bridge/agents",
       "bridge/hooks": "bridge/hooks",
+      "bridge/mcp": "bridge/mcp",
       "bridge/packages/clawd-backend-service/node_modules": "bridge/packages/clawd-backend-service/node_modules",
       "../skills/petui": "skills/petui",
       "../scripts/voice-runtime-resources.mjs": "tools/voice-runtime-resources.mjs",

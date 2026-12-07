@@ -46,6 +46,8 @@ const AGENT_ICONS = {
   mimocode: Braces,
   workbuddy: Code,
   "deepseek-harness": Braces,
+  antigravity: Zap,
+  "gemini-app": Zap,
 };
 
 export const DSH_APPROVAL_NEVER_TIMEOUT_MS = 99999;

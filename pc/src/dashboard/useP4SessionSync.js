@@ -33,6 +33,8 @@ const P4_AGENT_CARD_LABELS = Object.freeze({
   "deepseek-harness": "DEEPSEEK",
   mimocode: "MIMOCODE",
   openclaw: "OPENCLAW",
+  antigravity: "ANTIGRAVITY",
+  "gemini-app": "GEMINI",
 });
 
 export function createMissingSessionNoticeGate() {

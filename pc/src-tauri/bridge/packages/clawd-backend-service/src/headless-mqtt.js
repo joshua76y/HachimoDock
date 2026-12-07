@@ -35,7 +35,7 @@ const SPEECH_EXPIRES_MS = 30000;
 const ED25519_SPKI_PREFIX = Buffer.from("302a300506032b6570032100", "hex");
 const STATUS_VALUES = new Set(["idle", "working", "speaking", "done", "reply_complete", "error", "waiting_user"]);
 const LEGACY_WORKING_STATUS_VALUES = new Set(["thinking", "tool_running"]);
-const KNOWN_AGENT_SOURCES = ["codex", "claude-code", "openclaw", "mimocode", "workbuddy"];
+const KNOWN_AGENT_SOURCES = ["codex", "claude-code", "openclaw", "mimocode", "workbuddy", "antigravity", "gemini-app"];
 
 function requireOptional(name) {
   try {
@@ -1680,7 +1680,11 @@ function publishClawdState(config, payload) {
       ? buildMiMoCodeHookDisplay(payload, status, event)
       : source === "workbuddy"
         ? buildWorkBuddyHookDisplay(payload, status, event)
-        : undefined;
+        : source === "antigravity"
+          ? buildAntigravityHookDisplay(payload, status, event)
+          : source === "gemini-app"
+            ? buildGeminiAppHookDisplay(payload, status, event)
+            : undefined;
   const explicitSessionTitle = compactHookText(payload.session_title, 160);
   const sessionTitle = explicitSessionTitle
     || (display && display.title)
@@ -1777,6 +1781,24 @@ function buildWorkBuddyHookDisplay(payload, status, event) {
   return { title: "WorkBuddy", content, status, event, updatedAtMs: Date.now() };
 }
 
+function buildAntigravityHookDisplay(payload, status, event) {
+  const content = compactHookText(payload?.display_content, 240) || {
+    working: event === "PreToolUse" ? "正在执行工具" : "正在思考",
+    speaking: "正在回复", waiting_user: "等待确认", done: "已完成",
+    error: "执行失败", idle: "等待任务", sleeping: "会话已结束",
+  }[status] || "正在处理";
+  return { title: "Antigravity", content, status, event, updatedAtMs: Date.now() };
+}
+
+function buildGeminiAppHookDisplay(payload, status, event) {
+  const content = compactHookText(payload?.display_content, 240) || {
+    working: "正在思考",
+    speaking: "正在回复", waiting_user: "等待确认", done: "已完成",
+    error: "执行失败", idle: "等待任务", sleeping: "会话已结束",
+  }[status] || "正在处理";
+  return { title: "Gemini App", content, status, event, updatedAtMs: Date.now() };
+}
+
 function publishPermissionRequest(config, payload) {
   const out = {
     source: "claude-code",
@@ -1812,6 +1834,7 @@ function syncHooks(port, autoStart, options = {}) {
       syncLegacyHooks: options.syncLegacyHooks !== false,
       syncMiMoCode: options.syncMiMoCode === true,
       syncWorkBuddy: options.syncWorkBuddy === true,
+      syncAntigravity: options.syncAntigravity === true,
     },
   });
   worker.once("message", logHookSyncOutcomes);
@@ -2222,6 +2245,14 @@ function resolveConfig() {
       enabled: parseCsvEnv("CLAWD_ENABLED_AGENTS", []).includes("workbuddy")
         || getEnv("CLAWD_SELECTED_AGENT_ID", "") === "workbuddy",
     },
+    antigravity: {
+      enabled: parseCsvEnv("CLAWD_ENABLED_AGENTS", []).includes("antigravity")
+        || getEnv("CLAWD_SELECTED_AGENT_ID", "") === "antigravity",
+    },
+    geminiApp: {
+      enabled: parseCsvEnv("CLAWD_ENABLED_AGENTS", []).includes("gemini-app")
+        || getEnv("CLAWD_SELECTED_AGENT_ID", "") === "gemini-app",
+    },
     openclawState: {
       idleTimeoutMs: Math.max(1000, getEnvInt("STATUS_IDLE_TIMEOUT_MS", 15000)),
       idleWatchTickMs: Math.max(500, getEnvInt("STATUS_IDLE_WATCH_TICK_MS", 1000)),
@@ -2354,7 +2385,7 @@ async function main() {
     port: config.http.port,
     strictPort: config.http.strictPort,
     publisher,
-    onState: config.http.syncHooks || config.mimocode.enabled || config.workbuddy.enabled
+    onState: config.http.syncHooks || config.mimocode.enabled || config.workbuddy.enabled || config.antigravity.enabled || config.geminiApp.enabled
       ? (payload) => publishClawdState({
           publisher,
           metricsTracker,
@@ -2433,11 +2464,12 @@ async function main() {
     mockButtonInjectPath: "http://127.0.0.1:" + port + "/mock-button-inject",
   });
 
-  if (config.http.syncHooks || config.mimocode.enabled || config.workbuddy.enabled) {
+  if (config.http.syncHooks || config.mimocode.enabled || config.workbuddy.enabled || config.antigravity.enabled) {
     syncHooks(port, config.http.autoStartHook, {
       syncLegacyHooks: config.http.syncHooks,
       syncMiMoCode: config.mimocode.enabled,
       syncWorkBuddy: config.workbuddy.enabled,
+      syncAntigravity: config.antigravity.enabled,
     });
   } else {
     log("info", "hook sync skipped", {

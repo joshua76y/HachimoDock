@@ -54,8 +54,37 @@ function requestCodexDecision(socketPath, payload, timeoutMs = 95000) {
   return requestResult(socketPath, payload, "/codex/permission", timeoutMs,
     value => value.decision === "allow" || value.decision === "deny" ? value.decision : null);
 }
+function requestCodexQuestion(socketPath, payload, timeoutMs = 95000, signal) {
+  return requestResult(socketPath, payload, "/codex/question", timeoutMs,
+    value => Array.isArray(value.answers) ? { answers: value.answers } : null, signal);
+}
+function requestAntigravityDecision(socketPath, payload, timeoutMs = 95000) {
+  return requestResult(socketPath, payload, "/antigravity/permission", timeoutMs,
+    value => value.decision === "allow" || value.decision === "deny" ? value.decision : null);
+}
+function requestAntigravityQuestion(socketPath, payload, timeoutMs = 95000, signal) {
+  return requestResult(socketPath, payload, "/antigravity/question", timeoutMs,
+    value => Array.isArray(value.answers) ? { answers: value.answers } : null, signal);
+}
+function requestGeminiAppQuestion(socketPath, payload, timeoutMs = 95000, signal) {
+  return requestResult(socketPath, payload, "/gemini-app/question", timeoutMs,
+    value => Array.isArray(value.answers) ? { answers: value.answers } : null, signal);
+}
+function pushGeminiAppBubble(socketPath, text, timeoutMs = 3000) {
+  return requestResult(socketPath, { text }, "/gemini-app/bubble", timeoutMs,
+    value => value.ok === true);
+}
 function requestQuestion(socketPath, payload, timeoutMs = 95000, signal) {
   return requestResult(socketPath, payload, "/workbuddy/question", timeoutMs,
     value => Array.isArray(value.answers) ? { answers: value.answers } : null, signal);
 }
-module.exports = { requestDecision, requestCodexDecision, requestQuestion };
+module.exports = {
+  requestDecision,
+  requestCodexDecision,
+  requestCodexQuestion,
+  requestAntigravityDecision,
+  requestAntigravityQuestion,
+  requestGeminiAppQuestion,
+  pushGeminiAppBubble,
+  requestQuestion,
+};

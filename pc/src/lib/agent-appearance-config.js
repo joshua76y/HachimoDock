@@ -42,6 +42,16 @@ export const FIXED_AGENT_OPTIONS = [
     label: "WorkBuddy",
     detail: "WorkBuddy 状态与气泡跟随；向当前可见对话追加语音草稿",
   },
+  {
+    id: "antigravity",
+    label: "Antigravity",
+    detail: "Antigravity 状态与气泡跟随、设备端提问框与命令授权、按键语音输入",
+  },
+  {
+    id: "gemini-app",
+    label: "Gemini App",
+    detail: "Gemini 桌面端按键语音输入与本地 MCP 设备提问框/气泡联动",
+  },
 ];
 
 export function loadEnabledAgents() {

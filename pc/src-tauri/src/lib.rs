@@ -1252,7 +1252,9 @@ fn device_voice_target_is_current(context: &DeviceVoiceContext) -> bool {
         return agent_id == context.target.agent_id;
     }
     #[cfg(target_os = "macos")]
-    if context.target.agent_id == "mimocode" {
+    if context.target.agent_id == "mimocode"
+        || matches!(context.target.agent_id.as_str(), "antigravity" | "gemini-app")
+    {
         if let Ok(binding) = p4_session_binding().lock() {
             if binding.board_device_id == context.target.board_device_id
                 && binding.agent_id == context.target.agent_id
@@ -1327,7 +1329,9 @@ fn claim_device_voice_final(final_handled: &AtomicBool) -> bool {
 
 fn device_voice_composer_mode(context: &DeviceVoiceContext) -> &'static str {
     #[cfg(target_os = "macos")]
-    if context.target.agent_id == "mimocode" {
+    if context.target.agent_id == "mimocode"
+        || matches!(context.target.agent_id.as_str(), "antigravity" | "gemini-app")
+    {
         return if context
             .focused_text_target
             .lock()
@@ -1689,7 +1693,10 @@ fn finalize_device_voice_final(
     let _ = context.emitter.emit("usb-audio-stream", event);
 
     #[cfg(target_os = "macos")]
-    if context.target.agent_id == "mimocode" {
+    if context.target.agent_id == "mimocode"
+        || matches!(context.target.agent_id.as_str(), "antigravity" | "gemini-app")
+    {
+        let label = usb_source_display_name(&context.target.agent_id);
         let target = context
             .focused_text_target
             .lock()
@@ -1702,7 +1709,7 @@ fn finalize_device_voice_final(
                 .map(|value| value.clone())
                 .unwrap_or_default();
             let unavailable =
-                "MiMoCode 当前光标未定位，本次语音未写入；请先点击终端输入位置".to_string();
+                format!("{label} 当前光标未定位，本次语音未写入；请先点击输入位置");
             report_device_voice_delivery_failure(
                 &context,
                 revision,
@@ -2075,7 +2082,10 @@ fn confirm_pending_device_voice_draft(topic: &str, payload: &serde_json::Value) 
     emit_device_voice_transcript(&context, "submitting", revision, &text, true, true, "");
 
     #[cfg(target_os = "macos")]
-    if context.target.agent_id == "mimocode" {
+    if context.target.agent_id == "mimocode"
+        || matches!(context.target.agent_id.as_str(), "antigravity" | "gemini-app")
+    {
+        let label = usb_source_display_name(&context.target.agent_id);
         let target = context
             .focused_text_target
             .lock()
@@ -2086,8 +2096,8 @@ fn confirm_pending_device_voice_draft(topic: &str, payload: &serde_json::Value) 
                 &context,
                 revision,
                 &text,
-                "MiMoCode 语音草稿的光标定位已丢失",
-                "MiMoCode 当前光标未定位，未执行确认发送",
+                &format!("{label} 语音草稿的光标定位已丢失"),
+                &format!("{label} 当前光标未定位，未执行确认发送"),
                 "FOCUSED_TEXT_INPUT_UNAVAILABLE",
             );
             return true;
@@ -2104,6 +2114,11 @@ fn confirm_pending_device_voice_draft(topic: &str, payload: &serde_json::Value) 
                         true,
                         "",
                     );
+                    let confirm_msg = if context.target.agent_id == "mimocode" {
+                        "已通过设备确认键发送 MiMoCode 语音草稿".to_string()
+                    } else {
+                        format!("已通过设备确认键发送 {label} 语音草稿")
+                    };
                     let _ = context.emitter.emit(
                         "usb-input-action-result",
                         serde_json::json!({
@@ -2114,7 +2129,7 @@ fn confirm_pending_device_voice_draft(topic: &str, payload: &serde_json::Value) 
                             "text": text,
                             "agentId": context.target.agent_id,
                             "sessionId": device_voice_session_id(&context),
-                            "message": "已通过设备确认键发送 MiMoCode 语音草稿",
+                            "message": confirm_msg,
                             "composerMode": "focused-input",
                             "composerError": "",
                         }),
@@ -2532,7 +2547,9 @@ fn continue_device_voice_context_start(context: Arc<DeviceVoiceContext>, agent_i
     emit_device_voice_transcript(&context, "listening", 0, "", false, true, "");
 
     #[cfg(target_os = "macos")]
-    if context.target.agent_id == "mimocode" {
+    if context.target.agent_id == "mimocode"
+        || matches!(context.target.agent_id.as_str(), "antigravity" | "gemini-app")
+    {
         match codex_composer::capture_focused_text_target() {
             Ok(target) => {
                 if let Ok(mut slot) = context.focused_text_target.lock() {
@@ -3984,13 +4001,15 @@ const BRIDGE_LAUNCH_AGENT_LABEL: &str = "com.petmanager.status-bridge";
 const BRIDGE_WINDOWS_STARTUP_SCRIPT_NAME: &str = "Pet Manager Status Bridge.cmd";
 const USB_STATE_MAX_AGE_MS: u64 = 10 * 60 * 1000;
 const USB_BRIDGE_SCAN_MAX_FILES: usize = 64;
-const KNOWN_USB_STATE_SOURCES: [&str; 6] = [
+const KNOWN_USB_STATE_SOURCES: [&str; 8] = [
     "claude-code",
     "codex",
     "openclaw",
     "mimocode",
     "deepseek-harness",
     "workbuddy",
+    "antigravity",
+    "gemini-app",
 ];
 #[cfg(windows)]
 const CREATE_NO_WINDOW_FLAG: u32 = 0x08000000;
@@ -8239,6 +8258,84 @@ fn detect_dsh_with_home(home: Option<&Path>) -> DetectedAgent {
     }
 }
 
+fn detect_antigravity() -> DetectedAgent {
+    let home = get_home_dir().unwrap_or_default();
+    let gemini_root = home.join(".gemini");
+    let ag_dir = gemini_root.join("antigravity");
+    let hooks_path = gemini_root.join("config").join("hooks.json");
+    let mut apps: Vec<PathBuf> = Vec::new();
+    #[cfg(target_os = "macos")]
+    apps.extend([
+        PathBuf::from("/Applications/Antigravity.app"),
+        home.join("Applications/Antigravity.app"),
+    ]);
+    let app = apps.into_iter().find(|p| p.exists());
+    let cli = find_agent_executable("agy", Some(&home), &[".local/bin/agy"], "agy.exe");
+    let detected = app.is_some() || cli.is_some() || ag_dir.is_dir();
+    let ready = detected && gemini_root.is_dir();
+    DetectedAgent {
+        id: "antigravity".into(),
+        label: "Antigravity".into(),
+        detected,
+        ready,
+        status: if ready {
+            "ready"
+        } else if detected {
+            "needs_setup"
+        } else {
+            "not_found"
+        }
+        .into(),
+        detail: if ready {
+            "支持状态与气泡跟随、设备端提问框与命令授权、macOS 按键语音输入"
+        } else if detected {
+            "已检测到 Antigravity；请先启动一次以初始化 ~/.gemini 目录"
+        } else {
+            "未检测到 Antigravity"
+        }
+        .into(),
+        command_path: cli
+            .or_else(|| app.map(|p| p.to_string_lossy().into_owned()))
+            .unwrap_or_default(),
+        config_path: hooks_path.to_string_lossy().into_owned(),
+        activity_path: ag_dir.to_string_lossy().into_owned(),
+        can_sync_hook: ready,
+    }
+}
+
+fn detect_gemini_app() -> DetectedAgent {
+    let home = get_home_dir().unwrap_or_default();
+    let mut apps: Vec<PathBuf> = Vec::new();
+    #[cfg(target_os = "macos")]
+    apps.extend([
+        PathBuf::from("/Applications/Gemini.app"),
+        home.join("Applications/Gemini.app"),
+    ]);
+    let app = apps.into_iter().find(|p| p.exists());
+    let data_dir = home.join("Library/Application Support/com.google.GeminiMacOS/Data");
+    let detected = app.is_some();
+    let ready = detected;
+    DetectedAgent {
+        id: "gemini-app".into(),
+        label: "Gemini App".into(),
+        detected,
+        ready,
+        status: if ready { "ready" } else { "not_found" }.into(),
+        detail: if ready {
+            "支持 macOS 按键语音输入，并通过本地 Hachimo MCP 服务推送设备气泡与提问框"
+        } else {
+            "未检测到 Gemini.app"
+        }
+        .into(),
+        command_path: app
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        config_path: data_dir.to_string_lossy().into_owned(),
+        activity_path: String::new(),
+        can_sync_hook: false,
+    }
+}
+
 fn detect_local_agents_inner() -> Result<AgentDiscoveryResponse, String> {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -8252,6 +8349,8 @@ fn detect_local_agents_inner() -> Result<AgentDiscoveryResponse, String> {
         detect_mimocode(),
         detect_dsh(),
         detect_workbuddy(),
+        detect_antigravity(),
+        detect_gemini_app(),
     ];
 
     Ok(AgentDiscoveryResponse {
@@ -11184,6 +11283,8 @@ fn normalize_agent_id(value: &str) -> Option<String> {
         "mimo" | "mimo-code" | "mimocode" => Some("mimocode".to_string()),
         "deepseek-harness" | "deepseek" | "dsh" => Some("deepseek-harness".to_string()),
         "workbuddy" | "work-buddy" => Some("workbuddy".to_string()),
+        "antigravity" | "agy" => Some("antigravity".to_string()),
+        "gemini-app" | "geminiapp" => Some("gemini-app".to_string()),
         "copilot" | "copilot-cli" => Some("copilot-cli".to_string()),
         "gemini" | "gemini-cli" => Some("gemini-cli".to_string()),
         "cursor" => Some("cursor".to_string()),
@@ -11670,9 +11771,11 @@ fn score_usb_source(source: &str) -> i32 {
         // breaks exact state/ts ties between sources.
         "codex" => 30,
         "deepseek-harness" => 25,
+        "antigravity" => 22,
         "claude-code" => 20,
         "mimocode" => 15,
         "workbuddy" => 15,
+        "gemini-app" => 12,
         "openclaw" => 10,
         _ => 0,
     }
@@ -11726,6 +11829,8 @@ fn usb_source_display_name(source: &str) -> String {
         "mimo" | "mimo-code" | "mimocode" => "MiMoCode".to_string(),
         "deepseek-harness" | "deepseek" | "dsh" => "DeepSeek Harness".to_string(),
         "workbuddy" | "work-buddy" => "WorkBuddy".to_string(),
+        "antigravity" | "agy" => "Antigravity".to_string(),
+        "gemini-app" | "geminiapp" => "Gemini App".to_string(),
         other if !other.is_empty() => other.to_string(),
         _ => "桌宠".to_string(),
     }
@@ -13319,6 +13424,8 @@ fn selected_agent_to_channel_id(value: &str) -> String {
         "mimocode" => "mimocode".to_string(),
         "deepseek-harness" => "deepseek-harness".to_string(),
         "workbuddy" => "workbuddy".to_string(),
+        "antigravity" => "antigravity".to_string(),
+        "gemini-app" => "gemini-app".to_string(),
         _ => DEFAULT_PET_CHANNEL_ID.to_string(),
     }
 }
@@ -13331,6 +13438,8 @@ fn normalize_pet_channel_id(value: String) -> String {
         "mimocode" => "mimocode".to_string(),
         "deepseek-harness" | "deepseek" | "dsh" => "deepseek-harness".to_string(),
         "workbuddy" => "workbuddy".to_string(),
+        "antigravity" | "agy" => "antigravity".to_string(),
+        "gemini-app" | "geminiapp" => "gemini-app".to_string(),
         "cursor" => "cursor".to_string(),
         _ => DEFAULT_PET_CHANNEL_ID.to_string(),
     }
