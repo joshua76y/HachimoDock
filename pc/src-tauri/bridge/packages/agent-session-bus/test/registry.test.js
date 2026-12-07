@@ -64,3 +64,40 @@ test("statusAll returns one entry per adapter", async () => {
   assert.deepEqual(out.map((s) => s.agentId).sort(), ["a", "b"]);
   assert.ok(out.every((s) => s.ready === true));
 });
+
+test("independent agent probes start concurrently and duplicate probes coalesce", async () => {
+  const started = [];
+  const releases = {};
+  const adapter = id => ({ agentId: id, isAvailable: () => {
+    started.push(id);
+    return new Promise(resolve => { releases[id] = resolve; });
+  } });
+  const registry = new AdapterRegistry({ adapters: [adapter("slow"), adapter("fast")] });
+  const first = registry.statusAll({ fresh: true });
+  const concurrent = registry.statusOne("slow", { fresh: true });
+  await new Promise(resolve => setImmediate(resolve));
+  try {
+    assert.deepEqual(started, ["slow", "fast"]);
+  } finally {
+    for (const release of Object.values(releases)) release({ ready: true });
+  }
+  const [all, one] = await Promise.all([first, concurrent]);
+  assert.deepEqual(all.map(status => status.ready), [true, true]);
+  assert.equal(one.ready, true);
+});
+
+test("slow cold probe reports pending without hiding a ready agent and later refreshes", async () => {
+  let release;
+  let slowCalls = 0;
+  const slow = { agentId: "slow", isAvailable: () => { slowCalls++; return new Promise(r => { release = r; }); } };
+  const fast = { agentId: "fast", isAvailable: async () => ({ ready: true }) };
+  const registry = new AdapterRegistry({ adapters: [slow, fast] });
+  const result = await registry.statusAll();
+  assert.equal(result[0].ready, false);
+  assert.equal(result[0].reason, "正在检测客户端");
+  assert.equal(result[1].ready, true);
+  release({ ready: true });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal((await registry.statusOne("slow")).ready, true);
+  assert.equal(slowCalls, 1);
+});
