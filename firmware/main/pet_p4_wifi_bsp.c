@@ -214,27 +214,52 @@ esp_err_t pet_p4_wifi_init(const char *ssid, const char *password) {
   ESP_RETURN_ON_ERROR(esp_wifi_set_config(WIFI_IF_STA, &wc), TAG, "设置 WiFi 配置失败");
   ESP_RETURN_ON_ERROR(esp_wifi_start(), TAG, "启动 WiFi 失败");
 
-  /* RLCD 血泪教训：set_ps 必须在 esp_wifi_start() 之后，否则返回
-   * ESP_ERR_WIFI_NOT_STARTED 会中断整个初始化。省电模式会让大块传输
-   * 被 DTIM 拖住（语音 / 截图明显卡顿），这里关掉。 */
-  esp_err_t ps_err = esp_wifi_set_ps(WIFI_PS_NONE);
-  if (ps_err != ESP_OK) {
-    ESP_LOGW(TAG, "关闭 WiFi 省电失败（remote 下可能不支持）: %s", esp_err_to_name(ps_err));
-  }
-
   /* 链路异常时驱动会每 100ms 刷一条 `wifi:m f null`，淹没 UART0 协议通道。 */
   esp_log_level_set("wifi", ESP_LOG_ERROR);
 
   s_started = true;
   ESP_LOGI(TAG, "正在连接 SSID=\"%s\" ...", ssid);
-#if PET_P4_BLE_SHORTCUT
-  static bool s_ble_started;
-  if (!s_ble_started) {
-    s_ble_started = true;
-    ble_budget_probe();
+#if PET_P4_BLE_SHORTCUT && CONFIG_BT_NIMBLE_ENABLED
+  pet_ble_keyboard_load();
+  if (pet_ble_keyboard_enabled()) {
+    pet_p4_ble_ensure_started();
+  } else {
+    /* BLE 未启用时关闭 Wi-Fi 省电以保证语音/TCP 最低延迟；
+     * 一旦按需启用 BLE，pet_p4_ble_ensure_started() 会切回 WIFI_PS_MIN_MODEM。 */
+    esp_err_t ps_err = esp_wifi_set_ps(WIFI_PS_NONE);
+    if (ps_err != ESP_OK) {
+      ESP_LOGW(TAG, "关闭 WiFi 省电失败（remote 下可能不支持）: %s", esp_err_to_name(ps_err));
+    }
+  }
+#else
+  esp_err_t ps_err = esp_wifi_set_ps(WIFI_PS_NONE);
+  if (ps_err != ESP_OK) {
+    ESP_LOGW(TAG, "关闭 WiFi 省电失败（remote 下可能不支持）: %s", esp_err_to_name(ps_err));
   }
 #endif
   return ESP_OK;
+}
+
+void pet_p4_ble_ensure_started(void) {
+#if PET_P4_BLE_SHORTCUT && CONFIG_BT_NIMBLE_ENABLED
+  static bool s_ble_started;
+  if (s_ble_started) return;
+  if (!s_started) {
+    /* 若未配置 Wi-Fi 凭据，先幂等拉起 ESP-Hosted SDIO 通道 */
+    if (esp_hosted_init() != ESP_OK) {
+      ESP_LOGW(TAG, "ESP-Hosted 未就绪，跳过 BLE 初始化");
+      return;
+    }
+  } else {
+    /* ESP32-C6 单射频 Wi-Fi + BLE 共存要求 MIN_MODEM，禁止 WIFI_PS_NONE */
+    esp_err_t ps_err = esp_wifi_set_ps(WIFI_PS_MIN_MODEM);
+    if (ps_err != ESP_OK) {
+      ESP_LOGW(TAG, "切换 WiFi 共存省电模式失败: %s", esp_err_to_name(ps_err));
+    }
+  }
+  s_ble_started = true;
+  ble_budget_probe();
+#endif
 }
 
 bool pet_p4_wifi_is_connected(void) {

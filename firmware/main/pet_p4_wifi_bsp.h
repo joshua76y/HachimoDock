@@ -43,6 +43,10 @@ esp_err_t pet_p4_wifi_start_from_nvs(void);
  * 无凭据返回空串（调用方回退到 USB / 断开）。 */
 void pet_p4_wifi_describe(char *buf, size_t len);
 
+/* 按需启动板载 ESP32-C6 上的 NimBLE BLE 栈，并自动将 Wi-Fi 切换为
+ * WIFI_PS_MIN_MODEM 以满足单射频 Wi-Fi+BLE 软件共存要求。 */
+void pet_p4_ble_ensure_started(void);
+
 #ifdef __cplusplus
 }
 #endif

@@ -2168,7 +2168,8 @@ void app_main(void) {
   pet_p4_send_hello(&g_state, transport_send_line, NULL);
   xSemaphoreGive(g_state_mutex);
 #endif
-  pet_p4_wasm_reserve_worker();
+  /* Keep the 28 KiB internal-RAM WASM worker stack lazy until a WASM widget is
+   * actually opened or installed so Wi-Fi/SDIO/H.264 retain healthy DMA RAM. */
   pet_p4_audio_send_status();
   if (lcd_err != ESP_OK || render_err != ESP_OK
       || usb_rx_created != pdPASS || uart_rx_created != pdPASS) {

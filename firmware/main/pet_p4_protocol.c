@@ -20,6 +20,7 @@
 #include "pet_p4_component_ext.h"
 #include "pet_p4_wasm_trial.h"
 #include "pet_p4_ble_shortcut.h"
+#include "pet_p4_wifi_bsp.h"
 #include "pet_p4_ble_accessory.h"
 #include "pet_p4_wifi_bsp.h"
 #include "pet_p4_usb_native.h"
@@ -2755,6 +2756,8 @@ static cJSON *pet_p4_keyboard_config(const cJSON *request, const char *board) {
   const cJSON *old_chord = cJSON_GetObjectItemCaseSensitive(request, "expectedChord");
   const cJSON *confirm = cJSON_GetObjectItemCaseSensitive(request, "confirmPairAttempt");
   const cJSON *pair_action = cJSON_GetObjectItemCaseSensitive(request, "pairAction");
+  const cJSON *pair_flag = cJSON_GetObjectItemCaseSensitive(request, "pair");
+  const cJSON *forget_flag = cJSON_GetObjectItemCaseSensitive(request, "forget");
   const bool conditional = set_mode || set_chord || old_mode || old_chord || confirm || pair_action;
 #if CONFIG_BT_NIMBLE_ENABLED
   const bool supports_conditional = true;
@@ -2772,10 +2775,24 @@ static cJSON *pet_p4_keyboard_config(const cJSON *request, const char *board) {
   if (ok && pair_action) {
     const char *action = cJSON_GetStringValue(pair_action);
     ok = action && !confirm && !slot && !set_mode && !set_chord && !old_mode && !old_chord;
-    if (ok && !strcmp(action, "open") && !pet_ble_shortcut_paired()) pet_ble_shortcut_open_pair();
-    else if (ok && !strcmp(action, "forget") && pet_ble_shortcut_paired()) pet_ble_shortcut_forget();
-    else ok = false;
+    if (ok && !strcmp(action, "open") && !pet_ble_shortcut_paired()) {
+      pet_p4_ble_ensure_started();
+      pet_ble_shortcut_open_pair();
+    } else if (ok && !strcmp(action, "forget") && pet_ble_shortcut_paired()) {
+      pet_p4_ble_ensure_started();
+      pet_ble_shortcut_forget();
+    } else ok = false;
     error = "蓝牙配对状态已变化，请重新读取。";
+  } else if (ok && cJSON_IsTrue(forget_flag)) {
+    pet_p4_ble_ensure_started();
+    pet_ble_shortcut_forget();
+  } else if (ok && cJSON_IsTrue(pair_flag)) {
+    pet_p4_ble_ensure_started();
+    if (cJSON_IsBool(enabled)) {
+      ok = pet_ble_keyboard_set_mode(cJSON_IsTrue(enabled));
+    }
+    if (ok) pet_ble_shortcut_open_pair();
+    error = "无法启动蓝牙配对";
   } else if (ok && confirm) {
     ok = !slot && !set_mode && !set_chord && !old_mode && !old_chord &&
       keyboard_integer(confirm, INT32_MAX) && pet_ble_pair_confirm(confirm->valueint);
@@ -2786,6 +2803,7 @@ static cJSON *pet_p4_keyboard_config(const cJSON *request, const char *board) {
       (!conditional || cJSON_IsBool(old_mode));
     if (ok) {
       conflict = conditional && pet_ble_keyboard_enabled() != (bool)cJSON_IsTrue(old_mode);
+      if (!conflict && cJSON_IsTrue(value)) pet_p4_ble_ensure_started();
       ok = !conflict && pet_ble_keyboard_set_mode(cJSON_IsTrue(value));
     }
     error = "无法保存蓝牙模式";

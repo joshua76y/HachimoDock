@@ -3,6 +3,8 @@
 #include "pet_ble_accessory_values.h"
 #if PET_P4_SYSTEM_WIFI
 #include "pet_p4_device_wifi.h"
+#else
+#include "pet_p4_wifi_bsp.h"
 #endif
 #include "pet_p4_ble_shortcut.h"
 #include "esp_timer.h"
@@ -37,6 +39,9 @@ bool pet_accessory_ready(void) {
 }
 
 void pet_accessory_select(uint32_t owner, unsigned kind) {
+#if !PET_P4_SYSTEM_WIFI
+  if (owner) pet_p4_ble_ensure_started();
+#endif
   portENTER_CRITICAL(&lock);
   if (ui.owner != owner) {
     uint32_t next = ui.sequence + 1;
