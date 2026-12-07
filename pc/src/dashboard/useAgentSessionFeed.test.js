@@ -22,6 +22,20 @@ function reduce(state, action) {
   });
 }
 
+test("WorkBuddy closure immediately removes only its device card", () => {
+  const active = { id: "a", name: "任务 A", state: "working", statusUpdatedAt: 100 };
+  const other = { id: "b", name: "任务 B", state: "working", statusUpdatedAt: 100 };
+  const loaded = reduce(AGENT_SESSION_FEED_INITIAL_STATE, {
+    agentId: "workbuddy", type: "replace_snapshot", value: [active, other], nowMs: 100,
+  });
+  const closed = reduce(loaded, {
+    agentId: "workbuddy", type: "apply_event", nowMs: 200,
+    value: { id: "a", state: "idle", sessionClosed: true, statusUpdatedAt: 200 },
+  });
+  assert.deepEqual(closed.sessions.map(session => session.id), ["b"]);
+  assert.equal(closed.routingSessions.find(session => session.id === "a").sessionClosed, true);
+});
+
 test("Session feed admits active work and deduplicates an unchanged authoritative snapshot", () => {
   const working = {
     id: "session-a",
