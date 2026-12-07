@@ -63,10 +63,10 @@ test('larger OTA budget requires the actual checksum-valid generated partition t
  const table=Buffer.alloc(3072,255),subtypes={nvs:2,phy:1,ota:0,ota_0:16,ota_1:17,spiffs:130};
  lines.forEach((line,i)=>{const [name,type,sub,address,size]=line.split(',').map(x=>x.trim());const p=i*32;table.writeUInt16LE(0x50aa,p);table[p+2]=type==='app'?0:1;table[p+3]=subtypes[sub]??Number(sub);table.writeUInt32LE(Number(address),p+4);table.writeUInt32LE(Number(size),p+8);table.fill(0,p+12,p+28);table.write(name,p+12);table.writeUInt32LE(0,p+28);});
  const end=lines.length*32;table.writeUInt16LE(0xebeb,end);createHash('md5').update(table.subarray(0,end)).digest().copy(table,end+16);
- const {elf,image,budget}=sample(),expanded={...budget,otaBytes:3145728,otaHeadroomBytes:3145728-image.length};
+ const {elf,image,budget}=sample(),expanded={...budget,otaBytes:4194304,otaHeadroomBytes:4194304-image.length};
  assert.throws(()=>firmwareArtifact(elf,image,expanded),/firmware_budget_failed/);
  assert.throws(()=>firmwareArtifact(elf,image,budget,table),/firmware_budget_failed/);
- const artifact=firmwareArtifact(elf,image,expanded,table);assert.equal(artifact.partitionLayout.otaBytes,3145728);assert.equal(artifact.partitionLayout.md5Verified,true);
+ const artifact=firmwareArtifact(elf,image,expanded,table);assert.equal(artifact.partitionLayout.otaBytes,4194304);assert.equal(artifact.partitionLayout.md5Verified,true);
  const corrupt=Buffer.from(table);corrupt[32]^=1;assert.throws(()=>firmwareArtifact(elf,image,expanded,corrupt));
  assert.throws(()=>firmwareArtifact(elf,image,{...expanded,minimumOtaHeadroomBytes:131071},table),/firmware_budget_failed/);
 });

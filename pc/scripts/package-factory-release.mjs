@@ -224,31 +224,37 @@ if (manifest.bytes !== statSync(factoryPath).size || manifest.sha256 !== await s
 const storageSegment = (manifest.segments || []).find(s => s.path === "default-terrier.spiffs.bin");
 const appearanceSegment = (manifest.segments || []).find(s => s.path === "default-terrier.appearance0.bin");
 if (!storageSegment || !appearanceSegment) throw new Error("factory resource segments missing");
-const currentLayout = Number(storageSegment.offset) === 0x620000 && storageSegment.bytes === 0x8e0000
+const currentLayout = Number(storageSegment.offset) === 0x820000 && storageSegment.bytes === 0x8e0000
+  && Number(appearanceSegment.offset) === 0x1100000 && appearanceSegment.bytes === 0x880000;
+const legacy17Layout = Number(storageSegment.offset) === 0x620000 && storageSegment.bytes === 0x8e0000
   && Number(appearanceSegment.offset) === 0xf00000 && appearanceSegment.bytes === 0x880000;
 const legacy18Layout = Number(storageSegment.offset) === 0x520000 && storageSegment.bytes === 0x8e0000
   && Number(appearanceSegment.offset) === 0xe00000 && appearanceSegment.bytes === 0x900000;
 const legacy20Layout = Number(storageSegment.offset) === 0x520000 && storageSegment.bytes === 0x6e0000
   && Number(appearanceSegment.offset) === 0xc00000 && appearanceSegment.bytes === 0xa00000;
-if (!currentLayout && !legacy18Layout && !legacy20Layout) throw new Error("unrecognized factory storage/appearance layout");
+if (!currentLayout && !legacy17Layout && !legacy18Layout && !legacy20Layout) throw new Error("unrecognized factory storage/appearance layout");
 if (currentLayout) {
   const expected = {nvs:[0x9000,0x6000],phy_init:[0xf000,0x1000],
-    ota_0:[0x10000,0x300000],ota_1:[0x310000,0x300000],otadata:[0x610000,0x2000],
-    storage:[0x620000,0x8e0000],appearance0:[0xf00000,0x880000],appearance1:[0x1780000,0x880000]};
-  if (manifest.partitionLayout?.id !== "p4-storage-plus2m-ota3m-appearance17m-v2"
-    || manifest.partitionLayout.appearanceBytes !== 0x1100000
+    ota_0:[0x10000,0x400000],ota_1:[0x410000,0x400000],otadata:[0x810000,0x2000],
+    storage:[0x820000,0x8e0000],appearance0:[0x1100000,0x880000],appearance1:[0x1980000,0x680000]};
+  if (manifest.partitionLayout?.id !== "p4-storage-plus2m-ota4m-appearance15m-v3"
+    || manifest.partitionLayout.appearanceBytes !== 0xf00000
     || manifest.partitionLayout.otaUpdatesPartitionTable !== false
     || Object.entries(expected).some(([name,[offset,bytes]]) => {
       const partition = manifest.partitionLayout.partitions?.[name];
       return !partition || Number(partition.offset) !== offset || partition.bytes !== bytes;
-    })) throw new Error("17MiB factory manifest requires verified dual-3MiB partition layout metadata");
+    })) throw new Error("15MiB factory manifest requires verified dual-4MiB partition layout metadata");
+}
+if (legacy17Layout && manifest.partitionLayout?.id !== "p4-storage-plus2m-ota3m-appearance17m-v2") {
+  throw new Error("legacy 17MiB factory manifest requires verified partition layout metadata");
 }
 if (legacy18Layout && manifest.partitionLayout?.id !== "p4-storage-plus2m-appearance18m-v1") {
   throw new Error("legacy 18MiB factory manifest requires verified partition layout metadata");
 }
 const storageResourceName = `${storageSegment.offset}-${basename(storageSegment.path)}`;
 const appearanceResourceName = `${appearanceSegment.offset}-${basename(appearanceSegment.path)}`;
-const layoutLabel = currentLayout ? "17 MiB（8.5+8.5 MiB形象，双3 MiB OTA，storage 8.875 MiB）"
+const layoutLabel = currentLayout ? "15 MiB（8.5+6.5 MiB形象，双4 MiB OTA，storage 8.875 MiB）"
+  : legacy17Layout ? "legacy 17 MiB（8.5+8.5 MiB形象，双3 MiB OTA，storage 8.875 MiB）"
   : legacy18Layout ? "legacy 18 MiB（9+9 MiB形象，双2.5 MiB OTA，storage 8.875 MiB）"
   : "legacy 20 MiB（10+10 MiB形象，双2.5 MiB OTA）";
 for (const segment of manifest.segments || []) {

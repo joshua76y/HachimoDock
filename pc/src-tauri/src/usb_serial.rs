@@ -11343,7 +11343,7 @@ manager.activate_memory_test_connection();
 
     #[test]
     fn firmware_image_limit_matches_the_current_ota_partition() {
-        assert_eq!(P4_FIRMWARE_MAX_IMAGE_SIZE, 0x300000);
+        assert_eq!(P4_FIRMWARE_MAX_IMAGE_SIZE, 0x400000);
     }
 
     #[test]

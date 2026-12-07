@@ -82,7 +82,7 @@ export async function main(args){
    const r=spawnSync(python,['-m','platformio','run','-e',target],{cwd:join(repo,'firmware'),encoding:'utf8',maxBuffer:16*1024*1024,timeout:600000,
     env:{...process.env,PLATFORMIO_SETTING_ENABLE_TELEMETRY:'No',PLATFORMIO_SETTING_CHECK_PLATFORMIO_INTERVAL:'0',PLATFORMIO_SETTING_CHECK_PLATFORMS_INTERVAL:'0'}});
    writeFileSync(join(directory,`${id}.log`),(r.stdout||'')+'\n'+(r.stderr||''));return {code:r.status,signal:r.signal,error:!!r.error};
-  },artifact:target=>{const dir=join(repo,'firmware/.pio/build',target),artifact=firmwareArtifact(boundedFile(join(dir,'firmware.elf'),64*1024*1024),boundedFile(join(dir,'firmware.bin'),3145728),JSON.parse(boundedFile(join(dir,'firmware-budget.json'),2048)),boundedFile(join(dir,'partitions.bin'),4096));
+  },artifact:target=>{const dir=join(repo,'firmware/.pio/build',target),artifact=firmwareArtifact(boundedFile(join(dir,'firmware.elf'),64*1024*1024),boundedFile(join(dir,'firmware.bin'),4194304),JSON.parse(boundedFile(join(dir,'firmware-budget.json'),2048)),boundedFile(join(dir,'partitions.bin'),4096));
    artifact.rendererStack=rendererStackArtifact(JSON.parse(boundedFile(join(dir,'firmware.stack-budget.json'),32768)),artifact.elfSha256);return artifact;}});
  console.log(JSON.stringify({report:join(directory,'report.json'),status:report.status,hardwareVerified:false,releaseReady:false}));
  return report.status==='built_source_consistent'?0:2;

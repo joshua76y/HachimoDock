@@ -80,6 +80,7 @@
 #include "pet_p4_behavior.h"
 #include "pet_p4_raw_assets.h"
 #include "pet_p4_resources_device.h"
+#include "pet_p4_shared_font.h"
 
 #define PET_P4_ASSET_WIDTH 640
 static bool g_last_native_valid;
@@ -196,14 +197,10 @@ unsigned int pet_p4_renderer_message_page_count(void) {
   return __atomic_load_n(&g_message_page_count, __ATOMIC_RELAXED);
 }
 
-extern const lv_font_t pet_p4_font_cn_16_a4;
-/* 二级汉字二级字库（GB2312 二级 3008 字，A2 灰度）。与主字库同为 16px，
- * 度量一致，找不到字形时直接回退到它。 */
-extern const lv_font_t pet_p4_font_cn_16_l2;
+extern const lv_font_t pet_p4_font_cn_16;
 
 static bool pet_glyph_lookup(lv_font_glyph_dsc_t *g, uint32_t cp, uint32_t next) {
-  if (lv_font_get_glyph_dsc(&pet_p4_font_cn_16_a4, g, cp, next)) return true;
-  return lv_font_get_glyph_dsc(&pet_p4_font_cn_16_l2, g, cp, next);
+  return lv_font_get_glyph_dsc(&pet_p4_font_cn_16, g, cp, next) && !g->is_placeholder;
 }
 #include "pet_p4_font_native32.h"
 
@@ -1579,7 +1576,7 @@ static inline int scaled_glyph_baseline(const lv_font_glyph_dsc_t *glyph,int sca
   return (glyph->resolved_font->line_height-glyph->resolved_font->base_line)*scale;
 #else
   (void)glyph;
-  return (pet_p4_font_cn_16_a4.line_height-pet_p4_font_cn_16_a4.base_line)*scale;
+  return (pet_p4_font_cn_16.line_height-pet_p4_font_cn_16.base_line)*scale;
 #endif
 }
 
@@ -1653,7 +1650,7 @@ static void text_visual_bounds(const char *text, int scale, int *top, int *botto
   }
   if (!found) {
     *top = 0;
-    *bottom = pet_p4_font_cn_16_a4.line_height * (scale > 0 ? scale : 1) - 1;
+    *bottom = pet_p4_font_cn_16.line_height * (scale > 0 ? scale : 1) - 1;
   }
 }
 
@@ -1708,9 +1705,33 @@ static inline uint8_t glyph_alpha_bilinear(
   return (uint8_t) ((top * (uint32_t) (256 - wy) + bottom * (uint32_t) wy) >> 16);
 }
 
+static bool draw_shared_glyph(uint32_t cp, int x, int y, uint16_t color, bool medium) {
+  pet_shared_glyph_t glyph;
+  if (!pet_shared_font_lookup(cp, &glyph)) return false;
+  int width = glyph.width, height = glyph.height;
+  int left = glyph.left, top = 30 - height - glyph.bottom;
+  if (medium) {
+    width = (width * 3 + 3) / 4;
+    height = (height * 3 + 3) / 4;
+    left = left * 3 / 4;
+    top = top * 3 / 4;
+  }
+  uint8_t r = (uint8_t) (((color >> 11) & 0x1F) * 255 / 31);
+  uint8_t g = (uint8_t) (((color >> 5) & 0x3F) * 255 / 63);
+  uint8_t b = (uint8_t) ((color & 0x1F) * 255 / 31);
+  for (int dy = 0; dy < height; dy += 1) {
+    for (int dx = 0; dx < width; dx += 1) {
+      unsigned alpha = pet_shared_alpha(&glyph, dx, dy, medium);
+      if (alpha) blend_px(x + left + dx, y + top + dy, r, g, b, (uint8_t) alpha);
+    }
+  }
+  return true;
+}
+
 static void draw_lvgl_glyph(uint32_t codepoint, uint32_t next_codepoint, int x, int y, uint16_t color, int scale) {
   lv_font_glyph_dsc_t glyph = {0};
   if (codepoint == 0xFE0F || codepoint == 0x200D) return;
+  if (scale == 2 && draw_shared_glyph(codepoint, x, y, color, false)) return;
   if (!scaled_glyph_dsc(codepoint, next_codepoint, &glyph, &scale)) {
     if (scale < 1) scale = 1;
     if (codepoint == 0x00B7) {
@@ -1800,7 +1821,7 @@ static bool medium_glyph_visual_bounds(
   }
   lv_font_glyph_release_draw_data(&glyph);
   if (last_ink_row < first_ink_row) return false;
-  int baseline = ((pet_p4_font_cn_16_a4.line_height - pet_p4_font_cn_16_a4.base_line) * 3 + 1) / 2;
+  int baseline = ((pet_p4_font_cn_16.line_height - pet_p4_font_cn_16.base_line) * 3 + 1) / 2;
   int glyph_top = baseline - scaled_height - glyph.ofs_y * 3 / 2;
   *top = glyph_top + first_ink_row;
   *bottom = glyph_top + last_ink_row;
@@ -1829,7 +1850,7 @@ static void text_visual_bounds_medium(const char *text, int *top, int *bottom) {
   }
   if (!found) {
     *top = 0;
-    *bottom = (pet_p4_font_cn_16_a4.line_height * 3 + 1) / 2 - 1;
+    *bottom = (pet_p4_font_cn_16.line_height * 3 + 1) / 2 - 1;
   }
 }
 
@@ -1867,7 +1888,7 @@ static bool draw_native32_as_24(
     lv_font_glyph_release_draw_data(&glyph);
     return false;
   }
-  const int baseline = y + ((pet_p4_font_cn_16_a4.line_height - pet_p4_font_cn_16_a4.base_line) * 3 + 1) / 2;
+  const int baseline = y + ((pet_p4_font_cn_16.line_height - pet_p4_font_cn_16.base_line) * 3 + 1) / 2;
   const int gx0 = x + glyph.ofs_x * 3 / 4;
   const int gy0 = baseline - (glyph.box_h * 3 + 2) / 4 - glyph.ofs_y * 3 / 4;
   const int dw = (glyph.box_w * 3 + 2) / 4;
@@ -1915,6 +1936,8 @@ static void draw_lvgl_glyph_medium(
 ) {
   lv_font_glyph_dsc_t glyph = {0};
   if (codepoint == 0xFE0F || codepoint == 0x200D) return;
+  if (draw_shared_glyph(codepoint, x, y, color, true)) return;
+  if (draw_native32_as_24(codepoint, next_codepoint, x, y, color)) return;
   if (!pet_glyph_lookup(&glyph, codepoint, next_codepoint)) {
     if (codepoint == 0x00B7) {
       fill_ellipse(x + 6, y + 10, 2, 2, color);
@@ -1933,7 +1956,7 @@ static void draw_lvgl_glyph_medium(
     lv_font_glyph_release_draw_data(&glyph);
     return;
   }
-  int baseline = y + ((pet_p4_font_cn_16_a4.line_height - pet_p4_font_cn_16_a4.base_line) * 3 + 1) / 2;
+  int baseline = y + ((pet_p4_font_cn_16.line_height - pet_p4_font_cn_16.base_line) * 3 + 1) / 2;
   int gx0 = x + glyph.ofs_x * 3 / 2;
   int gy0 = baseline - (glyph.box_h * 3 + 1) / 2 - glyph.ofs_y * 3 / 2;
   int scaled_w = (glyph.box_w * 3 + 1) / 2;
@@ -5699,7 +5722,7 @@ static float app_font_cell_origin_y(float line_y,int px){
   /* p4-app-type-v1 atlas builders paint glyphs at 7/8 of the cell height.
    * Native fallback glyphs use the LVGL 16px baseline.  Put both on that
    * same baseline so a missing atlas character cannot jump within a line. */
-  float fallback_baseline=(pet_p4_font_cn_16_a4.line_height-pet_p4_font_cn_16_a4.base_line)*px/16.0f;
+  float fallback_baseline=(pet_p4_font_cn_16.line_height-pet_p4_font_cn_16.base_line)*px/16.0f;
   float atlas_baseline=px*7.0f/8.0f;
   return line_y+fallback_baseline-atlas_baseline;
 }
@@ -5842,10 +5865,23 @@ static void draw_app_glyph(uint32_t cp,uint32_t next,float x,float y,int px,uint
     x+=8*scale;cp='C';
   }
   lv_font_glyph_dsc_t g={0};
-  if(!pet_glyph_lookup(&g, cp, next)&&!pet_glyph_lookup(&g, '?', 0))return;
-  g.req_raw_bitmap=1;const uint8_t *bitmap=g.resolved_font->get_glyph_bitmap(&g,NULL);
-  if(!bitmap){lv_font_glyph_release_draw_data(&g);return;}
-  float scale=px/16.0f,gx=x+g.ofs_x*scale,gy=y+(pet_p4_font_cn_16_a4.line_height-pet_p4_font_cn_16_a4.base_line-g.box_h-g.ofs_y)*scale;
+  const uint8_t *bitmap=NULL;
+  bool using_shared=false;
+  float scale=px/16.0f,baseline=(float)(pet_p4_font_cn_16.line_height-pet_p4_font_cn_16.base_line);
+  pet_shared_glyph_t shared;
+  if(pet_shared_font_lookup(cp,&shared)){
+    g=(lv_font_glyph_dsc_t){.box_w=shared.width,.box_h=shared.height,
+      .ofs_x=shared.left,.ofs_y=shared.bottom,.format=LV_FONT_GLYPH_FORMAT_A2};
+    bitmap=shared.bits;
+    using_shared=true;
+    scale=px/32.0f;
+    baseline=30.0f;
+  } else {
+    if(!pet_glyph_lookup(&g, cp, next)&&!pet_glyph_lookup(&g, '?', 0))return;
+    g.req_raw_bitmap=1;bitmap=g.resolved_font->get_glyph_bitmap(&g,NULL);
+    if(!bitmap){lv_font_glyph_release_draw_data(&g);return;}
+  }
+  float gx=x+g.ofs_x*scale,gy=y+(baseline-g.box_h-g.ofs_y)*scale;
   int left=(int)floorf(gx)-1,top=(int)floorf(gy)-1,right=(int)ceilf(gx+g.box_w*scale)+1,bottom=(int)ceilf(gy+g.box_h*scale)+1;
 #if PET_P4_GLYPH_PIXEL_FAST
   const uint8_t cr=((color>>11)&31)*255/31,cg=((color>>5)&63)*255/63,cb=(color&31)*255/31;
@@ -5909,7 +5945,7 @@ static void draw_app_glyph(uint32_t cp,uint32_t next,float x,float y,int px,uint
     if(a>0)blend_px(xx,yy,((color>>11)&31)*255/31,((color>>5)&63)*255/63,(color&31)*255/31,(int)a);
   }
 #endif
-  lv_font_glyph_release_draw_data(&g);
+  if(!using_shared)lv_font_glyph_release_draw_data(&g);
 }
 static void draw_app_label(const pet_surface_node_t *n,const char *text,uint16_t color){
 #if PET_P4_GLYPH_ROWS

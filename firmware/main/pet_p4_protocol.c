@@ -3549,7 +3549,7 @@ void pet_p4_send_hello_for_board(const char *board_id, pet_p4_send_line_fn send_
   /* This factory layout has two 3 MiB application slots.  Keep capability
    * discovery aligned with the actual inactive-partition guard in
    * pet_p4_ota.c so clients do not reject a valid Wi-Fi OTA preflight. */
-  cJSON_AddNumberToObject(firmware_update, "maxImageBytes", 0x300000);
+  cJSON_AddNumberToObject(firmware_update, "maxImageBytes", 0x400000);
   cJSON_AddNumberToObject(firmware_update, "chunkBytes", 4 * 1024);
   cJSON_AddStringToObject(firmware_update, "checksum", "sha256");
   cJSON_AddStringToObject(firmware_update, "projectName", "pet_manager_p4_runtime");

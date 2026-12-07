@@ -1747,7 +1747,7 @@ def test_p4_rgb565_output_uses_matching_rgb_panel_order():
     assert "rgb565(184, 97, 49)" in component_center
     assert "rgb565(31, 163, 255)" not in component_center
     assert "Pre-swap red/blue" not in renderer
-    assert re.search(r'set\(PROJECT_VER "0\.7\.105-p4-r[0-9]+"\)',project)
+    assert re.search(r'set\(PROJECT_VER "0\.7\.[0-9]+-p4-r[0-9]+"\)',project)
 
 
 def test_p4_renderer_keeps_screen_visible_when_assets_are_unusable():
@@ -1784,12 +1784,12 @@ def test_p4_flash_layout_allocates_dual_3m_ota_and_17m_appearance_on_32m_flash()
     desktop = read_usb_serial_contract()
 
     assert "nvs,      data, nvs,     0x9000,   0x6000," in partitions
-    assert "ota_0,    app,  ota_0,   0x10000,  0x300000," in partitions
-    assert "ota_1,    app,  ota_1,   0x310000, 0x300000," in partitions
-    assert "otadata,  data, ota,     0x610000, 0x2000," in partitions
-    assert "storage,  data, spiffs,  0x620000, 0x8E0000," in partitions
-    assert "appearance0,data, 0x40,   0xF00000, 0x880000," in partitions
-    assert "appearance1,data, 0x41,   0x1780000,0x880000," in partitions
+    assert "ota_0,    app,  ota_0,   0x10000,  0x400000," in partitions
+    assert "ota_1,    app,  ota_1,   0x410000, 0x400000," in partitions
+    assert "otadata,  data, ota,     0x810000, 0x2000," in partitions
+    assert "storage,  data, spiffs,  0x820000, 0x8E0000," in partitions
+    assert "appearance0,data, 0x40,   0x1100000,0x880000," in partitions
+    assert "appearance1,data, 0x41,   0x1980000,0x680000," in partitions
     assert "board_build.flash_size = 32MB" in platformio
     assert "board_upload.flash_size = 32MB" in platformio
     assert "CONFIG_ESPTOOLPY_FLASHSIZE_32MB=y" in sdkconfig
@@ -1801,15 +1801,15 @@ def test_p4_flash_layout_allocates_dual_3m_ota_and_17m_appearance_on_32m_flash()
     assert "factory-flash -Port $Port -FactoryReset" in migration
     assert "Get-FileHash" in migration
     assert "device already uses an A/B partition table" in migration
-    assert "P4_FIRMWARE_MAX_IMAGE_SIZE: usize = 0x300000" in desktop
-    assert 'cJSON_AddNumberToObject(firmware_update, "maxImageBytes", 0x300000)' in protocol
-    assert "| `ota_0` | `0x010000` | 3 MiB |" in runtime_readme
-    assert "| `ota_1` | `0x310000` | 3 MiB |" in runtime_readme
-    assert "| `storage` | `0x620000` | 8.875 MiB |" in runtime_readme
-    assert "| `appearance0` | `0xF00000` | 8.5 MiB |" in runtime_readme
-    assert "| `appearance1` | `0x1780000` | 8.5 MiB |" in runtime_readme
+    assert "P4_FIRMWARE_MAX_IMAGE_SIZE: usize = 0x400000" in desktop
+    assert 'cJSON_AddNumberToObject(firmware_update, "maxImageBytes", 0x400000)' in protocol
+    assert "| `ota_0` | `0x010000` | 4 MiB |" in runtime_readme
+    assert "| `ota_1` | `0x410000` | 4 MiB |" in runtime_readme
+    assert "| `storage` | `0x820000` | 8.875 MiB |" in runtime_readme
+    assert "| `appearance0` | `0x1100000` | 8.5 MiB |" in runtime_readme
+    assert "| `appearance1` | `0x1980000` | 6.5 MiB |" in runtime_readme
     assert ".\\tools\\migrate_to_ab.ps1 -Port COM5 -FactoryReset" in runtime_readme
-    assert "inactive 3MiB OTA slot" in protocol_doc
+    assert "inactive 4MiB OTA slot" in protocol_doc
     assert "two 4MB OTA slots" not in runtime_readme
     assert "two 4MiB OTA slots" not in runtime_readme
     assert "16MB SPIFFS volume" not in runtime_readme
@@ -1832,7 +1832,7 @@ def test_p4_ab_firmware_ota_is_verified_acknowledged_and_exposed_by_pc():
     tauri_config = read_workspace("pc/src-tauri/tauri.conf.json")
     resource_preflight = read_workspace("pc/scripts/prepare-desktop-resources.mjs")
 
-    assert re.search(r'set\(PROJECT_VER "0\.7\.105-p4-r[0-9]+"\)',project)
+    assert re.search(r'set\(PROJECT_VER "0\.7\.[0-9]+-p4-r[0-9]+"\)',project)
     assert "esp_app_get_description()" in protocol
     assert "PET_P4_FW_VERSION" not in protocol
     assert '"pet_p4_ota.c"' in cmake

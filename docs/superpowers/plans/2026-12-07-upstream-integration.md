@@ -20,3 +20,7 @@
 - 开发板已通过 USB OTA 更新至 `0.7.106-p4-r216`；重启后只读查询确认镜像状态 valid，组件清单无警告、原存储用量未变。该固件仅包含已完成的无线恢复改动，不能视为全部上游功能已移植。
 - 正式固件镜像为 3,005,056 字节，距离 3 MiB OTA 分区末尾 140,672 字节；按既有 128 KiB 预留规则仅余 9,600 字节。未经测试不更改分区布局或移除现有功能。
 - 上游预测字体解码器对当前全部字形通过逐字节一致性和损坏输入测试；尚未接入正式构建，设备端启动时间、PSRAM 和长期运行尚待验证。实验启用现有 A1 字体压缩后镜像达到 3,467,488 字节，超出分区：链接图显示当前板型实际使用 A4、L2 字体，A1 压缩数据成为额外开销，不能直接开启此选项。下一步须针对实际使用的字体或其他资源寻找空间，不删除当前字体。
+- 1A+1B 空间底座改造已完成编译与自动验证：
+  - **1B 字库迁移**：移除 700 KiB 未压缩 `pet_p4_font_cn_a4.c` / `pet_p4_font_cn_l2.c`，切换至上游预测压缩 `pet_cn_16_predictive.bin`（306 KiB）+ SPIFFS 共享 32px A2 抗锯齿字库 `bubble32-v1.fpk`（851 KiB，占 0 字节 OTA Flash），并在 `pet_p4_renderer.c` 全文本路径（32px 标题、24px 正文、组件任意字号）接入 `pet_shared_font_lookup` 与 16px 回退。
+  - **1A 分区扩容**：升级至 `p4-storage-plus2m-ota4m-appearance15m-v3`（`ota_0/1` 各 4 MiB，`storage` 保持 8.875 MiB，`appearance0` 保持 8.5 MiB 以原样容纳 8.24 MiB 内置西高地，`appearance1` 6.5 MiB；同步更新固件 `maxImageBytes`、PC `P4_FIRMWARE_MAX_IMAGE_SIZE`、工厂构建脚本、证据校验与契约测试）。
+  - **实测产物**：`esp32_p4_evboard_v3` 固件 `2,645,520 B`（较前下降 **351.1 KiB**），OTA 总余量 **`1,548,784 B`（1.48 MiB，距 128 KiB 门禁净余 1.35 MiB）**，`internalStaticBytes` `333,408 B` / `430,080 B`；完整 4 MiB 工厂镜像 `pet-manager-p4-factory.bin`（`26,738,688 B`，含 `bubble32-v1.fpk` + 16 组西高地 + 29 个内置组件）生成通过；5 项字库校验、Node 14/14、Python 契约 87/87、Rust OTA 单测 4/4 全过。待全片线刷一次至开发板并重配 Wi-Fi/NVS。

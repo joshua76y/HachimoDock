@@ -72,6 +72,7 @@
 #include "pet_p4_sched_trace_rpc.h"
 #include "pet_p4_storage_io_trace_rpc.h"
 #include "pet_p4_renderer.h"
+#include "pet_p4_shared_font.h"
 #include "pet_p4_worker_locked.h"
 #include "pet_p4_font_bitmap.h"
 #include "pet_p4_resources_device.h"
@@ -2053,6 +2054,7 @@ void app_main(void) {
   ESP_ERROR_CHECK(pet_p4_font_bitmap_init()?ESP_OK:ESP_ERR_INVALID_STATE);
   ESP_LOGI(TAG,"font bitmap ready packed=%u elapsed_us=%lld",(unsigned)PET_FONT_BITMAP_PACKED,
     (long long)(esp_timer_get_time()-font_started));
+  if (storage_err == ESP_OK) pet_shared_font_load();
   ESP_ERROR_CHECK(pet_p4_system_cues_init()?ESP_OK:ESP_ERR_INVALID_STATE);
   ESP_ERROR_CHECK(pet_p4_input_init());
   esp_err_t lcd_err = pet_p4_lcd_init();

@@ -5,6 +5,7 @@ const layouts=[
  ['p4-legacy-appearance20m-v0',{...common,ota_0:[0,16,0x10000,0x280000],ota_1:[0,17,0x290000,0x280000],otadata:[1,0,0x510000,0x2000],storage:[1,130,0x520000,0x6e0000],appearance0:[1,64,0xc00000,0xa00000],appearance1:[1,65,0x1600000,0xa00000]}],
  ['p4-storage-plus2m-appearance18m-v1',{...common,ota_0:[0,16,0x10000,0x280000],ota_1:[0,17,0x290000,0x280000],otadata:[1,0,0x510000,0x2000],storage:[1,130,0x520000,0x8e0000],appearance0:[1,64,0xe00000,0x900000],appearance1:[1,65,0x1700000,0x900000]}],
  ['p4-storage-plus2m-ota3m-appearance17m-v2',{...common,ota_0:[0,16,0x10000,0x300000],ota_1:[0,17,0x310000,0x300000],otadata:[1,0,0x610000,0x2000],storage:[1,130,0x620000,0x8e0000],appearance0:[1,64,0xf00000,0x880000],appearance1:[1,65,0x1780000,0x880000]}],
+ ['p4-storage-plus2m-ota4m-appearance15m-v3',{...common,ota_0:[0,16,0x10000,0x400000],ota_1:[0,17,0x410000,0x400000],otadata:[1,0,0x810000,0x2000],storage:[1,130,0x820000,0x8e0000],appearance0:[1,64,0x1100000,0x880000],appearance1:[1,65,0x1980000,0x680000]}],
 ];
 export function partitionArtifact(bytes) {
  const fail=()=>{throw Error('invalid_or_unreviewed_partition_table');};

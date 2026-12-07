@@ -37,13 +37,8 @@ idf_component_register(
     # MiSans16/32 share the original license; see licenses/MiSans-Font-License-Agreement.pdf
     # and licenses/MiSans-Embedded-Fonts-NOTICE.txt at the repository root.
     "pet_p4_font_cn.c"
+    "pet_p4_shared_font.c"
     "pet_p4_font_cn_32.c"
-    # Noto Sans SC (SIL OFL) 16px subsets used for rendering: A4 for GB2312
-    # level-1, A2 for level-2 fallback. The MiSans arrays above stay compiled as
-    # the licence-bearing originals but are unreferenced, so --gc-sections drops
-    # them from the image; the metric-columns gate still reads pet_p4_font_cn.c.
-    "pet_p4_font_cn_a4.c"
-    "pet_p4_font_cn_l2.c"
     "pet_p4_sound_catalog.c"
     "pet_p4_voice_wifi.c"
     "pet_p4_font_bitmap.c"
@@ -199,6 +194,15 @@ foreach(art center_background.jpg center_thumbs.deflate)
   target_add_binary_data(${COMPONENT_LIB} "${CMAKE_CURRENT_LIST_DIR}/../assets/component-center/${art}" BINARY)
 endforeach()
 target_add_binary_data(${COMPONENT_LIB} "${CMAKE_CURRENT_LIST_DIR}/../assets/fonts/pet_cn_16.deflate" BINARY)
+target_add_binary_data(${COMPONENT_LIB} "${CMAKE_CURRENT_LIST_DIR}/../assets/fonts/pet_cn_16_glyph_columns.deflate" BINARY)
+target_add_binary_data(${COMPONENT_LIB} "${CMAKE_CURRENT_LIST_DIR}/../assets/fonts/pet_cn_16_predictive.bin" BINARY)
+execute_process(
+  COMMAND "${PYTHON}" "${CMAKE_CURRENT_LIST_DIR}/../tools/compress_font_glyph_columns.py" "--check"
+  RESULT_VARIABLE PET_FONT_GLYPH_COLUMNS_STATUS
+)
+if(NOT PET_FONT_GLYPH_COLUMNS_STATUS EQUAL 0)
+  message(FATAL_ERROR "Lossless column-packed font asset is stale")
+endif()
 target_add_binary_data(${COMPONENT_LIB} "${CMAKE_CURRENT_LIST_DIR}/../assets/fonts/pet_cn_metrics.deflate" BINARY)
 # Both inputs exist; only the gate-selected metrics symbols may survive GC.
 # Parent must confirm this again in BOTH final linked images/maps.

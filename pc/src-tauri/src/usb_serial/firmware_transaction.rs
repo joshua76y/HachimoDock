@@ -25,7 +25,7 @@ pub(super) const P4_FIRMWARE_FAST_PROTOCOL_SCHEMA: u32 = 6;
 pub(super) const P4_FIRMWARE_IDLE_CLOCK_BUG_SCHEMA: u32 = 5;
 pub(super) const P4_FIRMWARE_CORRUPTION_RETRIES_BEFORE_FALLBACK: usize = 3;
 pub(super) const P4_FIRMWARE_RECOVERY_SUCCESS_STREAK: usize = 32;
-pub(super) const P4_FIRMWARE_MAX_IMAGE_SIZE: usize = 0x300000;
+pub(super) const P4_FIRMWARE_MAX_IMAGE_SIZE: usize = 0x400000;
 pub(super) const P4_FIRMWARE_ACK_TIMEOUT: Duration = Duration::from_secs(5);
 // A healthy 4 Mbaud board ACK arrives within a few milliseconds. A longer
 // timeout only lets a lost/corrupted ACK consume the old firmware's bounded
@@ -95,14 +95,16 @@ pub(super) fn ensure_device_firmware_headroom(status:&Value,image_bytes:usize)->
     use super::*;use serde_json::json;
     fn status(size:u64)->Value {json!({"supported":true,"runningPartition":{"label":"ota_0"},"nextPartition":{"label":"ota_1","size":size}})}
     #[test]fn actual_old_and_new_slots_keep_the_same_headroom_boundary(){
-        for size in [0x280000,0x300000] {assert!(ensure_device_firmware_headroom(&status(size),size as usize-131072).is_ok());assert!(ensure_device_firmware_headroom(&status(size),size as usize-131071).is_err());}
+        for size in [0x280000,0x300000,0x400000] {assert!(ensure_device_firmware_headroom(&status(size),size as usize-131072).is_ok());assert!(ensure_device_firmware_headroom(&status(size),size as usize-131071).is_err());}
         assert!(ensure_device_firmware_headroom(&status(0x280000),0x290000).is_err());
         assert!(ensure_device_firmware_headroom(&status(0x300000),0x290000).is_ok());
+        assert!(ensure_device_firmware_headroom(&status(0x300000),0x310000).is_err());
+        assert!(ensure_device_firmware_headroom(&status(0x400000),0x310000).is_ok());
     }
     #[test]fn missing_coerced_oversize_and_same_slot_fail_closed(){
-        for size in [Value::Null,json!("3145728"),json!(-1),json!(3145728.5),json!(0x400000)] {let mut s=status(0x300000);s["nextPartition"]["size"]=size;assert!(ensure_device_firmware_headroom(&s,1024).is_err());}
-        let mut s=status(0x300000);s["nextPartition"]["label"]="ota_0".into();assert!(ensure_device_firmware_headroom(&s,1024).is_err());
-        assert!(ensure_device_firmware_headroom(&status(0x300000),0).is_err());
+        for size in [Value::Null,json!("4194304"),json!(-1),json!(4194304.5),json!(0x500000)] {let mut s=status(0x400000);s["nextPartition"]["size"]=size;assert!(ensure_device_firmware_headroom(&s,1024).is_err());}
+        let mut s=status(0x400000);s["nextPartition"]["label"]="ota_0".into();assert!(ensure_device_firmware_headroom(&s,1024).is_err());
+        assert!(ensure_device_firmware_headroom(&status(0x400000),0).is_err());
     }
 }
 

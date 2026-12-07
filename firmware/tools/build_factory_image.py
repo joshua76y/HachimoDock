@@ -397,9 +397,9 @@ def partition_entry(partitions_path: Path, label: str) -> tuple[int, int]:
 
 
 CURRENT_DATA_LAYOUT = {
-    "storage": (0x620000, 0x8E0000),
-    "appearance0": (0xF00000, 0x880000),
-    "appearance1": (0x1780000, 0x880000),
+    "storage": (0x820000, 0x8E0000),
+    "appearance0": (0x1100000, 0x880000),
+    "appearance1": (0x1980000, 0x680000),
 }
 
 
@@ -409,12 +409,12 @@ def validate_factory_partition_layout(project_dir: Path, build_dir: Path) -> dic
     This only validates build artifacts; it never migrates or formats a device.
     """
     expected = {"nvs": (0x9000, 0x6000), "phy_init": (0xF000, 0x1000),
-                "ota_0": (0x10000, 0x300000),
-                "ota_1": (0x310000, 0x300000),
-                "otadata": (0x610000, 0x2000), **CURRENT_DATA_LAYOUT}
+                "ota_0": (0x10000, 0x400000),
+                "ota_1": (0x410000, 0x400000),
+                "otadata": (0x810000, 0x2000), **CURRENT_DATA_LAYOUT}
     for label, bounds in expected.items():
         if partition_entry(project_dir / "partitions.csv", label) != bounds:
-            raise ValueError("factory requires the current 17MiB appearance / dual 3MiB OTA layout: " + label)
+            raise ValueError("factory requires the current 15MiB appearance / dual 4MiB OTA layout: " + label)
     expected_types = {"nvs": (1, 2), "phy_init": (1, 1),
                       "ota_0": (0, 0x10), "ota_1": (0, 0x11),
                       "otadata": (1, 0), "storage": (1, 0x82),
@@ -447,7 +447,7 @@ def validate_factory_partition_layout(project_dir: Path, build_dir: Path) -> dic
         raise ValueError("generated partition table MD5 is missing")
     if entries != expected:
         raise ValueError("stale/legacy partitions.bin; rebuild before factory merge; OTA cannot migrate layouts")
-    return {"id": "p4-storage-plus2m-ota3m-appearance17m-v2", "appearanceBytes": 0x1100000,
+    return {"id": "p4-storage-plus2m-ota4m-appearance15m-v3", "appearanceBytes": 0xF00000,
             "otaUpdatesPartitionTable": False, "legacyMigrationRequired": True,
             "partitions": {label: {"offset": f"0x{offset:x}", "bytes": size}
                            for label, (offset, size) in expected.items()}}
@@ -679,6 +679,10 @@ def build_default_appearance_tree(
 
     spiffs_tree = build_dir / SPIFFS_TREE_NAME
     reset_generated_directory(spiffs_tree, build_dir)
+    font = (project_dir / "assets/fonts/bubble32-v1.fpk").read_bytes()
+    if hashlib.sha256(font).hexdigest() != "c9dd60d79ed2473a447cab7e1960ff8885192df0ff8bb509492f31b6f25033e7":
+        raise ValueError("invalid shared MiSans font resource")
+    write_spiffs_root_file(spiffs_tree, "bubble32-v1.fpk", font)
     (spiffs_tree / ACTIVE_SLOT_MARKER).write_text(f"{slot}\n", encoding="ascii")
     (spiffs_tree / SLOT_READY_MARKER_TEMPLATE.format(slot=slot)).write_text(
         f"{ready_manifest['packId']}\n", encoding="ascii"
@@ -737,15 +741,11 @@ def build_default_appearance_tree(
     builtin_capacity_bytes = builtin_partition_bytes - RAW_APPEARANCE_HEADER_BYTES
     custom_capacity_bytes = custom_partition_bytes - RAW_APPEARANCE_HEADER_BYTES
     required_raw_bytes = raw_payload_bytes + max(0, len(raw_files) - 1) * 3
-    for label, capacity in (
-        ("built-in", builtin_capacity_bytes),
-        ("custom", custom_capacity_bytes),
-    ):
-        if required_raw_bytes > capacity:
-            raise ValueError(
-                f"P4 ready video payload exceeds the {label} appearance slot: "
-                f"{required_raw_bytes} > {capacity}"
-            )
+    if required_raw_bytes > builtin_capacity_bytes:
+        raise ValueError(
+            f"P4 ready video payload exceeds the built-in appearance slot: "
+            f"{required_raw_bytes} > {builtin_capacity_bytes}"
+        )
     spiffs_payload_bytes = sum(
         path.stat().st_size for path in spiffs_tree.iterdir() if path.is_file()
     )
@@ -760,7 +760,8 @@ def build_default_appearance_tree(
         "payloadBytes": spiffs_payload_bytes + raw_payload_bytes,
         "spiffsPayloadBytes": spiffs_payload_bytes,
         "rawPayloadBytes": raw_payload_bytes,
-        "rawCapacityBytes": min(builtin_capacity_bytes, custom_capacity_bytes),
+        "rawCapacityBytes": builtin_capacity_bytes,
+        "customRawCapacityBytes": custom_capacity_bytes,
         "rawFiles": raw_files,
         "tree": spiffs_tree,
     }

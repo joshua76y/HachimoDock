@@ -766,7 +766,7 @@ Board to PC:
       "firmwareUpdate": {
         "transport": "usb-jsonl-ota-v1",
         "slots": 2,
-        "maxImageBytes": 3145728,
+        "maxImageBytes": 4194304,
         "chunkBytes": 4096,
         "checksum": "sha256",
         "rollback": true,
@@ -1202,7 +1202,7 @@ PC to board:
   readable for compatibility; Linux `videos/*.mp4` or `videos/*.wav` assets
   are rejected explicitly.
 - `firmware/begin`, `firmware/chunk`, `firmware/commit`, `firmware/abort`:
-  writes a SHA-256-verified ESP-IDF image to the inactive 3MiB OTA slot in the current factory layout. Legacy devices retain their physical 2.5MiB slots until an explicit USB reprovision; the desktop checks actual slot capacity and retains 128KiB headroom before starting. The
+  writes a SHA-256-verified ESP-IDF image to the inactive 4MiB OTA slot in the current factory layout. Legacy devices retain their physical 2.5MiB/3MiB slots until an explicit USB reprovision; the desktop checks actual slot capacity and retains 128KiB headroom before starting. The
   desktop uses 4092-byte padding-free decoded chunks when schema 5 and the
   advertised 4KiB receiver are both present, otherwise it starts at the legacy
   2046-byte size. A transient Base64 rejection retries the same sequence at the
