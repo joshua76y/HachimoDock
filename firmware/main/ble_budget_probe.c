@@ -1,6 +1,7 @@
 /* WiFi6 lab candidate. HID keyboard reports are accepted only from the
  * physical-action path and only sent to an authenticated, bonded peer. */
 #include "pet_p4_ble_shortcut.h"
+#if (PET_P4_BLE_SHORTCUT || PET_P4_SYSTEM_WIFI) && CONFIG_BT_NIMBLE_ENABLED
 #include "pet_p4_ble_accessory.h"
 #if PET_P4_HAS_BLE
 #include "pet_p4_ble.h"
@@ -633,3 +634,4 @@ void ble_budget_probe(void) {
   ble_npl_callout_init(&poll,nimble_port_get_dflt_eventq(),tick,NULL);
   nimble_port_freertos_init(host);
 }
+#endif
