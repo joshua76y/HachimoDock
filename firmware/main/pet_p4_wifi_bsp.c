@@ -35,6 +35,7 @@ static bool s_connected;
 static char s_ip[32];
 static portMUX_TYPE s_status_lock = portMUX_INITIALIZER_UNLOCKED;
 static atomic_bool s_reconnect_pending;
+static atomic_bool s_reassociate_pending;
 
 #define WIFI_NVS_NAMESPACE "pet_wifi"
 #define WIFI_SSID_MAX      33
@@ -117,8 +118,24 @@ static void wifi_reconnect_task(void *arg) {
   (void) arg;
   vTaskDelay(pdMS_TO_TICKS(2000));
   atomic_store_explicit(&s_reconnect_pending, false, memory_order_release);
-  if (!pet_p4_wifi_is_connected()) (void) esp_wifi_connect();
+  const bool reassociate = atomic_exchange_explicit(&s_reassociate_pending, false, memory_order_acq_rel);
+  if (!pet_p4_wifi_is_connected()) {
+    if (reassociate) (void) esp_wifi_disconnect();
+    (void) esp_wifi_connect();
+  }
   vTaskDelete(NULL);
+}
+
+static void wifi_schedule_reconnect(void) {
+  if (!atomic_exchange_explicit(&s_reconnect_pending, true, memory_order_acq_rel)) {
+    if (xTaskCreate(wifi_reconnect_task, "wifi-retry", 3072, NULL, 4, NULL) != pdPASS) {
+      atomic_store_explicit(&s_reconnect_pending, false, memory_order_release);
+      if (atomic_exchange_explicit(&s_reassociate_pending, false, memory_order_acq_rel)) {
+        (void) esp_wifi_disconnect();
+      }
+      (void) esp_wifi_connect();
+    }
+  }
 }
 
 static void on_wifi_event(void *arg, esp_event_base_t base, int32_t id, void *data) {
@@ -128,12 +145,13 @@ static void on_wifi_event(void *arg, esp_event_base_t base, int32_t id, void *da
   } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
     wifi_set_status(false, NULL);
     ESP_LOGW(TAG, "WiFi 断开，2s 后重连");
-    if (!atomic_exchange_explicit(&s_reconnect_pending, true, memory_order_acq_rel)) {
-      if (xTaskCreate(wifi_reconnect_task, "wifi-retry", 3072, NULL, 4, NULL) != pdPASS) {
-        atomic_store_explicit(&s_reconnect_pending, false, memory_order_release);
-        (void) esp_wifi_connect();
-      }
-    }
+    wifi_schedule_reconnect();
+  } else if (base == IP_EVENT && id == IP_EVENT_STA_LOST_IP) {
+    /* An associated station can lose its lease without an association event.
+     * Retire the stale address and force a fresh association, off the event loop. */
+    wifi_set_status(false, NULL);
+    atomic_store_explicit(&s_reassociate_pending, true, memory_order_release);
+    wifi_schedule_reconnect();
   } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
     ip_event_got_ip_t *ev = (ip_event_got_ip_t *) data;
     char ip[sizeof(s_ip)];
@@ -184,7 +202,7 @@ esp_err_t pet_p4_wifi_init(const char *ssid, const char *password) {
                                         &on_wifi_event, NULL, NULL),
     TAG, "注册 WiFi 事件失败");
   ESP_RETURN_ON_ERROR(
-    esp_event_handler_instance_register(IP_EVENT, IP_EVENT_STA_GOT_IP,
+    esp_event_handler_instance_register(IP_EVENT, ESP_EVENT_ANY_ID,
                                         &on_wifi_event, NULL, NULL),
     TAG, "注册 IP 事件失败");
 

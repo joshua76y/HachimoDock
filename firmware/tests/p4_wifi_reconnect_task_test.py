@@ -26,6 +26,7 @@ class WifiReconnectTaskTest(unittest.TestCase):
 #define WIFI_EVENT_STA_START 1
 #define WIFI_EVENT_STA_DISCONNECTED 2
 #define IP_EVENT_STA_GOT_IP 3
+#define IP_EVENT_STA_LOST_IP 4
 #define PET_P4_WIFI_HOSTNAME "test"
 #define IPSTR "%d"
 #define IP2STR(x) 1
@@ -35,11 +36,13 @@ typedef int esp_event_base_t;
 typedef struct {struct {int ip;} ip_info;} ip_event_got_ip_t;
 static bool s_connected; static char s_ip[32];
 static atomic_bool s_reconnect_pending;
-static unsigned delays, connects, created; static void (*task)(void *);
+static atomic_bool s_reassociate_pending;
+static unsigned delays, connects, created, disconnects; static bool fail_creation; static void (*task)(void *);
 static void vTaskDelay(int n){(void)n;delays++;}
 static int esp_wifi_connect(void){connects++;return 0;}
+static int esp_wifi_disconnect(void){disconnects++;return 0;}
 static void vTaskDelete(void *p){(void)p;}
-static int xTaskCreate(void (*fn)(void *),const char *name,int stack,void *arg,int prio,void *handle){(void)name;(void)stack;(void)arg;(void)prio;(void)handle;task=fn;created++;return pdPASS;}
+static int xTaskCreate(void (*fn)(void *),const char *name,int stack,void *arg,int prio,void *handle){(void)name;(void)stack;(void)arg;(void)prio;(void)handle;task=fn;created++;return fail_creation ? 0 : pdPASS;}
 static bool pet_p4_wifi_is_connected(void){return s_connected;}
 static void wifi_set_status(bool connected,const char *ip){(void)ip;s_connected=connected;}
 static uint8_t wifi_failcnt_load(void){return 0;}
@@ -56,10 +59,19 @@ int main(void){
   on_wifi_event(NULL,WIFI_EVENT,WIFI_EVENT_STA_DISCONNECTED,NULL);
   assert(created==2); s_connected=true; task(NULL);
   assert(delays==2 && connects==1);
+  on_wifi_event(NULL,IP_EVENT,IP_EVENT_STA_LOST_IP,NULL);
+  assert(!s_connected && disconnects==0 && created==3);
+  task(NULL); assert(disconnects==1 && connects==2);
+  on_wifi_event(NULL,IP_EVENT,IP_EVENT_STA_LOST_IP,NULL);
+  assert(created==4); s_connected=true; task(NULL);
+  assert(connects==2 && disconnects==1 && !atomic_load(&s_reassociate_pending));
+  fail_creation=true; on_wifi_event(NULL,IP_EVENT,IP_EVENT_STA_LOST_IP,NULL);
+  assert(connects==3 && disconnects==2 && !atomic_load(&s_reconnect_pending));
 }
 '''
         with tempfile.TemporaryDirectory() as tmp:
             path=Path(tmp)/'test.c';binary=Path(tmp)/'test';path.write_text(harness)
             subprocess.run(['cc','-std=c11','-Wall','-Wextra','-Werror','-Wno-unused-function','-Wno-unused-variable',str(path),'-o',str(binary)],check=True)
             subprocess.run([str(binary)],check=True,timeout=15)
+        self.assertIn('esp_event_handler_instance_register(IP_EVENT, ESP_EVENT_ANY_ID', source)
 if __name__=='__main__':unittest.main()
