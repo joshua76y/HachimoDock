@@ -118,6 +118,8 @@ idf_component_register(
     "pet_p4_usb_descriptors.c"
     "pet_p4_renderer.c"
     "pet_p4_view.c"
+    "ble_budget_probe.c"
+    "pet_p4_ble_accessory.c"
   INCLUDE_DIRS
     "."
   PRIV_INCLUDE_DIRS
@@ -133,6 +135,7 @@ idf_component_register(
     esp_driver_i2c
     esp_adc
     esp_timer
+    bt
     esp_driver_gpio
     esp_driver_jpeg
     esp_driver_ppa

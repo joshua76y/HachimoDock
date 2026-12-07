@@ -1,4 +1,5 @@
 #include "pet_p4_wasm_trial.h"
+#include "pet_p4_ble_accessory.h"
 /*
  * [Input] Pet lifecycle/session state, decoded assets, bounded mini-app views,
  *         semantic shapes, and persisted RGB565-alpha sprite frames.
@@ -6989,6 +6990,10 @@ static void render_component_unavailable(const char *title, const char *message)
   draw_text_center(message, 320, 254, 560, rgb565(176, 186, 207), 1);
 }
 
+#if PET_BLE_ACCESSORY
+#include "pet_p4_ble_accessory_draw.inc"
+#endif
+
 static __attribute__((noinline)) bool render_wasm_trial(
     const pet_p4_miniapp_view_t *app, unsigned revision) {
   pet_wasm_draw_state_t result =
@@ -7016,6 +7021,12 @@ static void render_miniapp_page(
 #endif
   const pet_p4_miniapp_view_t *app = available ? &g_miniapp_render_snapshot.view : NULL;
   if(!app||!app->active||!app->instrument)instrument_release();
+#if PET_BLE_ACCESSORY
+  if (app && app->active && g_miniapp_render_snapshot.accessory) {
+    render_accessory(app->widget_id, g_miniapp_render_snapshot.hardware_owner, g_miniapp_render_snapshot.accessory, now_ms);
+    return;
+  }
+#endif
   if(app && app->active && render_wasm_trial(app, g_miniapp_render_snapshot.wasm_revision)) return;
   if(app && app->active && app->slicing) {render_fruit_page();return;}
   if(app && app->active && app->instrument) {render_instrument_page(now_ms,app->title);return;}

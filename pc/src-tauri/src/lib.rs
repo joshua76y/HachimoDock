@@ -8730,6 +8730,92 @@ async fn usb_get_diagnostics(
     Ok(report)
 }
 
+#[derive(Debug, serde::Deserialize, serde::Serialize)]
+#[serde(untagged, deny_unknown_fields, rename_all_fields = "camelCase")]
+pub(crate) enum ConditionalKeyboardUpdate {
+    Slot { slot: u8, set_chord: u16, expected_chord: u16 },
+    Mode { set_enabled: bool, expected_enabled: bool },
+    Pair { confirm_pair_attempt: u32 },
+    PairWindow { pair_action: String },
+}
+
+fn verify_keyboard_update(
+    reply: serde_json::Value,
+    conditional: bool,
+) -> Result<serde_json::Value, String> {
+    if conditional
+        && (reply["ok"] != true
+            || reply["conditionalApplied"] != true
+            || reply["conditionalUpdate"] != "keyboard-cas-v1")
+    {
+        return Err("设备未确认条件更新，请重新读取配置。".into());
+    }
+    Ok(reply)
+}
+
+fn bluetooth_keyboard_payload(
+    enabled: Option<bool>,
+    slot: Option<u8>,
+    chord: Option<u16>,
+    pair: Option<bool>,
+    forget: Option<bool>,
+    conditional: Option<ConditionalKeyboardUpdate>,
+) -> Result<serde_json::Value, String> {
+    if let Some(update) = conditional {
+        if enabled.is_some()
+            || slot.is_some()
+            || chord.is_some()
+            || pair.is_some()
+            || forget.is_some()
+            || matches!(update, ConditionalKeyboardUpdate::Slot { slot: 20.., .. })
+        {
+            return Err("蓝牙快捷键条件更新参数无效".into());
+        }
+        return Ok(serde_json::json!(update));
+    }
+    if forget == Some(true) {
+        return Ok(serde_json::json!({ "forget": true }));
+    }
+    if pair == Some(true) {
+        let mut obj = serde_json::json!({ "pair": true });
+        if let Some(e) = enabled {
+            obj["enabled"] = serde_json::json!(e);
+        }
+        return Ok(obj);
+    }
+    let payload = match (enabled, slot, chord) {
+        (None, None, None) => serde_json::json!({}),
+        (Some(enabled), None, None) => serde_json::json!({ "enabled": enabled }),
+        (None, Some(slot @ 0..=19), Some(chord)) => {
+            serde_json::json!({ "slot": slot, "chord": chord })
+        }
+        _ => return Err("蓝牙快捷键配置无效".into()),
+    };
+    Ok(payload)
+}
+
+#[tauri::command]
+async fn usb_bluetooth_keyboard_config(
+    usb_manager: tauri::State<'_, usb_serial::UsbSerialManager>,
+    board_device_id: String,
+    enabled: Option<bool>,
+    slot: Option<u8>,
+    chord: Option<u16>,
+    pair: Option<bool>,
+    forget: Option<bool>,
+    conditional: Option<ConditionalKeyboardUpdate>,
+) -> Result<serde_json::Value, String> {
+    let guarded = conditional.is_some();
+    let payload = bluetooth_keyboard_payload(enabled, slot, chord, pair, forget, conditional)?;
+    let manager = usb_manager.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let reply = manager.bluetooth_keyboard_config(&board_device_id, payload)?;
+        verify_keyboard_update(reply, guarded)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
 #[tauri::command]
 async fn usb_get_button_config(
     usb_manager: tauri::State<'_, usb_serial::UsbSerialManager>,
@@ -12921,6 +13007,7 @@ pub fn run() {
             usb_get_diagnostics,
             frontend_startup_generation,
             frontend_startup_ready,
+            usb_bluetooth_keyboard_config,
             usb_get_button_config,
             usb_reset_input_config,
             usb_reboot_device,

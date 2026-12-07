@@ -19,6 +19,8 @@
 #include "pet_p4_protocol.h"
 #include "pet_p4_component_ext.h"
 #include "pet_p4_wasm_trial.h"
+#include "pet_p4_ble_shortcut.h"
+#include "pet_p4_ble_accessory.h"
 #include "pet_p4_wifi_bsp.h"
 #include "pet_p4_usb_native.h"
 #include "pet_p4_variable_owners.h"
@@ -2737,6 +2739,100 @@ bool pet_p4_state_host_connected(
   return now_ms - state->host_last_seen_ms <= PET_P4_HOST_HEARTBEAT_TIMEOUT_MS;
 }
 
+#if PET_P4_BLE_SHORTCUT
+static bool keyboard_integer(const cJSON *field, int maximum) {
+  return cJSON_IsNumber(field) && field->valueint >= 0 &&
+    field->valueint <= maximum && field->valuedouble == field->valueint;
+}
+
+static cJSON *pet_p4_keyboard_config(const cJSON *request, const char *board) {
+  const cJSON *enabled = cJSON_GetObjectItemCaseSensitive(request, "enabled");
+  const cJSON *slot = cJSON_GetObjectItemCaseSensitive(request, "slot");
+  const cJSON *chord = cJSON_GetObjectItemCaseSensitive(request, "chord");
+  const cJSON *set_mode = cJSON_GetObjectItemCaseSensitive(request, "setEnabled");
+  const cJSON *set_chord = cJSON_GetObjectItemCaseSensitive(request, "setChord");
+  const cJSON *old_mode = cJSON_GetObjectItemCaseSensitive(request, "expectedEnabled");
+  const cJSON *old_chord = cJSON_GetObjectItemCaseSensitive(request, "expectedChord");
+  const cJSON *confirm = cJSON_GetObjectItemCaseSensitive(request, "confirmPairAttempt");
+  const cJSON *pair_action = cJSON_GetObjectItemCaseSensitive(request, "pairAction");
+  const bool conditional = set_mode || set_chord || old_mode || old_chord || confirm || pair_action;
+#if CONFIG_BT_NIMBLE_ENABLED
+  const bool supports_conditional = true;
+  bool ok = true;
+#else
+  const bool supports_conditional = false;
+  bool ok = false;
+#endif
+  bool conflict = false;
+  const char *error = "当前设备不支持蓝牙键盘配置";
+  if (conditional) {
+    ok = supports_conditional && !enabled && !chord;
+    error = "条件更新参数无效或固件不支持";
+  }
+  if (ok && pair_action) {
+    const char *action = cJSON_GetStringValue(pair_action);
+    ok = action && !confirm && !slot && !set_mode && !set_chord && !old_mode && !old_chord;
+    if (ok && !strcmp(action, "open") && !pet_ble_shortcut_paired()) pet_ble_shortcut_open_pair();
+    else if (ok && !strcmp(action, "forget") && pet_ble_shortcut_paired()) pet_ble_shortcut_forget();
+    else ok = false;
+    error = "蓝牙配对状态已变化，请重新读取。";
+  } else if (ok && confirm) {
+    ok = !slot && !set_mode && !set_chord && !old_mode && !old_chord &&
+      keyboard_integer(confirm, INT32_MAX) && pet_ble_pair_confirm(confirm->valueint);
+    error = "此蓝牙连接请求已结束，请重新发起配对。";
+  } else if (ok && (enabled || set_mode)) {
+    const cJSON *value = conditional ? set_mode : enabled;
+    ok = cJSON_IsBool(value) && !slot && !set_chord && !old_chord &&
+      (!conditional || cJSON_IsBool(old_mode));
+    if (ok) {
+      conflict = conditional && pet_ble_keyboard_enabled() != (bool)cJSON_IsTrue(old_mode);
+      ok = !conflict && pet_ble_keyboard_set_mode(cJSON_IsTrue(value));
+    }
+    error = "无法保存蓝牙模式";
+  } else if (ok && (slot || chord || conditional)) {
+    const cJSON *value = conditional ? set_chord : chord;
+    ok = keyboard_integer(slot, PET_BLE_GESTURE_COUNT - 1) && keyboard_integer(value, UINT16_MAX) &&
+      !old_mode && (!conditional || keyboard_integer(old_chord, UINT16_MAX));
+    if (ok) {
+      conflict = conditional && pet_ble_keyboard_chord(slot->valueint) != old_chord->valueint;
+      ok = !conflict && pet_ble_keyboard_set_chord(slot->valueint, value->valueint);
+    }
+    error = "无法保存蓝牙快捷键";
+  }
+  cJSON *result = cJSON_CreateObject();
+  if (!result) return NULL;
+  cJSON_AddStringToObject(result, "requestId", json_string(request, "requestId"));
+  cJSON_AddStringToObject(result, "boardDeviceId", board);
+  cJSON_AddBoolToObject(result, "ok", ok);
+  if (ok) {
+    if (supports_conditional) cJSON_AddStringToObject(result, "conditionalUpdate", "keyboard-cas-v1");
+    if (supports_conditional) cJSON_AddBoolToObject(result, "codeFreePairing", true);
+    if (supports_conditional) cJSON_AddBoolToObject(result, "pcPairing", true);
+    if (conditional) cJSON_AddBoolToObject(result, "conditionalApplied", true);
+    cJSON_AddBoolToObject(result, "enabled", pet_ble_keyboard_enabled());
+    cJSON_AddBoolToObject(result, "connected", pet_ble_keyboard_connected());
+    cJSON_AddBoolToObject(result, "paired", pet_ble_shortcut_paired());
+    cJSON_AddBoolToObject(result, "pairing", pet_ble_shortcut_pairing());
+    unsigned attempt = pet_ble_pair_attempt();
+    if (attempt) {
+      unsigned number = pet_ble_shortcut_code();
+      if (pet_ble_pair_attempt() == attempt) {
+        cJSON_AddNumberToObject(result, "pairAttempt", attempt);
+        cJSON_AddNumberToObject(result, "comparison", number);
+      }
+    }
+    cJSON_AddNumberToObject(result, "radioState", pet_ble_shortcut_available());
+    int values[PET_BLE_GESTURE_COUNT];
+    for (unsigned i = 0; i < PET_BLE_GESTURE_COUNT; ++i) values[i] = pet_ble_keyboard_chord(i);
+    cJSON_AddItemToObject(result, "keys", cJSON_CreateIntArray(values, PET_BLE_GESTURE_COUNT));
+  } else {
+    if (conflict) cJSON_AddStringToObject(result, "error", "keyboard_conflict");
+    cJSON_AddStringToObject(result, "message", conflict ? "设备上的键盘设置已变化，请重新核对。" : error);
+  }
+  return result;
+}
+#endif
+
 static void send_widget_ack(
   pet_p4_send_line_fn send_line,
   void *ctx,
@@ -3343,6 +3439,17 @@ void pet_p4_send_hello_for_board(const char *board_id, pet_p4_send_line_fn send_
 #endif
   cJSON_AddStringToObject(capabilities,"widgetCatalogMetadata","p4-catalog-metadata-v1");
   cJSON_AddStringToObject(capabilities,"widgetAppViewport","p4-app-viewport-v1");
+#if PET_BLE_ACCESSORY
+  if (pet_accessory_ready()) cJSON_AddStringToObject(capabilities, "widgetBleAccessory", "p4-ble-read-v1");
+#endif
+#if PET_P4_BLE_SHORTCUT
+  if (pet_ble_shortcut_available() > 0) {
+    cJSON_AddStringToObject(capabilities, "bluetoothHid", "p4-ble-hid-keyboard-v1");
+    cJSON_AddStringToObject(capabilities, "bluetoothShortcutKeys", "hid-usage-v1");
+  }
+  cJSON_AddStringToObject(capabilities, "bluetoothKeyboardConfig", "p4-ble-keyboard-config-v1");
+  cJSON_AddBoolToObject(capabilities, "bluetoothKeyboardExtendedChords", true);
+#endif
 #if PET_P4_SERIAL_CONTROL_INTEGRITY
 #if PET_P4_SERIAL_CONTROL_NEGOTIATED
   pet_control_session_capabilities(ctx,capabilities);
@@ -5032,6 +5139,11 @@ bool pet_p4_handle_line_with_reply(
   } else if (strcmp(topic, "miniapp/query") == 0) {
     send_miniapp_state(send_line, ctx, payload);
     send_protocol_ack_if_requested(send_line, ctx, topic, payload);
+#if PET_P4_BLE_SHORTCUT
+  } else if (strcmp(topic, "keyboard/config") == 0) {
+    cJSON *reply = pet_p4_keyboard_config(payload, state->board_device_id);
+    send_topic_payload(send_line, ctx, "keyboard/config-state", reply);
+#endif
   } else {
     bool known = topic_is_known_but_unsupported(topic);
     send_protocol_ack(

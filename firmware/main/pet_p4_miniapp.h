@@ -8,6 +8,7 @@
 #pragma once
 
 #include "pet_p4_clock_snapshot.h"
+#include "pet_p4_ble_accessory.h"
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -175,6 +176,10 @@ typedef struct {
   char media_source[48];
   char confirmation_prompt[121];
   uint32_t image_revision;
+  uint32_t hardware_owner;
+#if PET_BLE_ACCESSORY
+  uint8_t accessory;
+#endif
   uint32_t wasm_revision; /* zero when the captured view does not use WASM */
   uint32_t media_generation; /* captured with view under the same runtime lock */
   bool surface_active,side_active,images_changed,confirmation_active;
@@ -291,6 +296,8 @@ bool pet_p4_miniapp_activation_pending(void);
  * Never releases a running scope or another request's occupancy. */
 bool pet_p4_miniapp_activation_reject_not_started(uint64_t token);
 bool pet_p4_miniapp_sync_stats(const pet_p4_stats_model_t *stats);
+void pet_p4_miniapp_hardware_guard(bool foreground);
+bool pet_p4_miniapp_hardware_key(bool down, bool click, uint64_t event_ms);
 void pet_p4_miniapp_process(uint64_t now_ms, bool visible);
 bool pet_p4_miniapp_dispatch_action(const char *action, uint64_t now_ms);
 bool pet_p4_miniapp_has_input(const char *event_name);

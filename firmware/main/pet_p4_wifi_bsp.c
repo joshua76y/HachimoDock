@@ -8,6 +8,7 @@
  *     擦掉用户配置和配对信息。
  */
 #include "pet_p4_wifi_bsp.h"
+#include "pet_p4_ble_shortcut.h"
 
 #include <time.h>
 #include <stdatomic.h>
@@ -226,6 +227,13 @@ esp_err_t pet_p4_wifi_init(const char *ssid, const char *password) {
 
   s_started = true;
   ESP_LOGI(TAG, "正在连接 SSID=\"%s\" ...", ssid);
+#if PET_P4_BLE_SHORTCUT
+  static bool s_ble_started;
+  if (!s_ble_started) {
+    s_ble_started = true;
+    ble_budget_probe();
+  }
+#endif
   return ESP_OK;
 }
 

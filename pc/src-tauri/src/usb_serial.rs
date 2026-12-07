@@ -3695,6 +3695,25 @@ impl UsbSerialManager {
             "message":if blocked {"设备仍在播放或准备音频。请先停止播放，再重新检查并同步；返回主屏不等于停止播放。"} else {"音频空闲"}}))
     }
 
+    pub(crate) fn bluetooth_keyboard_config(
+        &self,
+        board: &str,
+        payload: serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        let status = self.connected_board_status(board)?;
+        if status.capabilities["bluetoothKeyboardConfig"] != "p4-ble-keyboard-config-v1" {
+            return Err("当前设备固件不支持蓝牙键盘配置".into());
+        }
+        let _guard = self.asset_transfer_guard.try_lock()
+            .map_err(|_| "设备正在传输资源，请稍后重试")?;
+        self.send_device_payload_and_wait(
+            board,
+            "keyboard/config",
+            "keyboard/config-state",
+            payload,
+        )
+    }
+
     pub fn query_button_config(
         &self,
         expected_board_device_id: &str,

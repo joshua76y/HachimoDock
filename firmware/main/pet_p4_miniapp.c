@@ -508,6 +508,9 @@ typedef struct {
   pet_fruit_t fruit;
   uint8_t effect_volume, ambience_volume;
   bool side_enabled,side_axis_live;
+#if PET_BLE_ACCESSORY
+  uint8_t accessory;
+#endif
   uint32_t credential_vars; /* includes both roles of a private text field */
 #if PET_COMPONENT_NETWORK_ENABLED
   char wasm_network[PET_NETWORK_POLICY_BYTES];
@@ -655,6 +658,14 @@ static bool component_program_snapshot_locked(pet_program_snapshot_t *out){
 }
 #endif
 static uint32_t g_image_revision=1;
+static uint32_t g_hw_generation, g_hw_owner;
+static void hardware_leave_locked(void) {
+  if (!g_hw_owner) return;
+  g_hw_owner = 0;
+#if PET_BLE_ACCESSORY
+  pet_accessory_select(0, 0);
+#endif
+}
 #if PET_COMPONENT_BACKGROUND_ENABLED
 static EXT_RAM_BSS_ATTR pet_program_registry_t g_background_programs;
 static SemaphoreHandle_t g_background_mutex;
@@ -3224,7 +3235,7 @@ static bool parse_runtime_impl(
 ) {
   PET_WIDGET_TRACE_SCOPE(trace_parse, PET_WTRACE_PARSE);
   static const char *const allowed[] = {
-    "schema_version", "vars", "states", "initial_state", "pages", "initial_page",
+    "accessory", "schema_version", "vars", "states", "initial_state", "pages", "initial_page",
     "hachiWasm", "hachiCanvas", "hachiHost", "hachiCredentials", "hachiNetwork",
     "hachiStack", "hachiTerrain", "hachiWorld", "hachiScene",
 #if PET_P4_WASM_AUDIO
@@ -3298,6 +3309,22 @@ static bool parse_runtime_impl(
     goto fail;
   }
   const bool runtime_v4 = strcmp(engine, "p4-bounded-runtime-v4") == 0;
+  if (cJSON_HasObjectItem(root, "accessory")) {
+#if PET_BLE_ACCESSORY
+    static const char *const shell[] = {"schema_version","engine","accessory","vars","states","initial_state","transitions","tick","dashboard"};
+    const char *kind = json_string(root, "accessory");
+    parsed->accessory = !strcmp(kind, "battery-level") ? PET_ACCESSORY_BATTERY :
+                        !strcmp(kind, "ambient-temperature") ? PET_ACCESSORY_TEMPERATURE : 0;
+    if (!runtime_v4 || !parsed->accessory || !object_keys_allowed(root, shell, sizeof(shell)/sizeof(shell[0])) ||
+        cJSON_GetArraySize(cJSON_GetObjectItemCaseSensitive(root, "vars")) ||
+        cJSON_GetArraySize(cJSON_GetObjectItemCaseSensitive(root, "transitions")) ||
+        cJSON_GetArraySize(cJSON_GetObjectItemCaseSensitive(root, "tick"))) {
+      set_error(error, error_size, "invalid foreground accessory declaration"); goto fail;
+    }
+#else
+    set_error(error, error_size, "BLE accessory needs a BLE central/client build"); goto fail;
+#endif
+  }
   parsed->app_expressions=runtime_v4&&!strcmp(json_string(cJSON_GetObjectItemCaseSensitive(root,"surface"),"engine"),"p4-app-surface-v1");
   if(cJSON_HasObjectItem(root,"logic")){
     /* Capability negotiation: only v4 packages that name the exact profile get
@@ -3560,6 +3587,11 @@ static bool parse_runtime_impl(
   if (!parse_ticks(parsed, cJSON_GetObjectItemCaseSensitive(root, "tick"), error, error_size)) goto fail;
   if (!parse_dashboard(parsed, cJSON_GetObjectItemCaseSensitive(root, "dashboard"), error, error_size)) goto fail;
   if (!parse_buttons(parsed, buttons_json, error, error_size)) goto fail;
+#if PET_BLE_ACCESSORY
+  if (parsed->accessory && parsed->button_count) {
+    set_error(error, error_size, "accessory panel owns its physical controls"); goto fail;
+  }
+#endif
   if(!parse_input_policy(parsed,root)){set_error(error,error_size,"invalid input policy");goto fail;}
   if(parsed->transition_count>12&&!parsed->input_v1){set_error(error,error_size,"extended transitions require input v1");goto fail;}
   const cJSON *surface=cJSON_GetObjectItemCaseSensitive(root,"surface");
@@ -4316,6 +4348,35 @@ bool pet_p4_miniapp_dispatch_input(
       )) return false;
   if (action && action_size > 0) copy_utf8(action, action_size, resolved_action);
   return pet_p4_miniapp_dispatch_action(resolved_action, now_ms);
+}
+
+void pet_p4_miniapp_hardware_guard(bool foreground) {
+  miniapp_runtime_lock();
+  bool requested = false;
+#if PET_BLE_ACCESSORY
+  requested |= g_runtime.accessory != 0;
+#endif
+  if (!foreground || !g_runtime.active || !requested) hardware_leave_locked();
+  else if (!g_hw_owner) {
+    if (!++g_hw_generation) ++g_hw_generation;
+    g_hw_owner = g_hw_generation;
+#if PET_BLE_ACCESSORY
+    if (g_runtime.accessory) pet_accessory_select(g_hw_owner, g_runtime.accessory);
+#endif
+  }
+  miniapp_runtime_unlock();
+}
+
+bool pet_p4_miniapp_hardware_key(bool down, bool click, uint64_t event_ms) {
+  miniapp_runtime_lock();
+  uint32_t owner = g_hw_owner;
+#if PET_BLE_ACCESSORY
+  if (owner && g_runtime.accessory) pet_accessory_key(owner, down, click, event_ms);
+#else
+  (void)down; (void)click; (void)event_ms;
+#endif
+  miniapp_runtime_unlock();
+  return owner != 0;
 }
 
 void pet_p4_miniapp_process(uint64_t now_ms, bool visible) {
@@ -5162,6 +5223,10 @@ bool pet_p4_miniapp_render_snapshot(pet_p4_miniapp_render_snapshot_t *out,
 #endif
   out->view=g_runtime.view;out->surface_active=false;out->side_active=false;out->images_changed=false;
   out->media_source[0]=0;out->image_revision=g_image_revision;
+  out->hardware_owner=g_hw_owner;
+#if PET_BLE_ACCESSORY
+  out->accessory=g_runtime.active?g_runtime.accessory:0;
+#endif
   out->wasm_revision = g_runtime.active && g_runtime.sprites.wasm_size ? g_image_revision + 1 : 0;
 #if PET_P4_CAPABILITY_EXT
   out->media_generation=g_runtime.cext.media_generation;

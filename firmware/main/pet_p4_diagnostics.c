@@ -7,6 +7,7 @@
  */
 
 #include "pet_p4_diagnostics.h"
+#include "pet_p4_ble_shortcut.h"
 
 #include <stdio.h>
 #include <stdatomic.h>
@@ -334,6 +335,16 @@ static char *prepare_status(
     reset_reason_is_fault((esp_reset_reason_t) g_boot_record.last_reset_reason)
   );
   pet_p4_wasm_trial_diagnostics(payload);
+#if PET_P4_BLE_SHORTCUT
+  cJSON_AddNumberToObject(payload, "bleHostState", pet_ble_shortcut_available());
+  cJSON_AddNumberToObject(payload, "bleHostError", pet_ble_shortcut_radio_error());
+  cJSON_AddBoolToObject(payload, "bleBondSaved", pet_ble_shortcut_paired());
+  cJSON_AddBoolToObject(payload, "bleAdvertising", pet_ble_shortcut_advertising());
+  cJSON_AddNumberToObject(payload, "bleConnections", pet_ble_shortcut_link_counter(0));
+  cJSON_AddNumberToObject(payload, "blePressSent", pet_ble_shortcut_report_counter(0));
+  cJSON_AddNumberToObject(payload, "bleReleaseSent", pet_ble_shortcut_report_counter(1));
+  cJSON_AddNumberToObject(payload, "bleReportErrors", pet_ble_shortcut_report_counter(2));
+#endif
 
   cJSON_AddNumberToObject(memory, "freeHeapBytes", esp_get_free_heap_size());
   cJSON_AddNumberToObject(memory, "minimumFreeHeapBytes", esp_get_minimum_free_heap_size());

@@ -21,6 +21,9 @@
  */
 
 #include "pet_p4_input.h"
+#include "pet_p4_ble_shortcut.h"
+#include "pet_p4_ble_accessory.h"
+#include "pet_p4_ota.h"
 #include "pet_p4_audio.h"
 #include "pet_p4_voice_ptt.h"
 #include "pet_p4_conversation.h"
@@ -1154,6 +1157,9 @@ esp_err_t pet_p4_input_init(void) {
     g_joystick_adc = NULL;
     return err;
   }
+#if PET_P4_BLE_SHORTCUT
+  pet_ble_keyboard_load();
+#endif
 
 #if ADC_CALI_SCHEME_CURVE_FITTING_SUPPORTED
   adc_cali_curve_fitting_config_t battery_cali = {
@@ -2111,6 +2117,112 @@ static void process_button_event(
   }
 }
 
+#if PET_P4_BLE_SHORTCUT
+#define BLE_DOUBLE_MS 320U
+static struct {
+  unsigned down;
+  unsigned ignore;
+  unsigned normal_down;
+  bool active;
+  bool stick_neutral;
+  uint32_t deadline[3];
+} g_ble_keyboard = { .stick_neutral = true };
+
+static int ble_button_index(pet_p4_input_control_t control) {
+  switch (control) {
+    case PET_P4_INPUT_CONTROL_KEY1: return 0;
+    case PET_P4_INPUT_CONTROL_KEY2: return 1;
+    case PET_P4_INPUT_CONTROL_KEY3: return 2;
+    case PET_P4_INPUT_CONTROL_JOY_PRESS: return 3;
+    default: return -1; /* KEY4 (4绿 PTT) and BOOT (B) remain local */
+  }
+}
+
+static void ble_keyboard_tick(uint32_t now) {
+  for (unsigned button = 0; button < 3; ++button) {
+    const uint32_t deadline = g_ble_keyboard.deadline[button];
+    if (deadline && (int32_t)(now - deadline) > 0) {
+      g_ble_keyboard.deadline[button] = 0;
+      (void)pet_ble_keyboard_send(pet_ble_keyboard_chord(button * 3));
+    }
+  }
+}
+
+static void ble_keyboard_click(unsigned button, uint32_t now) {
+  const unsigned slot = button * 3;
+  if (button >= 3) {
+    (void)pet_ble_keyboard_send(pet_ble_keyboard_chord(slot));
+    return;
+  }
+  if (g_ble_keyboard.deadline[button]) {
+    g_ble_keyboard.deadline[button] = 0;
+    (void)pet_ble_keyboard_send(pet_ble_keyboard_chord(slot + 1));
+  } else if (pet_ble_keyboard_chord(slot + 1)) {
+    g_ble_keyboard.deadline[button] = (now + BLE_DOUBLE_MS) | 1u;
+  } else {
+    (void)pet_ble_keyboard_send(pet_ble_keyboard_chord(slot));
+  }
+}
+
+static bool ble_keyboard_input(const pet_p4_input_event_t *event) {
+  const bool active = g_ble_keyboard.active;
+  const uint32_t now = (uint32_t)event->ts_ms;
+  if (active) ble_keyboard_tick(now);
+  const int button = ble_button_index(event->control);
+  if (button >= 0) {
+    const unsigned bit = 1u << (unsigned)button;
+    if (event->gesture == PET_P4_INPUT_GESTURE_DOWN) {
+      g_ble_keyboard.down |= bit;
+      if (!active) g_ble_keyboard.normal_down |= bit;
+    }
+    if (g_ble_keyboard.ignore & bit) {
+      const bool release = event->gesture == PET_P4_INPUT_GESTURE_UP ||
+                           event->gesture == PET_P4_INPUT_GESTURE_HOLD_END;
+      const bool normal_owns = (g_ble_keyboard.normal_down & bit) != 0;
+      if (event->gesture == PET_P4_INPUT_GESTURE_UP) {
+        g_ble_keyboard.down &= ~bit;
+        g_ble_keyboard.ignore &= ~bit;
+        g_ble_keyboard.normal_down &= ~bit;
+      }
+      return !release || !normal_owns;
+    }
+    if (event->gesture == PET_P4_INPUT_GESTURE_UP) {
+      g_ble_keyboard.down &= ~bit;
+      g_ble_keyboard.normal_down &= ~bit;
+    }
+    if (active && event->gesture == PET_P4_INPUT_GESTURE_SHORT_PRESS)
+      ble_keyboard_click((unsigned)button, now);
+    if (active && event->gesture == PET_P4_INPUT_GESTURE_LONG_PRESS)
+      (void)pet_ble_keyboard_send(pet_ble_keyboard_chord((unsigned)button * 3 + 2));
+    return active;
+  }
+  if (event->control == PET_P4_INPUT_CONTROL_JOYSTICK &&
+      event->gesture == PET_P4_INPUT_GESTURE_DIRECTION) {
+    if (event->delta == PET_P4_JOYSTICK_CENTER) g_ble_keyboard.stick_neutral = true;
+    else if (g_ble_keyboard.stick_neutral) {
+      g_ble_keyboard.stick_neutral = false;
+      if (active && event->delta >= PET_P4_JOYSTICK_UP && event->delta <= PET_P4_JOYSTICK_RIGHT)
+        (void)pet_ble_keyboard_send(
+          pet_ble_keyboard_chord(12 + 2 * (unsigned)(event->delta - PET_P4_JOYSTICK_UP)));
+    }
+    return active;
+  }
+  return false;
+}
+
+static void ble_keyboard_context(const pet_p4_runtime_state_t *state, bool connected, bool nes_page) {
+  const bool keyboard_active = connected && state && !nes_page && !state->approval_active
+    && !state->question_screen.active && !pet_p4_voice_ptt_capturing()
+    && !pet_p4_voice_ptt_draft_active();
+  if (g_ble_keyboard.active != keyboard_active) {
+    g_ble_keyboard.active = keyboard_active;
+    g_ble_keyboard.ignore = g_ble_keyboard.down;
+    memset(g_ble_keyboard.deadline, 0, sizeof(g_ble_keyboard.deadline));
+    pet_p4_miniapp_side_axis(0);
+  }
+}
+#endif
+
 void pet_p4_input_process(
   pet_p4_runtime_state_t *state,
   pet_p4_send_line_fn send_line,
@@ -2118,14 +2230,32 @@ void pet_p4_input_process(
 ) {
   pet_p4_input_event_t event;
   if (!g_event_queue) return;
+#if PET_P4_BLE_SHORTCUT
+  const bool keyboard_connected = pet_ble_keyboard_connected();
+  if (g_ble_keyboard.active) ble_keyboard_tick((uint32_t)(esp_timer_get_time() / 1000ULL));
+#endif
   if (state && !strcmp(state->screen_page, "nes") && pet_p4_nes_active() && !pet_p4_nes_picker_active())
     pet_p4_nes_set_direction((uint8_t)atomic_load(&g_game_joystick_mask));
   while (xQueueReceive(g_event_queue, &event, 0) == pdTRUE) {
+    pet_p4_miniapp_hardware_guard(state && !strcmp(state->screen_page, "app")
+      && !state->approval_active && !pet_p4_conversation_active(state)
+      && !state->asset_transfer_active && !pet_p4_ota_transfer_active());
     /* Preserve cancellation across several queued navigation events in one
      * loop, including leave-and-return before the worker finishes loading. */
     pet_p4_miniapp_activation_guard(state && !strcmp(state->screen_page, "components")
       && !pet_p4_conversation_active(state));
     const bool nes_page = state && !strcmp(state->screen_page, "nes") && pet_p4_nes_active();
+#if PET_P4_BLE_SHORTCUT
+    ble_keyboard_context(state, keyboard_connected, nes_page);
+    /* BOOT (B) long-press stays a local escape hatch to disable BLE HID mode. */
+    if (g_ble_keyboard.active && event.control == PET_P4_INPUT_CONTROL_BOOT
+        && event.gesture == PET_P4_INPUT_GESTURE_LONG_PRESS) {
+      (void)pet_ble_keyboard_set_mode(false);
+      ble_keyboard_context(state, false, nes_page);
+      continue;
+    }
+    if (ble_keyboard_input(&event)) continue;
+#endif
     if (nes_page && !pet_p4_nes_picker_active()) {
       if (event.control == PET_P4_INPUT_CONTROL_JOYSTICK
           && (event.gesture == PET_P4_INPUT_GESTURE_DIRECTION || event.gesture == PET_P4_INPUT_GESTURE_REPEAT)) {
@@ -2186,6 +2316,13 @@ void pet_p4_input_process(
       }
       bool side_input=state&&!pet_p4_conversation_active(state)&&!strcmp(state->screen_page,"app");
       int side_direction=!strcmp(event_name,"knob.rotate_ccw")?-1:!strcmp(event_name,"knob.rotate_cw")?1:0;
+#if PET_BLE_ACCESSORY
+      if (side_input && event_name[0] &&
+          pet_accessory_edit(side_direction ? side_direction : !strcmp(gesture, "up") ? 1 : -1,
+                             side_direction != 0, event.ts_ms)) {
+        continue;
+      }
+#endif
       if(side_input)pet_p4_miniapp_side_axis(side_direction);
       if (!event_name[0]) continue;
       if (state && !pet_p4_conversation_active(state)
@@ -2269,9 +2406,23 @@ void pet_p4_input_process(
         event.delta > 0 ? "rotate_cw" : "rotate_ccw"
       );
     } else {
+#if PET_BLE_ACCESSORY
+      if (event.control == PET_P4_INPUT_CONTROL_KEY1
+          && (event.gesture == PET_P4_INPUT_GESTURE_DOWN
+              || event.gesture == PET_P4_INPUT_GESTURE_UP
+              || event.gesture == PET_P4_INPUT_GESTURE_SHORT_PRESS)
+          && pet_p4_miniapp_hardware_key(event.gesture == PET_P4_INPUT_GESTURE_DOWN,
+                                         event.gesture == PET_P4_INPUT_GESTURE_SHORT_PRESS,
+                                         event.ts_ms)) {
+        continue;
+      }
+#endif
       process_button_event(state, send_line, ctx, &event);
     }
   }
+  pet_p4_miniapp_hardware_guard(state && !strcmp(state->screen_page, "app")
+    && !state->approval_active && !pet_p4_conversation_active(state)
+    && !state->asset_transfer_active && !pet_p4_ota_transfer_active());
   pet_p4_miniapp_activation_guard(state && !strcmp(state->screen_page, "components")
     && !pet_p4_conversation_active(state));
 }

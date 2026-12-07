@@ -56,6 +56,7 @@ import { createSharedLocationController } from "./dashboard/shared-location-mode
 import { useExitProtection } from "./lib/exit-protection.js";
 import ChannelMatrixCard from "./dashboard/ChannelMatrixCard.jsx";
 import BoardButtonPanel from "./dashboard/BoardButtonPanel.jsx";
+import BluetoothShortcutPanel from "./dashboard/BluetoothShortcutPanel.jsx";
 import VoiceAssistantPanel, { buildVoiceSummary, formatVoiceSessionOption } from "./dashboard/VoiceAssistantPanel.jsx";
 import VoiceDraftCard from "./dashboard/VoiceDraftCard.jsx";
 import {voiceRuntimeTarget,createVoiceRuntimePoller} from "./dashboard/voice-runtime-target.js";
@@ -1701,6 +1702,14 @@ export default function DeviceDashboard({ active = true, binding, onUnbind, onOp
           onApplyVoiceConfig={applyVoiceConfigOverUsb}
         />
       </Card>
+
+      <Card.Collapsible
+        title="蓝牙快捷键"
+        summary={usb.capabilities?.bluetoothKeyboardConfig === "p4-ble-keyboard-config-v1" ? "支持 BLE HID 快捷键" : "需 r219 及以上固件"}
+        defaultOpen={false}
+      >
+        <BluetoothShortcutPanel usb={usb} />
+      </Card.Collapsible>
 
       <Card.Collapsible
         title="语音输入"
