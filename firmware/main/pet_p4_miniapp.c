@@ -11,6 +11,9 @@
  */
 
 #include "pet_p4_miniapp.h"
+#include "pet_component_vault.h"
+#include "pet_component_network.h"
+#include "pet_p4_wasm_trial.h"
 #include <stdatomic.h>
 #if PET_P4_CAPABILITY_EXT
 #include "pet_p4_component_ext.h" /* types precede transition/runtime declarations */
@@ -98,6 +101,7 @@ static bool g_program_slice_admitted=true; /* main parent, model-lock serialized
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "mbedtls/base64.h"
+#include "mbedtls/sha256.h"
 
 /* Array capacities are the p4-quota-v2 ceiling; packages that do not declare
  * quota keep the original v1 limits below (enforced at parse time). The runtime
@@ -280,6 +284,7 @@ typedef struct {
   bool notify;
   #endif
   int8_t sfx_cue; /* p4-sfx-v1: cue index played when this transition executes, or -1 */
+  uint8_t credential_op, credential_slot, credential_var, credential_result;
 #if PET_P4_CELLS_V1
   /* Main branch ops first, the else branch's ops follow in the same bounded array. */
   uint8_t cell_op_count,else_cell_op_count;
@@ -503,6 +508,10 @@ typedef struct {
   pet_fruit_t fruit;
   uint8_t effect_volume, ambience_volume;
   bool side_enabled,side_axis_live;
+  uint32_t credential_vars; /* includes both roles of a private text field */
+#if PET_COMPONENT_NETWORK_ENABLED
+  char wasm_network[PET_NETWORK_POLICY_BYTES];
+#endif
   uint32_t side_last_step_us,side_max_step_us;
   uint64_t side_axis_until,side_jump_until;
   pet_side_scene_t side;
@@ -550,9 +559,20 @@ static void runtime_action_accepted(miniapp_runtime_t *r,const char *action,uint
   }
 }
 
+#define WIDGET_TRANSFER_PATH_MAX 64
+typedef struct {
+  bool enabled;
+  char digest[65];
+  mbedtls_sha256_context hash;
+  uint32_t file_count, total_bytes;
+  uint32_t file_index, file_size, offset, received, sequence;
+  char path[WIDGET_TRANSFER_PATH_MAX];
+} widget_file_transfer_t;
+
 typedef struct {
   bool active;
   char transfer_id[64];
+  widget_file_transfer_t files;
   bool repair_resources;
 #if PET_P4_STORAGE_PRESERVE_UNCHANGED
   bool preserve_unchanged;
@@ -564,6 +584,9 @@ typedef struct {
   char buttons_json[MINIAPP_BUTTONS_JSON_MAX];
   size_t buttons_len;
   uint32_t buttons_next_index;
+  uint32_t wasm_next_index;
+  size_t wasm_len;
+  uint8_t wasm_bytes[HACHI_MAX_MODULE+1];
   pet_p4_miniapp_sprite_pack_t sprites;
 } miniapp_staging_t;
 
@@ -679,6 +702,7 @@ static unsigned g_hold_owner;
 static uint64_t g_hold_context;
 static bool g_wall_valid;
 static int64_t g_wall_seconds;
+static int32_t g_utc_offset_minutes;
 static uint64_t g_wall_at,g_utc_ms,g_clock_generation;
 static portMUX_TYPE g_clock_lock = portMUX_INITIALIZER_UNLOCKED;
 #if PET_P4_EVENTS
@@ -691,6 +715,20 @@ static pet_cev_clock_snapshot_t miniapp_utc_snapshot(uint64_t ms){
   portEXIT_CRITICAL(&g_clock_lock);return out;
 }
 #endif
+bool pet_p4_miniapp_clock_snapshot(uint64_t now_ms, uint64_t *utc_ms,
+                                  int32_t *offset, uint32_t *age_ms) {
+  portENTER_CRITICAL(&g_clock_lock);
+  bool valid = g_wall_valid;
+  uint64_t age = 0;
+  if (valid) {
+    age = now_ms >= g_wall_at ? now_ms - g_wall_at : 0;
+    *utc_ms = g_utc_ms + age;
+    *offset = g_utc_offset_minutes;
+    *age_ms = age > UINT32_MAX ? UINT32_MAX : (uint32_t)age;
+  }
+  portEXIT_CRITICAL(&g_clock_lock);
+  return valid;
+}
 static int64_t local_wall_seconds(uint64_t ms){
   portENTER_CRITICAL(&g_clock_lock);
   int64_t value=g_wall_valid?g_wall_seconds+(int64_t)((ms>=g_wall_at?ms-g_wall_at:0)/1000):-1;
@@ -702,10 +740,15 @@ bool pet_p4_miniapp_clock_sync(const cJSON *payload,uint64_t ms){
   portENTER_CRITICAL(&g_clock_lock);
   if(g_clock_generation==UINT64_MAX){portEXIT_CRITICAL(&g_clock_lock);return false;}
   g_clock_generation++;g_utc_ms=(uint64_t)time->valuedouble*1000U;
+  g_utc_offset_minutes=offset->valueint;
   g_wall_seconds=(int64_t)time->valuedouble+offset->valueint*60;g_wall_at=ms;g_wall_valid=true;portEXIT_CRITICAL(&g_clock_lock);return true;
 }
 static bool g_input_visible;
 static EXT_RAM_BSS_ATTR miniapp_staging_t g_staging;
+static struct {
+  char id[64], digest[65], widget_id[PET_P4_MINIAPP_WIDGET_ID_MAX];
+  uint32_t catalog_sequence;
+} g_widget_transfer_receipt;
 static EXT_RAM_BSS_ATTR uint8_t g_image_staging[PET_IMAGE_MAX_BYTES+1];
 static size_t g_image_used;
 static uint32_t g_image_next;
@@ -1449,7 +1492,7 @@ static bool parse_transitions(
     return false;
   }
   cJSON_ArrayForEach(item, array) {
-    static const char *const allowed[] = {"from", "on", "to", "set", "inc", "page", "from_page", "when", "else", "sfx", "cells"
+    static const char *const allowed[] = {"from", "on", "to", "set", "inc", "page", "from_page", "when", "else", "sfx", "cells", "credential"
 #if PET_P4_NOTIFY
       , "notify"
 #endif
@@ -2389,6 +2432,7 @@ static void resolve_value(
     return;
   }
   if (value->var_index < 0 || value->var_index >= runtime->var_count) return;
+  if (runtime->credential_vars & (UINT32_C(1) << value->var_index)) return;
   var = &runtime->vars[value->var_index];
   if (value->kind == MINIAPP_VALUE_VAR) {
     if (var->type == MINIAPP_VAR_INT) snprintf(out, out_size, "%ld", (long) var->int_value);
@@ -3106,6 +3150,68 @@ static bool longtext_writers_valid(const miniapp_runtime_t *r){
 }
 #endif
 
+#include "pet_p4_miniapp_credentials.inc"
+
+static bool wasm_declaration_valid(const cJSON *root, const pet_p4_miniapp_sprite_pack_t *pack) {
+  const cJSON *decl=cJSON_GetObjectItemCaseSensitive(root,"hachiWasm");
+  size_t bytes=pack?pack->wasm_size:0;
+  const cJSON *canvas=cJSON_GetObjectItemCaseSensitive(root,"hachiCanvas");
+  const cJSON *host=cJSON_GetObjectItemCaseSensitive(root,"hachiHost");
+  const cJSON *audio=cJSON_GetObjectItemCaseSensitive(root,"hachiAudio");
+  const cJSON *audio_hash=cJSON_GetObjectItemCaseSensitive(root,"hachiAudioSha256");
+  const cJSON *network=cJSON_GetObjectItemCaseSensitive(root,"hachiNetwork");
+  const cJSON *stack = cJSON_GetObjectItemCaseSensitive(root, "hachiStack");
+  const cJSON *terrain = cJSON_GetObjectItemCaseSensitive(root, "hachiTerrain");
+  const cJSON *world = cJSON_GetObjectItemCaseSensitive(root, "hachiWorld");
+  const cJSON *scene = cJSON_GetObjectItemCaseSensitive(root, "hachiScene");
+  const cJSON *credentials=cJSON_GetObjectItemCaseSensitive(root,"hachiCredentials");
+  if(credentials && (!cJSON_IsString(credentials) || strcmp(credentials->valuestring,HACHI_CREDENTIALS_PROFILE)
+      || credential_key_repeated(credentials))) return false;
+  if(network){
+#if PET_COMPONENT_NETWORK_ENABLED
+    pet_net_policy_t *policy=pet_net_alloc(sizeof *policy);
+    bool ok = policy && pet_net_policy_parse(network, policy);
+    free(policy);
+    if (!ok) return false;
+#else
+    return false;
+#endif
+  }
+  if(!decl){
+    return !canvas && !host && !audio && !audio_hash && !network && !stack && !terrain && !world && !scene && bytes==0;
+  }
+  if(!cJSON_IsString(decl)||strlen(decl->valuestring)!=64||!bytes||bytes>HACHI_MAX_MODULE
+      ||pack->data_length>sizeof(pack->pixels)-bytes)return false;
+  const uint8_t *module=pack->pixels+pack->data_length;
+  unsigned char hash[32];
+  bool uses_credentials;
+  if (!hachi_module_credentials_profile(module,bytes,&uses_credentials) || uses_credentials != (credentials != NULL)) return false;
+  bool native, services, uses_audio;
+  if (!hachi_module_host_profile(module, bytes, &native, &services, &uses_audio)) return false;
+  bool net=false;if(!hachi_module_network_profile(module,bytes,&net)||net!=(network!=NULL))return false;
+  bool uses_stack, uses_terrain, uses_world, uses_scene;
+  if (!hachi_module_stack_profile(module, bytes, &uses_stack, &uses_terrain, &uses_world, &uses_scene) ||
+      (uses_stack ? !cJSON_IsString(stack) || strcmp(stack->valuestring, HACHI_STACK_PROFILE) : stack != NULL) ||
+      (uses_terrain ? !cJSON_IsString(terrain) || strcmp(terrain->valuestring, HACHI_TERRAIN_PROFILE) : terrain != NULL) ||
+      (uses_world ? !cJSON_IsString(world) || strcmp(world->valuestring, HACHI_WORLD_PROFILE) : world != NULL) ||
+      (uses_scene ? !cJSON_IsString(scene) || strcmp(scene->valuestring, HACHI_SCENE_PROFILE) : scene != NULL))
+    return false;
+  if (uses_audio) {
+    if (!cJSON_IsString(audio) || strcmp(audio->valuestring, HACHI_AUDIO_PROFILE) ||
+        !cJSON_IsString(audio_hash) || strlen(audio_hash->valuestring) != 64 ||
+        strspn(audio_hash->valuestring, "0123456789abcdef") != 64) return false;
+  } else if (audio || audio_hash) {
+    return false;
+  }
+  if((services ? !cJSON_IsString(host) || strcmp(host->valuestring,HACHI_HOST_PROFILE) : host != NULL) ||
+      (native ? !cJSON_IsString(canvas) || strcmp(canvas->valuestring,"640x480-v1") : canvas != NULL) ||
+      mbedtls_sha256(module,bytes,hash,0)!=0)return false;
+  static const char hex[]="0123456789abcdef";
+  for(unsigned i=0;i<32;i++)
+    if(decl->valuestring[2*i]!=hex[hash[i]>>4]||decl->valuestring[2*i+1]!=hex[hash[i]&15])return false;
+  return true;
+}
+
 static bool parse_runtime_impl(
   miniapp_runtime_t *runtime,
   const char *widget_id,
@@ -3119,6 +3225,11 @@ static bool parse_runtime_impl(
   PET_WIDGET_TRACE_SCOPE(trace_parse, PET_WTRACE_PARSE);
   static const char *const allowed[] = {
     "schema_version", "vars", "states", "initial_state", "pages", "initial_page",
+    "hachiWasm", "hachiCanvas", "hachiHost", "hachiCredentials", "hachiNetwork",
+    "hachiStack", "hachiTerrain", "hachiWorld", "hachiScene",
+#if PET_P4_WASM_AUDIO
+    "hachiAudio", "hachiAudioSha256",
+#endif
     "transitions", "tick", "dashboard", "fetchers", "readers", "engine", "scene",
     "game", "data", "media", "instrument", "surface", "persist", "limits", "host", "host_context", "host_contract", "lifecycle", "input", "local", "navigation", "form", "program", "ownership", "logic", "quota", "sfx", "texts", "cells", "graphics",
 #if PET_P4_SEQUENCE
@@ -3155,6 +3266,11 @@ static bool parse_runtime_impl(
   if (!cJSON_IsObject(root) || !object_keys_allowed(root, allowed, sizeof(allowed) / sizeof(allowed[0]))) {
     cJSON_Delete(root);
     set_error(error, error_size, "widget.json is invalid or contains unsupported fields");
+    return false;
+  }
+  if (!wasm_declaration_valid(root,sprites)) {
+    cJSON_Delete(root);
+    set_error(error,error_size,"WASM declaration or bytes do not match");
     return false;
   }
   /* Boot validation owns a cleared, unpublished scratch runtime and may
@@ -3422,6 +3538,20 @@ static bool parse_runtime_impl(
   }
 #if PET_P4_CAPABILITY_EXT
   if (!miniapp_ext_parse(parsed, root, runtime_v4, error, error_size)) goto fail;
+#if PET_P4_WASM_AUDIO
+  const char *speech_hash = json_string(root, "hachiAudioSha256");
+  if (*speech_hash) {
+    if (!runtime_v4 || cJSON_HasObjectItem(root, "media") ||
+        cJSON_HasObjectItem(root, "instrument") || cJSON_HasObjectItem(root, "local") ||
+        cJSON_HasObjectItem(root, "program") || cJSON_HasObjectItem(root, "host") ||
+        cJSON_HasObjectItem(root, "sfx") || parsed->cext.sequence || parsed->cext.samples ||
+        parsed->cext.clip || parsed->cext.big) {
+      set_error(error, error_size, "WASM speech requires v4 and exclusive component audio");
+      goto fail;
+    }
+    memcpy(parsed->cext.speech_sha256, speech_hash, 65);
+  }
+#endif
 #endif
   if (!parse_transitions(parsed, cJSON_GetObjectItemCaseSensitive(root, "transitions"), error, error_size)) goto fail;
 #if PET_P4_DATA_ROWS
@@ -3654,6 +3784,7 @@ static bool parse_runtime_impl(
 #if PET_P4_LONGTEXT
   if(!longtext_writers_valid(parsed)){set_error(error,error_size,"longtext count_var conflicts with another writer");goto fail;}
 #endif
+  if (!parse_credentials(parsed,root,error,error_size)) goto fail;
   parsed->active = true;
   refresh_view(parsed);
   if (!private_scratch) {
@@ -3809,6 +3940,8 @@ static bool sync_game_runtime(miniapp_runtime_t *runtime) {
 }
 
 static bool dispatch_action_observed(const char *action,uint64_t now_ms,const pet_host_observation_t *observed) {
+  bool accepted;
+  if(pet_p4_wasm_trial_action(action,&accepted))return accepted;
   bool handled = false;
   if (!action || !action[0]) return false;
   bool media=false;
@@ -3997,6 +4130,9 @@ static bool dispatch_action_observed(const char *action,uint64_t now_ms,const pe
     pet_p4_game_command_t game_command;
     bool taken;
     if(!runtime_transition_branch(&g_runtime,transition,action,&taken))continue;
+    int write_status = 0;
+    if (taken && transition->credential_op == MINIAPP_CRED_WRITE)
+      write_status = apply_credential(&g_runtime,transition);
     const int8_t to_state = taken ? transition->to_state : transition->else_to_state;
     const int8_t page_op = taken ? transition->page_op : transition->else_page_op;
     const miniapp_effect_t *effects = taken ? transition->effects : transition->effects + transition->effect_count;
@@ -4070,6 +4206,11 @@ static bool dispatch_action_observed(const char *action,uint64_t now_ms,const pe
     } else if (!resuming&&game_command_for_action(&g_runtime.game, action, &game_command)) {
       changed |= pet_p4_game_command(&g_runtime.game.engine, game_command, now_ms);
       changed |= sync_game_runtime(&g_runtime);
+    }
+    if (taken && transition->credential_op) {
+      g_runtime.vars[transition->credential_result].int_value = transition->credential_op == MINIAPP_CRED_WRITE
+        ? write_status : apply_credential(&g_runtime,transition);
+      changed = true;
     }
     if (changed) refresh_view(&g_runtime);
     handled = true;
@@ -4418,6 +4559,7 @@ void pet_p4_miniapp_sfx_process(uint64_t now_ms, bool audible) {
   for (unsigned i = 0; i < PET_SFX_MAX_CUES; i += 1) if (pending & (1u << i)) (void) pet_p4_audio_sfx_trigger(presets[i]);
 }
 bool pet_p4_miniapp_pointer_active(void){
+  if(pet_p4_wasm_trial_pointer_active())return true;
   miniapp_runtime_lock();
   bool active=g_runtime.active&&(g_runtime.surface.app||g_runtime.surface.media_touch||(g_runtime.instrument&&g_runtime.input_v1));
   miniapp_runtime_unlock();return active;
@@ -4512,6 +4654,7 @@ static void host_pointer_capture(pet_host_observation_t *out){
   pet_app_host_observe(g_runtime.widget_id,out);
 }
 void pet_p4_miniapp_pointer(const pet_p4_pointer_event_t *event) {
+  if(event&&pet_p4_wasm_trial_pointer(event))return;
   static bool touch_holding=false;
   static int hold_x,hold_y,hold_w,hold_h;
   static bool pressed=false;
@@ -4757,14 +4900,20 @@ static bool app_surface_locked(pet_surface_t *surface,const pet_host_render_t *h
     char form2_labels[PET_FORM_FIELDS][121];
     if(g_runtime.form_text.enabled){
       pet_form_value_t values[PET_FORM_VARS];form2_values(&g_runtime,values);
-      for(unsigned i=0;i<g_runtime.form.count;i++)if(!pet_form2_text(&g_runtime.form,&g_runtime.form_text,values,i,form2_labels[i]))form2_labels[i][0]=0;
+      for(unsigned i=0;i<g_runtime.form.count;i++){
+        if((g_runtime.credential_vars & (UINT32_C(1)<<g_runtime.form.fields[i].var))
+            || !pet_form2_text(&g_runtime.form,&g_runtime.form_text,values,i,form2_labels[i]))form2_labels[i][0]=0;
+      }
     }
 #endif
 #if PET_FORM_V3_ENABLED
     char form3_labels[PET_FORM3_FIELDS][121];
     if(g_runtime.form3.enabled){
       pet_form3_value_t *values=form3_workspace_begin();form3_values(&g_runtime,values);
-      for(unsigned i=0;i<g_runtime.form3.count;i++)if(!pet_form3_text(&g_runtime.form3,values,i,form3_labels[i]))form3_labels[i][0]=0;
+      for(unsigned i=0;i<g_runtime.form3.count;i++){
+        if((g_runtime.credential_vars & (UINT32_C(1)<<g_runtime.form3.fields[i].var))
+            || !pet_form3_text(&g_runtime.form3,values,i,form3_labels[i]))form3_labels[i][0]=0;
+      }
       form3_workspace_end();
     }
 #endif
@@ -4813,6 +4962,7 @@ static bool app_surface_locked(pet_surface_t *surface,const pet_host_render_t *h
           const miniapp_var_t *value=&g_runtime.vars[v];
           n->bound_value=value->int_value;
           if(value->type==MINIAPP_VAR_INT)snprintf(n->text,sizeof(n->text),"%ld",(long)value->int_value);
+          else if(g_runtime.credential_vars & (UINT32_C(1)<<v))n->text[0]=0;
           else copy_utf8(n->text,sizeof(n->text),value->string_value);
         }
       }
@@ -4950,6 +5100,50 @@ static bool surface_images_locked(pet_p4_miniapp_sprite_pack_t *out,uint32_t *re
   return changed;
 #endif
 }
+unsigned pet_p4_wasm_package(void *bytes, size_t capacity, size_t *size,
+                            unsigned expected, char id[48], bool *radio) {
+  miniapp_runtime_lock();
+  unsigned revision=0;
+  if(g_runtime.active && g_runtime.sprites.wasm_size && (!expected||expected==g_image_revision+1)){
+    revision=g_image_revision+1;
+    if(bytes&&capacity>=g_runtime.sprites.wasm_size){
+      *size=g_runtime.sprites.wasm_size;
+      memcpy(bytes,g_runtime.sprites.pixels+g_runtime.sprites.data_length,*size);
+      copy_utf8(id,48,g_runtime.widget_id);
+      *radio=!strcmp(g_runtime.widget_id,"city-radio");
+    }else if(bytes) revision=0;
+  }
+  miniapp_runtime_unlock();
+  return revision;
+}
+
+bool pet_p4_wasm_network_policy(unsigned revision, cJSON **policy) {
+  *policy = NULL;
+#if PET_COMPONENT_NETWORK_ENABLED
+  miniapp_runtime_lock();
+  bool current = revision && g_runtime.active && revision == g_image_revision + 1;
+  if (current && g_runtime.wasm_network[0]) {
+    *policy = cJSON_Parse(g_runtime.wasm_network);
+    current = *policy != NULL;
+  }
+  miniapp_runtime_unlock();
+  return current;
+#else
+  (void)revision;
+  return true;
+#endif
+}
+
+#if PET_P4_WASM_AUDIO
+uint32_t pet_p4_wasm_speech_generation(unsigned revision) {
+  miniapp_runtime_lock();
+  uint32_t generation = revision && g_runtime.active && g_runtime.cext.speech_sha256[0] &&
+      revision == g_image_revision + 1 ? g_runtime.cext.media_generation : 0;
+  miniapp_runtime_unlock();
+  return generation;
+}
+#endif
+
 bool pet_p4_miniapp_render_snapshot(pet_p4_miniapp_render_snapshot_t *out,
     pet_p4_miniapp_sprite_pack_t *images,uint32_t *cached_image_revision){
   if(!out||!images||!cached_image_revision)return false;
@@ -4968,6 +5162,7 @@ bool pet_p4_miniapp_render_snapshot(pet_p4_miniapp_render_snapshot_t *out,
 #endif
   out->view=g_runtime.view;out->surface_active=false;out->side_active=false;out->images_changed=false;
   out->media_source[0]=0;out->image_revision=g_image_revision;
+  out->wasm_revision = g_runtime.active && g_runtime.sprites.wasm_size ? g_image_revision + 1 : 0;
 #if PET_P4_CAPABILITY_EXT
   out->media_generation=g_runtime.cext.media_generation;
 #else
@@ -5375,7 +5570,7 @@ static uint32_t miniapp_checksum(const char *data, size_t len) {
 static uint32_t sprite_pack_checksum(const pet_p4_miniapp_sprite_pack_t *pack) {
   PET_WIDGET_TRACE_SCOPE(trace_checksum, PET_WTRACE_CHECKSUM);
   uint32_t checksum = 2166136261U;
-  if (!pack || pack->count == 0) return 0;
+  if (!pack || (pack->count == 0 && !pack->wasm_size)) return 0;
 #define SPRITE_CHECKSUM_BYTES(pointer, length) do { \
     const uint8_t *bytes__ = (const uint8_t *) (pointer); \
     for (size_t byte__ = 0; byte__ < (length); byte__ += 1) { \
@@ -5397,6 +5592,11 @@ static uint32_t sprite_pack_checksum(const pet_p4_miniapp_sprite_pack_t *pack) {
     SPRITE_CHECKSUM_BYTES(&sprite->fps, 1);
     if ((size_t) sprite->data_offset + sprite->data_length > pack->data_length) return 0;
     SPRITE_CHECKSUM_BYTES(pack->pixels + sprite->data_offset, sprite->data_length);
+  }
+  if(pack->wasm_size){
+    if ((size_t)pack->data_length + pack->wasm_size > sizeof(pack->pixels)) return 0;
+    SPRITE_CHECKSUM_BYTES(&pack->wasm_size,sizeof(pack->wasm_size));
+    SPRITE_CHECKSUM_BYTES(pack->pixels+pack->data_length,pack->wasm_size);
   }
 #undef SPRITE_CHECKSUM_BYTES
   return checksum;
@@ -5681,6 +5881,8 @@ static bool append_sprite_file(
   return true;
 }
 
+#define HACHI_WASM_FILE_INDEX 254u
+
 static bool load_sprite_pack(
   const char *widget_json,
   size_t slot,
@@ -5704,10 +5906,7 @@ static bool load_sprite_pack(
       )
     : NULL;
   if(!sprites && root) sprites=cJSON_GetObjectItemCaseSensitive(cJSON_GetObjectItemCaseSensitive(root,"surface"),"images");
-  if (!sprites) {
-    ok = true;
-    goto done;
-  }
+  if (!sprites) goto load_wasm;
   if (!cJSON_IsArray(sprites)
       || cJSON_GetArraySize(sprites) > PET_P4_MINIAPP_SPRITE_DECLARED_MAX) {
     set_error(error, error_size, "scene.sprites is invalid");
@@ -5749,6 +5948,19 @@ static bool load_sprite_pack(
     }
   }
 #endif
+load_wasm:
+  if(root && cJSON_GetObjectItemCaseSensitive(root,"hachiWasm")){
+    char path[48];
+    size_t bytes=0;
+    catalog_sprite_path(slot,package_generation,HACHI_WASM_FILE_INDEX,false,path,sizeof(path));
+    size_t available=sizeof(pack->pixels)-pack->data_length;
+    if(available>HACHI_MAX_MODULE)available=HACHI_MAX_MODULE;
+    if(!available||!read_binary_file(path,pack->pixels+pack->data_length,available,&bytes)||!bytes){
+      set_error(error,error_size,"component WASM file is missing");
+      goto done;
+    }
+    pack->wasm_size=bytes;
+  }
   ok = true;
 
 done:
@@ -5773,7 +5985,7 @@ static bool write_spare_sprite(size_t slot, uint8_t generation, uint8_t index,
   if (!data || !length || length > MINIAPP_SPRITE_FILE_MAX
       || slot >= PET_P4_MINIAPP_CATALOG_MAX
       || generation >= MINIAPP_PACKAGE_GENERATION_COUNT
-      || index >= PET_P4_MINIAPP_SPRITE_MAX
+      || (index >= PET_P4_MINIAPP_SPRITE_MAX && index != HACHI_WASM_FILE_INDEX)
       || g_catalog_count > PET_P4_MINIAPP_CATALOG_MAX
       || !g_storage_lane.occupied || !g_storage_lane.scope_owner
       || !storage_work_current()) return false;
@@ -5916,6 +6128,16 @@ static bool persist_sprite_pack(
     if (!ok) break;
   }
   free(file_data);
+  if (ok && pack->wasm_size) {
+    char path[48], temporary_path[48];
+    catalog_sprite_path(slot, package_generation, HACHI_WASM_FILE_INDEX, false, path, sizeof(path));
+    catalog_sprite_path(slot, package_generation, HACHI_WASM_FILE_INDEX, true, temporary_path, sizeof(temporary_path));
+    ok = g_storage_lane.occupied
+      ? write_spare_sprite(slot, package_generation, HACHI_WASM_FILE_INDEX,
+                           pack->pixels + pack->data_length, pack->wasm_size)
+      : write_file_atomic(temporary_path, path,
+                          (const char *)(pack->pixels + pack->data_length), pack->wasm_size);
+  }
 #if PET_P4_COMMIT_LEAN_IO
   if(ok&&memo_slot&&pack->count<=PET_P4_MINIAPP_SPRITE_MAX)g_sprite_count_seen[slot][package_generation]=(uint8_t)(pack->count+1);
 #endif
@@ -6193,6 +6415,13 @@ static bool load_catalog_runtime_item_impl(
     error,
     error_size
   );
+#if PET_P4_WASM_AUDIO
+  if (ok && runtime->cext.speech_sha256[0] &&
+      !pet_cmedia_speech_verify_file(item->slot, item->package_generation, runtime->cext.speech_sha256)) {
+    set_error(error, error_size, "component WASM speech SHA-256 mismatch");
+    ok = false;
+  }
+#endif
   if (ok) {
     item->image_count = sprites->count;
     item->resource_state = pet_p4_builtin_is_bootstrap(item->widget_id, widget_checksum) ? 2 : 1;
@@ -8162,6 +8391,49 @@ static bool transfer_matches(const cJSON *payload) {
     && strcmp(json_string(payload, "transferId"), g_staging.transfer_id) == 0;
 }
 
+static void widget_install_stage_reset(void) {
+  if (g_staging.files.enabled) mbedtls_sha256_free(&g_staging.files.hash);
+  memset(&g_staging, 0, sizeof(g_staging));
+#if PET_P4_CAPABILITY_EXT
+  pet_cmedia_stage_reset();
+#endif
+}
+
+static bool widget_transfer_number(const cJSON *payload, const char *key, uint32_t max, uint32_t *out) {
+  const cJSON *value = cJSON_GetObjectItemCaseSensitive(payload, key);
+  if (!cJSON_IsNumber(value) || !isfinite(value->valuedouble)
+      || value->valuedouble < 0 || value->valuedouble > max) return false;
+  const uint32_t number = (uint32_t)value->valuedouble;
+  if ((double)number != value->valuedouble) return false;
+  *out = number;
+  return true;
+}
+
+static bool widget_transfer_digest_valid(const char *digest) {
+  return strlen(digest) == 64 && strspn(digest, "0123456789abcdef") == 64;
+}
+
+void pet_p4_miniapp_install_status(const cJSON *request, cJSON *response) {
+  const char *state = "missing";
+  uint32_t next_sequence = 0;
+  const char *digest = json_string(request, "packageSha256");
+  if (pet_p4_miniapp_storage_busy()) {
+    state = "busy";
+  } else if (widget_transfer_digest_valid(digest)) {
+    if (transfer_matches(request) && g_staging.files.enabled && !strcmp(digest, g_staging.files.digest)) {
+      state = "pending";
+      next_sequence = g_staging.files.sequence;
+    } else if (!g_catalog_recovery_blocked && g_widget_transfer_receipt.catalog_sequence == g_catalog_sequence
+        && !strcmp(json_string(request, "transferId"), g_widget_transfer_receipt.id)
+        && !strcmp(digest, g_widget_transfer_receipt.digest)
+        && catalog_find(g_catalog, g_catalog_count, g_widget_transfer_receipt.widget_id) >= 0) {
+      state = "committed";
+    }
+  }
+  cJSON_AddStringToObject(response, "state", state);
+  cJSON_AddNumberToObject(response, "nextSequence", next_sequence);
+}
+
 #if PET_P4_STORAGE_PRESERVE_UNCHANGED
 static bool g_install_unchanged;
 bool pet_p4_miniapp_install_unchanged(void){return g_install_unchanged;}
@@ -8196,11 +8468,8 @@ bool pet_p4_miniapp_install_begin(const cJSON *payload, char *error, size_t erro
     set_error(error, error_size, "audio is active; resource repair deferred without changing data");
     return false;
   }
-  memset(&g_staging, 0, sizeof(g_staging));
+  widget_install_stage_reset();
   g_image_used=0;g_image_next=0;g_image_id[0]=0;
-#if PET_P4_CAPABILITY_EXT
-  pet_cmedia_stage_reset();
-#endif
   g_staging.active = true;
   g_staging.repair_resources = repair_resources;
 #if PET_P4_STORAGE_PRESERVE_UNCHANGED
@@ -8208,6 +8477,46 @@ bool pet_p4_miniapp_install_begin(const cJSON *payload, char *error, size_t erro
 #endif
   copy_utf8(g_staging.transfer_id, sizeof(g_staging.transfer_id), transfer_id);
   copy_utf8(g_staging.widget_id, sizeof(g_staging.widget_id), widget_id);
+  return true;
+}
+
+bool pet_p4_miniapp_transfer_begin(const cJSON *payload, char *error, size_t error_size) {
+  const char *widget_id = json_string(payload, "widgetId");
+  const bool repair_resources = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(payload, "repairResources"));
+  const cJSON *protocol = cJSON_GetObjectItemCaseSensitive(payload, "transferProtocol");
+  if (!protocol) return pet_p4_miniapp_install_begin(payload, error, error_size);
+  if (pet_p4_miniapp_storage_busy() || g_catalog_recovery_blocked) {
+    set_error(error, error_size, "component storage unavailable; existing transfer preserved");
+    return false;
+  }
+  const char *digest = json_string(payload, "packageSha256");
+  uint32_t files = 0, total = 0;
+  if (!cJSON_IsString(protocol) || strcmp(protocol->valuestring, PET_P4_WIDGET_TRANSFER_PROTOCOL)
+      || !widget_transfer_digest_valid(digest)
+      || !widget_transfer_number(payload, "fileCount", WIDGET_TRANSFER_FILES_MAX, &files) || !files
+      || !widget_transfer_number(payload, "totalBytes", WIDGET_TRANSFER_BYTES_MAX, &total) || total < files) {
+    set_error(error, error_size, "invalid component transfer manifest; existing transfer preserved");
+    return false;
+  }
+  if (transfer_matches(payload)) {
+    if (g_staging.files.enabled && !strcmp(g_staging.widget_id, widget_id)
+        && !strcmp(g_staging.files.digest, digest) && g_staging.files.file_count == files
+        && g_staging.files.total_bytes == total && g_staging.repair_resources == repair_resources) return true;
+    set_error(error, error_size, "component transfer manifest changed; existing transfer preserved");
+    return false;
+  }
+  if (!pet_p4_miniapp_install_begin(payload, error, error_size)) return false;
+  widget_file_transfer_t *transfer = &g_staging.files;
+  mbedtls_sha256_init(&transfer->hash);
+  if (mbedtls_sha256_starts(&transfer->hash, 0) != 0) {
+    g_staging.active = false;
+    set_error(error, error_size, "component SHA-256 unavailable");
+    return false;
+  }
+  transfer->enabled = true;
+  transfer->file_count = files;
+  transfer->total_bytes = total;
+  copy_utf8(transfer->digest, sizeof(transfer->digest), digest);
   return true;
 }
 
@@ -8329,6 +8638,18 @@ bool pet_p4_miniapp_install_chunk(const cJSON *payload, char *error, size_t erro
       return false;
     }
     g_staging.buttons_next_index += 1U;
+  } else if (strcmp(path,"runtime/app.wasm")==0) {
+    if((uint32_t)index+1==g_staging.wasm_next_index)return true;
+    if((uint32_t)index!=g_staging.wasm_next_index){
+      set_error(error,error_size,"WASM chunk out of order");return false;
+    }
+    size_t before=g_staging.wasm_len;
+    if(!decode_chunk(data,(char*)g_staging.wasm_bytes,sizeof(g_staging.wasm_bytes),
+                      &g_staging.wasm_len,&decoded_len,false,error,error_size))return false;
+    if(!verify_chunk_integrity(payload,g_staging.wasm_bytes+before,decoded_len,error,error_size)){
+      g_staging.wasm_len=before;return false;
+    }
+    ++g_staging.wasm_next_index;
   } else if (strncmp(path,"runtime/images/",15)==0) {
     const char *name=path+15;size_t len=strlen(name);char id[16]={0};
     if(len<=4||len-4>=sizeof(id)||strcmp(name+len-4,".p4i")){set_error(error,error_size,"invalid image path");return false;}
@@ -8405,6 +8726,116 @@ bool pet_p4_miniapp_install_chunk(const cJSON *payload, char *error, size_t erro
   return true;
 }
 
+static bool install_component_sprite_bytes(const char *path, uint32_t file_size, uint32_t offset,
+    const uint8_t *bytes, size_t length, char *error, size_t error_size) {
+  const char *name = path + strlen("runtime/sprites/");
+  const size_t name_len = strlen(name);
+  char id[PET_P4_MINIAPP_SPRITE_ID_MAX] = {0};
+  if (name_len <= 4 || name_len - 4 >= sizeof(id) || strcmp(name + name_len - 4, ".p4s")
+      || file_size > sizeof(g_image_staging) || file_size > MINIAPP_SPRITE_FILE_MAX) {
+    set_error(error, error_size, "invalid component sprite path or size");
+    return false;
+  }
+  memcpy(id, name, name_len - 4);
+  if (!safe_id(id, sizeof(id))) {
+    set_error(error, error_size, "invalid component sprite id");
+    return false;
+  }
+  memcpy(g_image_staging + offset, bytes, length);
+  return offset + length < file_size
+    || append_sprite_file(&g_staging.sprites, id, g_image_staging, file_size, error, error_size);
+}
+
+bool pet_p4_miniapp_transfer_chunk(const cJSON *payload, char *error, size_t error_size) {
+  if (!g_staging.files.enabled) return pet_p4_miniapp_install_chunk(payload, error, error_size);
+  if (pet_p4_miniapp_storage_busy() || !transfer_matches(payload)) {
+    set_error(error, error_size, "component staging unavailable for this transfer");
+    return false;
+  }
+  widget_file_transfer_t *transfer = &g_staging.files;
+  const char *path = json_string(payload, "path");
+  const char *data = json_string(payload, "data");
+  uint32_t file_index, file_size, offset, sequence, index, size;
+  if (!path[0] || strlen(path) >= sizeof(transfer->path)
+      || !widget_transfer_number(payload, "fileIndex", WIDGET_TRANSFER_FILES_MAX - 1, &file_index)
+      || file_index != transfer->file_index || file_index >= transfer->file_count
+      || !widget_transfer_number(payload, "fileBytes", transfer->total_bytes, &file_size)
+      || !widget_transfer_number(payload, "offset", file_size, &offset) || offset != transfer->offset
+      || !widget_transfer_number(payload, "sequence", WIDGET_TRANSFER_BYTES_MAX, &sequence)
+      || sequence != transfer->sequence
+      || !widget_transfer_number(payload, "index", WIDGET_TRANSFER_BYTES_MAX, &index)
+      || index != offset / PET_P4_WIDGET_CHUNK_BYTES
+      || !widget_transfer_number(payload, "decodedSize", PET_P4_WIDGET_CHUNK_BYTES, &size) || !size
+      || size > file_size - offset || size > transfer->total_bytes - transfer->received
+      || (offset + size < file_size && size != PET_P4_WIDGET_CHUNK_BYTES)
+      || (!offset && (strcmp(path, transfer->path) <= 0 || file_size > transfer->total_bytes - transfer->received))
+      || (offset && (strcmp(path, transfer->path) || file_size != transfer->file_size))
+      || strlen(data) > ((PET_P4_WIDGET_CHUNK_BYTES + 2) / 3) * 4
+      || strlen(json_string(payload, "checksum")) != 16) {
+    set_error(error, error_size, "component chunk does not match the staged file or offset");
+    return false;
+  }
+  static EXT_RAM_BSS_ATTR uint8_t decoded[PET_P4_WIDGET_CHUNK_BYTES];
+  size_t length;
+  if (mbedtls_base64_decode(decoded, sizeof(decoded), &length, (const uint8_t *)data, strlen(data)) != 0
+      || !verify_chunk_integrity(payload, decoded, length, error, error_size)) {
+    set_error(error, error_size, "invalid component chunk bytes");
+    return false;
+  }
+  if (!offset && strncmp(path, "runtime/images/", 15) == 0) {
+    uint32_t image_size = length < 12 ? 0 : (uint32_t)decoded[8] | ((uint32_t)decoded[9] << 8)
+      | ((uint32_t)decoded[10] << 16) | ((uint32_t)decoded[11] << 24);
+    if (image_size != file_size) {
+      set_error(error, error_size, "component image size differs from the manifest");
+      return false;
+    }
+  }
+  mbedtls_sha256_context hash = transfer->hash;
+  const uint8_t size_le[] = {file_size, file_size >> 8, file_size >> 16, file_size >> 24};
+  if ((!offset && (mbedtls_sha256_update(&hash, (const uint8_t *)path, strlen(path) + 1) != 0
+          || mbedtls_sha256_update(&hash, size_le, sizeof(size_le)) != 0))
+      || mbedtls_sha256_update(&hash, decoded, length) != 0) {
+    set_error(error, error_size, "component SHA-256 update failed");
+    return false;
+  }
+  if (strncmp(path, "runtime/sprites/", 16) == 0) {
+    if (!install_component_sprite_bytes(path, file_size, offset, decoded, length, error, error_size)) return false;
+#if PET_P4_WASM_AUDIO
+  } else if (!strcmp(path, PET_CEXT_SPEECH_PATH)) {
+    if (!pet_cmedia_speech_stage(file_size, offset, decoded, length, error, error_size)) return false;
+#endif
+  } else if (!pet_p4_miniapp_install_chunk(payload, error, error_size)) {
+    return false;
+  }
+  if (!offset) {
+    copy_utf8(transfer->path, sizeof(transfer->path), path);
+    transfer->file_size = file_size;
+  }
+  transfer->hash = hash;
+  transfer->received += size;
+  transfer->sequence++;
+  transfer->offset += size;
+  if (transfer->offset == transfer->file_size) {
+    transfer->file_index++;
+    transfer->offset = 0;
+  }
+  return true;
+}
+
+static bool widget_transfer_complete(const cJSON *payload) {
+  const widget_file_transfer_t *transfer = &g_staging.files;
+  if (!transfer->enabled) return true;
+  if (strcmp(json_string(payload, "packageSha256"), transfer->digest)
+      || transfer->file_index != transfer->file_count || transfer->received != transfer->total_bytes
+      || transfer->offset != 0) return false;
+  uint8_t digest[32];
+  char actual[65];
+  mbedtls_sha256_context hash = transfer->hash;
+  if (mbedtls_sha256_finish(&hash, digest) != 0) return false;
+  for (size_t i = 0; i < sizeof(digest); ++i) snprintf(actual + 2 * i, 3, "%02x", digest[i]);
+  return strcmp(actual, transfer->digest) == 0;
+}
+
 /* A same-version hot update must represent every value the old declaration
  * can produce, not just the value sampled during prepare. Otherwise an input
  * arriving during flash I/O could become unrepresentable after durability.
@@ -8464,6 +8895,9 @@ static bool unchanged_storage_current(void){return storage_work_current()&&!stor
  * storage job pins catalog/staging identity; runtime inputs stay untouched. */
 static int preserve_unchanged_package(const miniapp_runtime_t *next){
   if(!next||!g_staging.preserve_unchanged||g_staging.repair_resources||g_builtin_sync_in_progress)return 0;
+#if PET_P4_WASM_AUDIO
+  if (next->cext.speech_sha256[0]) return 0;
+#endif
   int at=catalog_find(g_catalog,g_catalog_count,g_staging.widget_id);
   if(at<0)return 0;
   miniapp_catalog_item_t item=g_catalog[at];
@@ -8506,6 +8940,85 @@ static int preserve_unchanged_package(const miniapp_runtime_t *next){
   return eligible?1:-1;
 }
 #endif
+
+static bool order_widget_resources(const char *widget_json, pet_p4_miniapp_sprite_pack_t *pack) {
+  if (!pack->count) return true;
+  if (!pet_json_source_bounded_text(widget_json)) return false;
+  cJSON *root = cJSON_ParseWithOpts(widget_json, NULL, true);
+  if (!root) return false;
+  const cJSON *images = cJSON_GetObjectItemCaseSensitive(cJSON_GetObjectItemCaseSensitive(root, "surface"), "images");
+  const cJSON *sprites = cJSON_GetObjectItemCaseSensitive(cJSON_GetObjectItemCaseSensitive(root, "scene"), "sprites");
+  const cJSON *declarations = sprites ? sprites : images;
+  const int declared = cJSON_IsArray(declarations) ? cJSON_GetArraySize(declarations) : 0;
+  int extra = 0;
+#if PET_P4_KEYFRAME_BG
+  const cJSON *first = cJSON_GetArrayItem(declarations, 0);
+  int frames;
+  if (!sprites && !strcmp(json_string(first, "encoding"), "jpeg")
+      && json_int_range(cJSON_GetObjectItemCaseSensitive(first, "frames"), 2, PET_SURFACE_KEYFRAMES, &frames)) {
+    extra = frames - 1;
+  }
+#endif
+  bool ok = declared > 0 && declared <= PET_P4_MINIAPP_SPRITE_DECLARED_MAX
+    && declared + extra == pack->count;
+  pet_p4_miniapp_sprite_t ordered[PET_P4_MINIAPP_SPRITE_MAX];
+  unsigned used = 0;
+  for (int i = 0; ok && i < pack->count; ++i) {
+    const char *id = json_string(cJSON_GetArrayItem(declarations, i), "id");
+    char keyframe[PET_P4_MINIAPP_SPRITE_ID_MAX];
+    if (i >= declared) {
+      int bytes = snprintf(keyframe, sizeof(keyframe), "%s.%d",
+          json_string(cJSON_GetArrayItem(declarations, 0), "id"), i - declared + 2);
+      if (bytes < 0 || (size_t)bytes >= sizeof(keyframe)) {
+        ok = false;
+        break;
+      }
+      id = keyframe;
+    }
+    int at = sprite_pack_find(pack, id);
+    if (at < 0 || (used & (1U << at))) {
+      ok = false;
+      break;
+    }
+    used |= 1U << at;
+    ordered[i] = pack->items[at];
+  }
+  if (ok) memcpy(pack->items, ordered, pack->count * sizeof(ordered[0]));
+  cJSON_Delete(root);
+  return ok;
+}
+
+static bool widget_commit_audio_busy(void) {
+  if (storage_audio_busy()) return true;
+  pet_resource_usage_t usage;
+  pet_resources_device_usage(&usage);
+  return usage.realtime_reservations != 0;
+}
+
+bool pet_p4_miniapp_transfer_commit(const cJSON *payload, char *error, size_t error_size) {
+  if (g_staging.files.enabled && (!transfer_matches(payload) || !widget_transfer_complete(payload))) {
+    set_error(error, error_size, "component manifest is incomplete or SHA-256 differs; existing package preserved");
+    return false;
+  }
+  const bool report_receipt = g_staging.files.enabled;
+  if (report_receipt && pet_p4_miniapp_storage_busy()) {
+    set_error(error, error_size, widget_commit_audio_busy()
+      ? PET_P4_WIDGET_COMMIT_AUDIO_BUSY : PET_P4_WIDGET_COMMIT_STORAGE_DEFERRED);
+    return false;
+  }
+  if (report_receipt && !order_widget_resources(g_staging.widget_json, &g_staging.sprites)) {
+    set_error(error, error_size, "component image or sprite IDs do not match the declaration; existing package preserved");
+    return false;
+  }
+  if (!pet_p4_miniapp_install_commit(payload, error, error_size)) return false;
+  if (report_receipt) {
+    copy_utf8(g_widget_transfer_receipt.id, sizeof(g_widget_transfer_receipt.id), json_string(payload, "transferId"));
+    copy_utf8(g_widget_transfer_receipt.digest, sizeof(g_widget_transfer_receipt.digest), json_string(payload, "packageSha256"));
+    copy_utf8(g_widget_transfer_receipt.widget_id, sizeof(g_widget_transfer_receipt.widget_id), json_string(payload, "widgetId"));
+    g_widget_transfer_receipt.catalog_sequence = g_catalog_sequence;
+  }
+  return true;
+}
 
 bool pet_p4_miniapp_install_commit(const cJSON *payload, char *error, size_t error_size) {
 #if PET_P4_STORAGE_PRESERVE_UNCHANGED
@@ -8584,15 +9097,46 @@ bool pet_p4_miniapp_install_commit(const cJSON *payload, char *error, size_t err
     }
     g_staging.buttons_len = strlen(g_staging.buttons_json);
   }
+  if(g_staging.wasm_len>sizeof(g_staging.sprites.pixels)-g_staging.sprites.data_length){
+    free(next);
+    set_error(error,error_size,"component images and WASM exceed the storage budget");return false;
+  }
+  g_staging.sprites.wasm_size=g_staging.wasm_len;
+  memcpy(g_staging.sprites.pixels+g_staging.sprites.data_length,g_staging.wasm_bytes,g_staging.wasm_len);
   if (!parse_runtime(next, g_staging.widget_id, g_staging.widget_json,
                      g_staging.buttons_json, &g_staging.sprites, error, error_size)) {
     free(next);
-    memset(&g_staging, 0, sizeof(g_staging));
+    widget_install_stage_reset();
   g_image_used=0;g_image_next=0;g_image_id[0]=0;
+    return false;
+  }
+  if (g_staging.wasm_len) {
+    const bool radio = !strcmp(g_staging.widget_id, "city-radio");
+    for (int i = 0; i < next->button_count; ++i) {
+      if (!pet_p4_wasm_action_key(next->buttons[i].action, radio)) {
+        snprintf(error, error_size, "unsupported WASM input action: %s; existing package preserved",
+                 next->buttons[i].action);
+        free(next);
+        return false;
+      }
+    }
+  }
+  if (!g_builtin_sync_in_progress && g_staging.wasm_len &&
+      !pet_p4_wasm_validate_install(g_staging.widget_id, g_staging.wasm_bytes, g_staging.wasm_len,
+                                   !strcmp(g_staging.widget_id, "city-radio"),
+                                   error, error_size)) {
+    free(next);
     return false;
   }
 #if PET_P4_CAPABILITY_EXT
   if(!pet_cmedia_stage_matches(&next->cext,error,error_size)){free(next);return false;}
+#if PET_P4_WASM_AUDIO
+  if (next->cext.speech_sha256[0] && !g_staging.files.enabled) {
+    free(next);
+    set_error(error, error_size, "WASM speech needs p4-widget-files-v2");
+    return false;
+  }
+#endif
 #endif
   if(!hot_update_save_compatible(next)){
     free(next);
@@ -9335,7 +9879,8 @@ static bool remove_component(const char *widget_id, char *error, size_t error_si
     (void)pet_file_cleanup_prepare(&cleanup,"/spiffs",targets,first_count,cleanup_guard(&cleanup_sequence));
     package_cleanup_ok=storage_work_current()&&pet_file_cleanup_remove_at(&cleanup,0);
   }
-  if (!preserve_save&&!pet_app_store_forget_with_lease(widget_id,g_storage_resource_lease)){
+  if (!preserve_save && (!pet_app_store_forget_with_lease(widget_id,g_storage_resource_lease)
+      || !pet_p4_wasm_forget_save(widget_id) || !pet_component_vault_forget(widget_id))) {
     set_error(error,error_size,"component removed; private save clear intent could not be made durable; inspect before retry");
     return false;
   }

@@ -1,5 +1,7 @@
+#include "pet_p4_wasm_trial.h"
 #include "pet_p4_audio_patch.h"
 #include "pet_p4_audio.h"
+#include "pet_p4_media_codec.h"
 #include "pet_p4_audio_nes_rebuffer.h"
 #include "pet_p4_sound_catalog.h"
 #include "pet_p4_voice_ptt.h"
@@ -921,18 +923,226 @@ bool pet_p4_audio_prompt_play(const char *event) {
   return true;
 }
 
+#if PET_P4_WASM_AUDIO
+/* WASM speech cancellation must not wait for the codec. The small owner mux
+ * protects only the session/generation; the clip is protected by g_stream_lock. */
+static portMUX_TYPE g_wasm_speech_owner_mux = portMUX_INITIALIZER_UNLOCKED;
+static unsigned g_wasm_speech_session;
+static uint64_t g_wasm_speech_epoch;
+static atomic_bool g_wasm_speech_active;
+typedef struct {
+  uint8_t *encoded;
+  size_t bytes, offset;
+  unsigned volume, session;
+  uint64_t epoch;
+} wasm_clip_t;
+static wasm_clip_t g_wasm_speech, g_wasm_music;
+_Static_assert(PET_P4_AUDIO_FRAME_BYTES == 640, "WASM speech frame size");
+
+void pet_p4_audio_wasm_speech_session(unsigned session) {
+  portENTER_CRITICAL(&g_wasm_speech_owner_mux);
+  if (session != g_wasm_speech_session) {
+    g_wasm_speech_session = session;
+    ++g_wasm_speech_epoch;
+  }
+  portEXIT_CRITICAL(&g_wasm_speech_owner_mux);
+}
+
+void pet_p4_audio_wasm_speech_stop(unsigned session) {
+  portENTER_CRITICAL(&g_wasm_speech_owner_mux);
+  if (session && session == g_wasm_speech_session) ++g_wasm_speech_epoch;
+  portEXIT_CRITICAL(&g_wasm_speech_owner_mux);
+}
+
+static uint64_t wasm_speech_epoch(unsigned session) {
+  portENTER_CRITICAL(&g_wasm_speech_owner_mux);
+  uint64_t epoch = session && session == g_wasm_speech_session ? g_wasm_speech_epoch : 0;
+  portEXIT_CRITICAL(&g_wasm_speech_owner_mux);
+  return epoch;
+}
+
+static bool wasm_speech_blocked(void) {
+  return atomic_load(&g_capture_requested) || atomic_load(&g_capture_active)
+    || atomic_load(&g_conversation) || atomic_load(&g_stream_active) || atomic_load(&g_music);
+}
+
+static void wasm_speech_clear_locked(void) {
+  g_wasm_speech.bytes = g_wasm_music.bytes = 0;
+  atomic_store(&g_wasm_speech_active, false);
+}
+
+static void wasm_speech_preempt_locked(void) {
+  /* Also cancel submissions waiting for the stream mutex. A capture or stream
+   * that starts and stops before they take the mutex must not revive them. */
+  portENTER_CRITICAL(&g_wasm_speech_owner_mux);
+  ++g_wasm_speech_epoch;
+  portEXIT_CRITICAL(&g_wasm_speech_owner_mux);
+  wasm_speech_clear_locked();
+}
+
+void pet_p4_audio_wasm_channel_stop(unsigned session, bool music) {
+  if (!g_stream_lock || !wasm_speech_epoch(session)) return;
+  xSemaphoreTakeRecursive(g_stream_lock, portMAX_DELAY);
+  wasm_clip_t *clip = music ? &g_wasm_music : &g_wasm_speech;
+  if (clip->session == session) clip->bytes = 0;
+  atomic_store(&g_wasm_speech_active, g_wasm_speech.bytes || g_wasm_music.bytes);
+  xSemaphoreGiveRecursive(g_stream_lock);
+}
+
+bool pet_p4_audio_wasm_channel_play(unsigned session, const uint8_t *encoded,
+                                    size_t bytes, unsigned volume, bool music) {
+  wasm_clip_t *clip = music ? &g_wasm_music : &g_wasm_speech;
+  if (!encoded || !bytes || bytes > PET_P4_WASM_SPEECH_MAX_BYTES
+      || bytes % PET_P4_WASM_SPEECH_BLOCK_BYTES || !volume || volume > 100
+      || !pet_p4_audio_playback_ready() || !g_stream_lock || wasm_speech_blocked()) return false;
+  uint64_t epoch = wasm_speech_epoch(session);
+  if (!epoch) return false;
+  for (size_t at = 0; at < bytes; at += PET_P4_WASM_SPEECH_BLOCK_BYTES) {
+    const uint8_t *block = encoded + at;
+    if (block[2] > 88 || block[3] || block[4] != 64 || block[5] != 1
+        || (block[PET_P4_WASM_SPEECH_BLOCK_BYTES - 1] & 0xf0)) return false;
+  }
+
+  xSemaphoreTakeRecursive(g_stream_lock, portMAX_DELAY);
+  bool accepted = false;
+  if (epoch == wasm_speech_epoch(session) && !wasm_speech_blocked()) {
+    if (!clip->encoded)
+      clip->encoded = heap_caps_malloc(PET_P4_WASM_SPEECH_MAX_BYTES,
+                                               MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (clip->encoded) {
+      if (music && clip->bytes == bytes && clip->epoch == epoch &&
+          memcmp(clip->encoded, encoded, bytes) == 0) {
+        xSemaphoreGiveRecursive(g_stream_lock);
+        return true;
+      }
+      memcpy(clip->encoded, encoded, bytes);
+      if (epoch == wasm_speech_epoch(session)) {
+        clip->bytes = bytes;
+        clip->offset = 0;
+        clip->volume = volume;
+        clip->session = session;
+        clip->epoch = epoch;
+        atomic_store(&g_wasm_speech_active, true);
+        /* Retire a status cue already in progress before speech owns the codec. */
+        atomic_fetch_add(&g_playback_generation, 1);
+        accepted = true;
+      } else {
+        wasm_speech_clear_locked();
+      }
+    }
+  }
+  xSemaphoreGiveRecursive(g_stream_lock);
+  return accepted;
+}
+
+static bool wasm_clip_decode(wasm_clip_t *clip, int16_t *pcm, bool loop) {
+  size_t written;
+  if (!pet_p4_media_decode(clip->encoded + clip->offset, PET_P4_WASM_SPEECH_BLOCK_BYTES,
+                           (uint8_t *)pcm, PET_P4_AUDIO_FRAME_BYTES, &written)
+      || written != PET_P4_AUDIO_FRAME_BYTES) {
+    clip->bytes = 0;
+    return false;
+  }
+  if (clip->volume < 100) {
+    for (size_t i = 0; i < written / 2; ++i)
+      pcm[i] = (int16_t)(pcm[i] * (int)clip->volume / 100);
+  }
+  clip->offset += PET_P4_WASM_SPEECH_BLOCK_BYTES;
+  if (clip->offset == clip->bytes) {
+    if (loop) clip->offset = 0;
+    else clip->bytes = 0;
+  }
+  return true;
+}
+
+static bool wasm_speech_drain_locked(uint8_t *pcm, bool blocked) {
+  if (blocked) { wasm_speech_clear_locked(); return false; }
+  wasm_clip_t *music = &g_wasm_music, *effect = &g_wasm_speech;
+  if (music->epoch != wasm_speech_epoch(music->session)) music->bytes = 0;
+  if (effect->epoch != wasm_speech_epoch(effect->session)) effect->bytes = 0;
+  if (!music->bytes && !effect->bytes) { wasm_speech_clear_locked(); return false; }
+  unsigned session = music->bytes ? music->session : effect->session;
+  uint64_t epoch = wasm_speech_epoch(session);
+  PET_AUDIO_REALTIME_SCOPE(speech_work);
+  if (pet_resources_device_realtime_begin(&speech_work) != PET_RESOURCE_OK) {
+    wasm_speech_clear_locked();
+    return false;
+  }
+  int16_t *output = (int16_t *)pcm;
+  bool have_music = music->bytes && wasm_clip_decode(music, output, true);
+  bool have_effect = false;
+  if (effect->bytes) {
+    int16_t short_pcm[PET_P4_AUDIO_FRAME_BYTES / 2];
+    have_effect = wasm_clip_decode(effect, have_music ? short_pcm : output, false);
+    if (have_music && have_effect) {
+      for (size_t i = 0; i < PET_P4_AUDIO_FRAME_BYTES / 2; ++i) {
+        int mixed = (int)output[i] + short_pcm[i];
+        output[i] = (int16_t)(mixed < -32768 ? -32768 : mixed > 32767 ? 32767 : mixed);
+      }
+    }
+  }
+  if (!epoch || epoch != wasm_speech_epoch(session) || (!have_music && !have_effect)) {
+    wasm_speech_clear_locked();
+    return false;
+  }
+  if (esp_codec_dev_write(g_speaker, pcm, PET_P4_AUDIO_FRAME_BYTES) != ESP_OK)
+    wasm_speech_clear_locked();
+  atomic_store(&g_wasm_speech_active, music->bytes || effect->bytes);
+  return true;
+}
+#endif
+
+/* One bounded local tone, consumed by the existing playback task at 16 kHz.
+ * Capture, conversation and media streaming retain their existing priority. */
+static atomic_uint g_wasm_tone;
+static uint32_t g_wasm_phase, g_wasm_remaining, g_wasm_length, g_wasm_step, g_wasm_volume;
+void pet_p4_wasm_trial_tone(int hz,int ms,int volume) {
+  if(hz<0||hz>8000||ms<0||ms>2000||volume<0||volume>100)return;
+  atomic_store(&g_wasm_tone,1u|((unsigned)hz<<1)|((unsigned)ms<<14)|((unsigned)volume<<25));
+}
+static void wasm_tone_render(int16_t *pcm) {
+  for(unsigned i=0;i<320&&g_wasm_remaining;i++,g_wasm_remaining--){
+    unsigned p=(g_wasm_phase>>8)&0xffffu;
+    int wave=p<32768?(int)p-16384:49151-(int)p;
+    unsigned age=g_wasm_length-g_wasm_remaining;
+    unsigned envelope=age<64?age:64;
+    if(g_wasm_remaining<envelope)envelope=g_wasm_remaining;
+    int sample=pcm[i]+wave*(int)(envelope*g_wasm_volume)/(64*200);
+    pcm[i]=(int16_t)(sample<-32768?-32768:sample>32767?32767:sample);
+    g_wasm_phase+=g_wasm_step;
+  }
+}
+
 static bool sfx_drain_step(uint8_t *pcm) {
   if(!g_stream_lock)return false;
   xSemaphoreTakeRecursive(g_stream_lock,portMAX_DELAY);
   bool blocked=atomic_load(&g_capture_requested)||atomic_load(&g_capture_active)
     ||atomic_load(&g_conversation)||atomic_load(&g_stream_active)||atomic_load(&g_music);
+#if PET_P4_WASM_AUDIO
+  if (wasm_speech_drain_locked(pcm, blocked)) {
+    atomic_store(&g_wasm_tone, 0);
+    atomic_store(&g_sfx_pending, 0);
+    g_wasm_remaining = 0;
+    pet_sfx_reset(&g_sfx_core);
+    xSemaphoreGiveRecursive(g_stream_lock);
+    return true;
+  }
+#endif
+  unsigned tone=atomic_exchange(&g_wasm_tone,0);
+  if(tone){
+    g_wasm_remaining=g_wasm_length=((tone>>14)&2047u)*16;
+    g_wasm_step=(((tone>>1)&8191u)*16777216ULL)/16000;
+    g_wasm_volume=tone>>25;
+    g_wasm_phase=0;
+  }
+  if(blocked)g_wasm_remaining=0;
   bool touch_requested=atomic_exchange(&g_touch_cue_pending,false);
   if(blocked||atomic_load(&g_sfx_enabled)||CEXT_ENABLED()||atomic_load(&g_instrument_enabled)
       ||atomic_load(&g_playback_active)||status_cue_deferred()) {
     touch_requested=false;
     if(g_touch_cue_playing){pet_sfx_reset(&g_sfx_core);g_touch_cue_playing=false;}
   }
-  bool enabled=atomic_load(&g_sfx_enabled)||CEXT_ENABLED()||prompt_pending()||touch_requested||g_touch_cue_playing;
+  bool enabled=atomic_load(&g_sfx_enabled)||CEXT_ENABLED()||prompt_pending()||touch_requested||g_touch_cue_playing||g_wasm_remaining;
   bool prompt_sfx_requested=atomic_load(&g_prompt_sfx_pending)!=0;
   unsigned pending=atomic_exchange(&g_sfx_pending,0);
   unsigned prompt_sfx_bits=atomic_exchange(&g_prompt_sfx_pending,0);
@@ -940,7 +1150,7 @@ static bool sfx_drain_step(uint8_t *pcm) {
   for(unsigned p=0;p<PET_SFX_PRESETS;p++)if(pending&(1u<<p)&&atomic_load(&g_sfx_enabled))pet_sfx_trigger(&g_sfx_core,p);
   for(unsigned p=0;p<PET_SFX_PRESETS;p++)if(prompt_sfx_bits&(1u<<p))pet_sfx_trigger(&g_sfx_core,p);
   if(touch_requested && pet_sfx_trigger(&g_sfx_core,0))g_touch_cue_playing=true; /* 60 ms tap */
-  if(!pet_sfx_active(&g_sfx_core)&&!CEXT_PENDING()&&!prompt_pending()){xSemaphoreGiveRecursive(g_stream_lock);return false;}
+  if(!pet_sfx_active(&g_sfx_core)&&!CEXT_PENDING()&&!prompt_pending()&&!g_wasm_remaining){xSemaphoreGiveRecursive(g_stream_lock);return false;}
   PET_AUDIO_REALTIME_SCOPE(sfx_work);
   if (pet_resources_device_realtime_begin(&sfx_work) != PET_RESOURCE_OK) {
     if(g_touch_cue_playing){pet_sfx_reset(&g_sfx_core);g_touch_cue_playing=false;}
@@ -955,7 +1165,11 @@ static bool sfx_drain_step(uint8_t *pcm) {
   if(g_touch_cue_playing && !pet_sfx_active(&g_sfx_core))g_touch_cue_playing=false;
   (void)cext_mix_step((int16_t*)pcm,false);
   (void)prompt_mix_step((int16_t*)pcm,320);
-  if(esp_codec_dev_write(g_speaker,pcm,640)!=ESP_OK)pet_sfx_reset(&g_sfx_core);
+  wasm_tone_render((int16_t*)pcm);
+  if(esp_codec_dev_write(g_speaker,pcm,640)!=ESP_OK){
+    g_wasm_remaining=0;
+    pet_sfx_reset(&g_sfx_core);
+  }
   xSemaphoreGiveRecursive(g_stream_lock);
   return true;
 }
@@ -1347,6 +1561,9 @@ bool pet_p4_audio_playback_ready(void) {
 }
 
 bool pet_p4_audio_playback_active(void) {
+#if PET_P4_WASM_AUDIO
+  if (atomic_load(&g_wasm_speech_active)) return true;
+#endif
   return atomic_load_explicit(&g_playback_active, memory_order_acquire);
 }
 
@@ -1501,6 +1718,9 @@ void pet_p4_audio_process(
 
 esp_err_t pet_p4_audio_play_event_cue(const char *family) {
   if (!family || !pet_p4_system_cue_family(family)) return ESP_ERR_INVALID_ARG;
+#if PET_P4_WASM_AUDIO
+  if (atomic_load(&g_wasm_speech_active)) return ESP_ERR_INVALID_STATE;
+#endif
   if (!pet_p4_audio_playback_ready() || !g_playback_queue || status_cue_deferred()) return ESP_ERR_INVALID_STATE;
   pet_p4_audio_playback_request_t request;
   memset(&request, 0, sizeof(request));
@@ -1537,6 +1757,9 @@ esp_err_t pet_p4_audio_capture_start_owned(bool session_queue_empty,const char *
     if(g_stream_lock)xSemaphoreGiveRecursive(g_stream_lock);
     return ESP_ERR_INVALID_STATE;
   }
+#if PET_P4_WASM_AUDIO
+  if (g_stream_lock) wasm_speech_preempt_locked();
+#endif
   if(g_stream_lock)xSemaphoreGiveRecursive(g_stream_lock);
   xTaskNotifyGive(g_audio_task);
   return ESP_OK;
@@ -1647,6 +1870,9 @@ esp_err_t pet_p4_audio_stream_begin(const char *session_id) {
   if (!stream_ring_ensure()) return ESP_ERR_NO_MEM;
   stream_publish_nes_owned(false);
   xSemaphoreTakeRecursive(g_stream_lock, portMAX_DELAY);
+#if PET_P4_WASM_AUDIO
+  wasm_speech_preempt_locked();
+#endif
   atomic_store_explicit(&g_stream_playing, false, memory_order_release);
   atomic_store_explicit(&g_stream_head, 0, memory_order_release);
   atomic_store_explicit(&g_stream_tail, 0, memory_order_release);
@@ -1770,6 +1996,9 @@ esp_err_t pet_p4_audio_music_begin(const char *session_id) {
   if (atomic_load(&g_capture_requested) || atomic_load(&g_capture_active) || atomic_load(&g_conversation)) {
     xSemaphoreGiveRecursive(g_stream_lock);return ESP_ERR_INVALID_STATE;
   }
+#if PET_P4_WASM_AUDIO
+  wasm_speech_preempt_locked();
+#endif
   pet_p4_audio_stream_flush();
   atomic_fetch_add(&g_playback_generation,1);
   xQueueReset(g_playback_queue);

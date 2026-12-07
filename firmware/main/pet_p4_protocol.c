@@ -17,6 +17,8 @@
  */
 
 #include "pet_p4_protocol.h"
+#include "pet_p4_component_ext.h"
+#include "pet_p4_wasm_trial.h"
 #include "pet_p4_wifi_bsp.h"
 #include "pet_p4_usb_native.h"
 #include "pet_p4_variable_owners.h"
@@ -2756,7 +2758,17 @@ static void send_widget_ack(
 #if PET_P4_STORAGE_PRESERVE_UNCHANGED
   if(ok&&phase&&!strcmp(phase,"commit"))cJSON_AddBoolToObject(payload,"unchanged",pet_p4_miniapp_install_unchanged());
 #endif
-  if (message && message[0]) cJSON_AddStringToObject(payload, "msg", message);
+  if (phase && !strcmp(phase, "status")) pet_p4_miniapp_install_status(request, payload);
+  if (message && message[0]) {
+    cJSON_AddStringToObject(payload, "msg", message);
+    if (!ok && phase && !strcmp(phase, "commit")) {
+      const char *code = NULL;
+      if (!strcmp(message, PET_P4_WIDGET_COMMIT_STORAGE_DEFERRED)) code = "commit_storage_deferred";
+      else if (!strcmp(message, PET_P4_WIDGET_COMMIT_AUDIO_BUSY)) code = "commit_audio_busy";
+      else if (!strcmp(message, PET_P4_WIDGET_COMMIT_STORAGE_INTERRUPTED)) code = "commit_storage_interrupted";
+      if (code) cJSON_AddStringToObject(payload, "errorCode", code);
+    }
+  }
   send_topic_payload(send_line, ctx, "widget-install-ack", payload);
 }
 
@@ -3196,6 +3208,32 @@ void pet_p4_send_hello_for_board(const char *board_id, pet_p4_send_line_fn send_
   cJSON_AddBoolToObject(capabilities, "widgetDelete", true);
   cJSON_AddBoolToObject(capabilities, "widgetDeletePreserveSave", true);
   cJSON_AddBoolToObject(capabilities, "widgetInventory", true);
+  cJSON_AddStringToObject(capabilities, "widgetTransfer", PET_P4_WIDGET_TRANSFER_PROTOCOL);
+  cJSON_AddNumberToObject(capabilities, "widgetTransferChunkBytes", PET_P4_WIDGET_CHUNK_BYTES);
+  cJSON_AddNumberToObject(capabilities, "widgetTransferMaxFiles", WIDGET_TRANSFER_FILES_MAX);
+  cJSON_AddNumberToObject(capabilities, "widgetTransferMaxBytes", WIDGET_TRANSFER_BYTES_MAX);
+  cJSON_AddStringToObject(capabilities, "widgetResourceOrder", "p4-widget-resource-id-v1");
+  cJSON_AddStringToObject(capabilities, "widgetWasm", "hachi-wasm-v1");
+  cJSON_AddNumberToObject(capabilities, "widgetWasmMaxBytes",
+      HACHI_MAX_MODULE < PET_P4_MINIAPP_SPRITE_PIXEL_BYTES_MAX
+      ? HACHI_MAX_MODULE : PET_P4_MINIAPP_SPRITE_PIXEL_BYTES_MAX);
+  cJSON_AddNumberToObject(capabilities, "widgetWasmMemoryPages", HACHI_MAX_MEMORY_PAGES);
+  cJSON_AddStringToObject(capabilities, "widgetWasmCanvas", "640x480-v1");
+  cJSON_AddStringToObject(capabilities, "widgetWasmFrameContinuation", HACHI_FRAME_CONTINUATION_PROFILE);
+#if HACHI_STACK_ENABLED
+  cJSON_AddStringToObject(capabilities, "widgetWasmSpriteStack", HACHI_STACK_PROFILE);
+  cJSON_AddStringToObject(capabilities, "widgetWasmStackTerrain", HACHI_TERRAIN_PROFILE);
+  cJSON_AddStringToObject(capabilities, "widgetWasmStackWorld", HACHI_WORLD_PROFILE);
+  cJSON_AddStringToObject(capabilities, "widgetWasmRaster", "640x480-v1");
+  cJSON_AddStringToObject(capabilities, "widgetWasmScene", HACHI_SCENE_PROFILE);
+#endif
+  cJSON_AddStringToObject(capabilities, "widgetWasmHost", HACHI_HOST_PROFILE);
+  cJSON_AddStringToObject(capabilities, "widgetAgentUsage", "agent-usage-v1");
+#if PET_P4_WASM_AUDIO
+  cJSON_AddStringToObject(capabilities, "widgetWasmAudio", HACHI_AUDIO_PROFILE);
+  cJSON_AddNumberToObject(capabilities, "widgetWasmAudioMaxBytes", PET_CEXT_SPEECH_MAX_BYTES);
+#endif
+  cJSON_AddStringToObject(capabilities, "widgetCredentialStore", HACHI_CREDENTIALS_PROFILE);
   cJSON_AddBoolToObject(capabilities, "componentCatalogGeneration", true);
   cJSON_AddStringToObject(capabilities, "widgetRuntime", "p4-bounded-runtime-v4");
   cJSON_AddStringToObject(capabilities, "widgetResourceIntegrity", "p4-resource-integrity-v1");
@@ -4170,16 +4208,19 @@ static bool handle_widget_topic(
   PET_WIDGET_TRACE_OPERATION(trace_operation, trace_kind);
   if (strcmp(topic, "widget/begin") == 0) {
     phase = "begin";
-    ok = pet_p4_miniapp_install_begin(payload, error, sizeof(error));
+    ok = pet_p4_miniapp_transfer_begin(payload, error, sizeof(error));
     send_widget_ack(send_line, ctx, transfer_id, phase, payload, ok, error);
+  } else if (strcmp(topic, "widget/status") == 0) {
+    ok = true;
+    send_widget_ack(send_line, ctx, transfer_id, "status", payload, ok, NULL);
   } else if (strcmp(topic, "widget/chunk") == 0) {
     phase = "chunk";
-    ok = pet_p4_miniapp_install_chunk(payload, error, sizeof(error));
+    ok = pet_p4_miniapp_transfer_chunk(payload, error, sizeof(error));
     send_widget_ack(send_line, ctx, transfer_id, phase, payload, ok, error);
   } else if (strcmp(topic, "widget/commit") == 0) {
     phase = "commit";
     const bool repair_resources = pet_p4_miniapp_resource_repair_active();
-    ok = pet_p4_miniapp_install_commit(payload, error, sizeof(error));
+    ok = pet_p4_miniapp_transfer_commit(payload, error, sizeof(error));
     bool unchanged=false;
 #if PET_P4_STORAGE_PRESERVE_UNCHANGED
     unchanged=ok&&pet_p4_miniapp_install_unchanged();
@@ -4903,6 +4944,12 @@ bool pet_p4_handle_line_with_reply(
       0
     );
     if(clock)pet_p4_miniapp_clock_sync(clock,heartbeat_now_ms);
+    const cJSON *uv = cJSON_GetObjectItemCaseSensitive(payload, "wasmUv");
+    if (uv) {
+      pet_p4_wasm_uv_update(uv);
+      if (send_line && pet_p4_wasm_uv_requested(heartbeat_now_ms))
+        send_line("{\"topic\":\"wasm/uv_request\",\"payload\":{}}", ctx);
+    }
     if (host_ts_ms >= PET_P4_WALL_CLOCK_EPOCH_MIN_MS) {
       g_host_wall_clock_ms = host_ts_ms;
       g_host_wall_clock_at_ms = heartbeat_now_ms;

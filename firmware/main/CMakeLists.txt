@@ -45,6 +45,8 @@ idf_component_register(
     "pet_p4_bubble_pixels.c"
     "pet_p4_game.c"
     "pet_p4_nes.c"
+    "pet_p4_wasm_trial.c"
+    "pet_component_vault.c"
     "pet_p4_side_scene.c"
     "pet_p4_side_scene_json.c"
     "pet_p4_input.c"
@@ -154,6 +156,7 @@ idf_component_register(
     vfs
     tinyusb
     infones
+    hachi_wamr
 )
 
 # Shared, OTA-updatable status cues live in the application, not appearance slots.

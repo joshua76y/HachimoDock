@@ -1,3 +1,4 @@
+#include "pet_p4_wasm_trial.h"
 /*
  * [Input] Pet lifecycle/session state, decoded assets, bounded mini-app views,
  *         semantic shapes, and persisted RGB565-alpha sprite frames.
@@ -6948,6 +6949,60 @@ static void render_instrument_page(unsigned long long now_ms, const char *title)
   instrument_layer(wooden_mallet,340,85+(int)m.mallet_y,214);
   draw_text_center("按主操作敲一下 · 全局键退出",320,449,595,muted,1);
 }
+static const uint8_t *component_glyph_bitmap(uint32_t cp, uint32_t next, int px,
+    lv_font_glyph_dsc_t *glyph, int *em, int *baseline) {
+  (void)px;
+  pet_shared_glyph_t shared;
+  if (pet_shared_font_lookup(cp, &shared)) {
+    *glyph = (lv_font_glyph_dsc_t){.box_w = shared.width, .box_h = shared.height,
+        .ofs_x = shared.left, .ofs_y = shared.bottom, .format = LV_FONT_GLYPH_FORMAT_A2};
+    *em = 32;
+    *baseline = 30;
+    return shared.bits;
+  }
+  if (!pet_glyph_lookup(glyph, cp, next) && !pet_glyph_lookup(glyph, '?', 0)) return NULL;
+  glyph->req_raw_bitmap = 1;
+  const uint8_t *bitmap = glyph->resolved_font->get_glyph_bitmap(glyph, NULL);
+  if (!bitmap) {
+    lv_font_glyph_release_draw_data(glyph);
+    return NULL;
+  }
+  *em = 16;
+  *baseline = (int)(pet_p4_font_cn_16.line_height - pet_p4_font_cn_16.base_line);
+  return bitmap;
+}
+
+#include "pet_p4_wasm_text.h"
+
+static void render_component_loading(void) {
+  fill_rect(0, 0, PET_P4_UI_WIDTH, PET_P4_UI_HEIGHT, rgb565(21, 19, 34));
+  const hachi_text_t loading = {
+    .x = 230, .y = 222, .px = 23, .color = rgb565(248, 244, 255),
+    .utf8 = "正在准备画面",
+  };
+  draw_wasm_text(&loading);
+}
+
+static void render_component_unavailable(const char *title, const char *message) {
+  fill_rect(0, 0, PET_P4_UI_WIDTH, PET_P4_UI_HEIGHT, rgb565(16, 18, 26));
+  draw_text_center(title, 320, 188, 560, rgb565(236, 239, 250), 2);
+  draw_text_center(message, 320, 254, 560, rgb565(176, 186, 207), 1);
+}
+
+static __attribute__((noinline)) bool render_wasm_trial(
+    const pet_p4_miniapp_view_t *app, unsigned revision) {
+  pet_wasm_draw_state_t result =
+      pet_p4_wasm_trial_draw(app->widget_id, revision, g_framebuffer, draw_wasm_text);
+  if (result == PET_WASM_DRAW_NONE) return false;
+  if (result == PET_WASM_DRAW_PENDING) render_component_loading();
+  else if (result == PET_WASM_DRAW_FAILED) {
+    render_component_unavailable(app->title, "组件运行失败，请退出后重试");
+  } else if (!strcmp(app->widget_id, "wasm-bounce")) {
+    draw_text_line(app->title, 36, 31, 435, rgb565(232,245,246), 1, true);
+  }
+  return true;
+}
+
 static void render_miniapp_page(
   const pet_p4_runtime_state_t *state,
   unsigned long long now_ms
@@ -6961,6 +7016,7 @@ static void render_miniapp_page(
 #endif
   const pet_p4_miniapp_view_t *app = available ? &g_miniapp_render_snapshot.view : NULL;
   if(!app||!app->active||!app->instrument)instrument_release();
+  if(app && app->active && render_wasm_trial(app, g_miniapp_render_snapshot.wasm_revision)) return;
   if(app && app->active && app->slicing) {render_fruit_page();return;}
   if(app && app->active && app->instrument) {render_instrument_page(now_ms,app->title);return;}
   if(app && app->active && app->media) {render_media_page(now_ms);return;}

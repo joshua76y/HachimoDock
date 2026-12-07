@@ -32,6 +32,7 @@
 #include "pet_p4_ota.h"
 #include "pet_p4_touch.h"
 #include "pet_p4_renderer.h"
+#include "pet_p4_wasm_trial.h"
 #include "pet_p4_worker_locked.h"
 #include "pet_p4_storage_policy.h"
 #include "pet_p4_spiffs_hint.h"
@@ -332,6 +333,7 @@ static char *prepare_status(
     "lastResetWasFault",
     reset_reason_is_fault((esp_reset_reason_t) g_boot_record.last_reset_reason)
   );
+  pet_p4_wasm_trial_diagnostics(payload);
 
   cJSON_AddNumberToObject(memory, "freeHeapBytes", esp_get_free_heap_size());
   cJSON_AddNumberToObject(memory, "minimumFreeHeapBytes", esp_get_minimum_free_heap_size());

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #include "esp_err.h"
@@ -27,6 +28,22 @@ bool pet_p4_audio_prompt_sfx_trigger(unsigned preset);
 
 /* 播放事件提示音：有 /spiffs/sounds/<event>.wav 就用它，返回 false 表示没有。 */
 bool pet_p4_audio_prompt_play(const char *event);
+/* A WASM speech clip contains up to 8 seconds of independent 20 ms IMA blocks
+ * (320 samples, mono at 16 kHz). Playback copies the caller's bytes before it
+ * returns. A new clip replaces the old one, and realtime audio takes priority.
+ * Changing the current session or stopping that exact session cancels speech
+ * at the next codec block boundary. Session zero has no playback authority. */
+#define PET_P4_WASM_SPEECH_BLOCK_BYTES 166U
+#define PET_P4_WASM_SPEECH_MAX_BYTES (400U * PET_P4_WASM_SPEECH_BLOCK_BYTES)
+void pet_p4_audio_wasm_speech_session(unsigned session);
+void pet_p4_audio_wasm_speech_stop(unsigned session);
+void pet_p4_audio_wasm_channel_stop(unsigned session, bool music);
+bool pet_p4_audio_wasm_channel_play(unsigned session, const uint8_t *encoded,
+                                    size_t bytes, unsigned volume, bool music);
+static inline bool pet_p4_audio_wasm_speech_play(unsigned session, const uint8_t *encoded,
+                                                 size_t bytes, unsigned volume) {
+  return pet_p4_audio_wasm_channel_play(session, encoded, bytes, volume, false);
+}
 /* Track C p4-sequence-v1 / p4-samples-v1: mixed inside the sfx drain step with the same
  * blockers (capture, conversation, stream, music); never queued while blocked. */
 void pet_p4_audio_cext_set(bool active,const pet_seq_program_t *program,bool sequence_playing,unsigned sequence_volume,unsigned sample_volume);

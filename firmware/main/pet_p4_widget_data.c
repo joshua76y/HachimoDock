@@ -3,6 +3,7 @@
 #if PET_P4_DATA_ROWS
 #include "pet_p4_data_rows.h"
 #endif
+#include <errno.h>
 #include <stdlib.h>
 #include <string.h>
 #include "freertos/FreeRTOS.h"
@@ -20,7 +21,9 @@ typedef struct {
   uint8_t count;
   pet_p4_data_row_t rows[PET_P4_DATA_MAX_ROWS];
 } data_snapshot_t;
-static EXT_RAM_BSS_ATTR data_snapshot_t g_sources[PET_P4_DATA_MAX_SOURCES];
+/* Telemetry must not displace component-owned data sources. */
+enum { USAGE_SLOT = PET_P4_DATA_MAX_SOURCES, TOTAL_SLOTS };
+static EXT_RAM_BSS_ATTR data_snapshot_t g_sources[TOTAL_SLOTS];
 static portMUX_TYPE g_lock = portMUX_INITIALIZER_UNLOCKED;
 static bool snapshot_stale(const data_snapshot_t *s,uint64_t now_ms){
   return now_ms<s->received_ms||now_ms-s->received_ms>s->ttl_ms;
@@ -43,7 +46,7 @@ void pet_p4_widget_data_set_filter(const char *source,const pet_data_rows_config
 bool pet_p4_widget_data_select(const char *source,int32_t select,uint64_t now_ms,pet_p4_data_row_t *out){
   bool ok=false;if(!source||!source[0]||!out)return false;
   portENTER_CRITICAL(&g_lock);
-  for(int i=0;i<PET_P4_DATA_MAX_SOURCES;i++)if(g_sources[i].used&&!strcmp(g_sources[i].source,source)){
+  for(int i=0;i<TOTAL_SLOTS;i++)if(g_sources[i].used&&!strcmp(g_sources[i].source,source)){
     if(g_sources[i].clear_on_expire&&snapshot_stale(&g_sources[i],now_ms))break;
     uint8_t visible[PET_P4_DATA_MAX_ROWS];unsigned n=visible_rows(&g_sources[i],visible);int at=pet_data_rows_select(n,select);
     if(at>=0){*out=g_sources[i].rows[visible[at]];ok=true;}
@@ -68,6 +71,24 @@ static bool safe_source(const char *s) {
   if (!s[0]) return false;
   for (; *s; s++) if (!((*s >= 'a' && *s <= 'z') || (*s >= '0' && *s <= '9') || *s == '.' || *s == '_' || *s == '-')) return false;
   return true;
+}
+static struct { uint64_t today, recent, seen; uint32_t ttl; } usage;
+
+static bool token_count(const pet_p4_data_row_t *row, const char *key, uint64_t *out) {
+  if (strcmp(row->id, key) || !row->value[0]) return false;
+  for (const char *p = row->value; *p; ++p) if (*p < '0' || *p > '9') return false;
+  errno = 0;
+  *out = strtoull(row->value, NULL, 10);
+  return errno == 0;
+}
+
+bool pet_p4_widget_agent_usage(uint64_t now, uint64_t *today, uint64_t *recent) {
+  portENTER_CRITICAL(&g_lock);
+  bool fresh = usage.ttl && now >= usage.seen && now - usage.seen <= usage.ttl;
+  *today = fresh ? usage.today : 0;
+  *recent = fresh ? usage.recent : 0;
+  portEXIT_CRITICAL(&g_lock);
+  return fresh;
 }
 bool pet_p4_widget_data_apply(const cJSON *payload, uint64_t now_ms) {
   int schema, ttl;
@@ -108,13 +129,27 @@ bool pet_p4_widget_data_apply(const cJSON *payload, uint64_t now_ms) {
     for (int j = 0; j < i; j++) if (!strcmp(next->rows[j].id, r->id)) goto done;
     r->tone = tone;
   }
+  bool token_source = strcmp(next->source, "agent.usage") == 0;
+  uint64_t today = 0, recent = 0;
+  if (token_source && !strcmp(next->status, "ok") &&
+      (next->count != 2 || !token_count(&next->rows[0], "today", &today) ||
+       !token_count(&next->rows[1], "last60s", &recent))) goto done;
   next->used = true; next->ttl_ms = ttl; next->received_ms = now_ms;
   next->clear_on_expire = cJSON_IsTrue(clear_on_expire);
   portENTER_CRITICAL(&g_lock);
-  int slot = -1;
+  int slot = token_source ? USAGE_SLOT : -1;
   for (int i = 0; i < PET_P4_DATA_MAX_SOURCES; i++) if (g_sources[i].used && !strcmp(g_sources[i].source, next->source)) { slot = i; break; }
   if (slot < 0) for (int i = 0; i < PET_P4_DATA_MAX_SOURCES; i++) if (!g_sources[i].used) { slot = i; break; }
-  if (slot >= 0) { g_sources[slot] = *next; ok = true; }
+  if (slot >= 0) {
+    g_sources[slot] = *next;
+    if (token_source) {
+      usage.today = today;
+      usage.recent = recent;
+      usage.seen = now_ms;
+      usage.ttl = strcmp(next->status, "ok") == 0 ? next->ttl_ms : 0;
+    }
+    ok = true;
+  }
   portEXIT_CRITICAL(&g_lock);
 done:
   free(next); return ok;
@@ -132,7 +167,7 @@ pet_p4_data_paging_t pet_p4_widget_data_paging(const char *source,int32_t page){
   pet_p4_data_paging_t out={.pages=1};
   if(!source||!source[0])return out;
   portENTER_CRITICAL(&g_lock);
-  for(int i=0;i<PET_P4_DATA_MAX_SOURCES;i++)if(g_sources[i].used&&!strcmp(g_sources[i].source,source)){
+  for(int i=0;i<TOTAL_SLOTS;i++)if(g_sources[i].used&&!strcmp(g_sources[i].source,source)){
     out=snapshot_paging(&g_sources[i],page);break;
   }
   portEXIT_CRITICAL(&g_lock);return out;
@@ -142,7 +177,7 @@ void pet_p4_widget_data_view(const char *source, int32_t page, uint64_t now_ms, 
   out->enabled = source && source[0]; out->pages = 1;
   if (!out->enabled) return;
   portENTER_CRITICAL(&g_lock);
-  for (int i = 0; i < PET_P4_DATA_MAX_SOURCES; i++) {
+  for (int i = 0; i < TOTAL_SLOTS; i++) {
     const data_snapshot_t *s = &g_sources[i];
     if (!s->used || strcmp(s->source, source)) continue;
     out->received = true;

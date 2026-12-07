@@ -5,6 +5,9 @@ Import("env")
 import os
 import re
 import atexit
+from pathlib import Path
+import subprocess
+import sys
 
 project_dir = env.subst("$PROJECT_DIR")
 # Keep exact per-environment SDK compilation contexts available to host checks.
@@ -18,6 +21,43 @@ env["ENV"]["PET_P4_PROJECT_VER_OVERRIDE"] = env.GetProjectOption(
 env["ENV"]["PET_P4_UART_BAUD_OVERRIDE"] = env.GetProjectOption(
     "custom_p4_uart_baud", "4000000"
 )
+
+# Expose pinned WAMR source tree for hachi_wamr component.
+wamr_root = os.environ.get("WAMR_ROOT", "")
+if not wamr_root:
+    default_wamr = os.path.join(
+        project_dir, ".pio", "wamr-cache",
+        "wasm-micro-runtime-47c7c85ac21f240a878026af603e032065d183fb"
+    )
+    if os.path.isdir(default_wamr):
+        wamr_root = default_wamr
+if wamr_root:
+    os.environ["WAMR_ROOT"] = wamr_root
+    env["ENV"]["WAMR_ROOT"] = wamr_root
+
+toolchain_dir = env.PioPlatform().get_package_dir("toolchain-riscv32-esp")
+mirui_stack_archive = ""
+if os.environ.get("PET_P4_MIRUI_STACK", env.GetProjectOption("custom_p4_mirui_stack", "0")) == "1":
+    mirui_stack_archive = os.environ.get("PET_P4_MIRUI_STACK_ARCHIVE", "")
+    if not mirui_stack_archive:
+        suffix = ".exe" if os.name == "nt" else ""
+        archive_tool = f"riscv32-esp-elf-ar{suffix}"
+        if toolchain_dir:
+            archive_tool = os.path.join(toolchain_dir, "bin", archive_tool)
+        cache = os.environ.get("PETUI_MIRUI_CACHE") or os.path.join(env.subst("$PROJECT_BUILD_DIR"), "mirui-stack")
+        mirui_env = dict(os.environ)
+        mirui_env.setdefault("PETUI_MIRUI_TOOLCHAIN", "stable")
+        mirui_stack_archive = subprocess.check_output(
+            [sys.executable, os.path.join(project_dir, "native/sprite-stack/build.py"),
+             "--ensure", cache, "--archive-tool", archive_tool],
+            text=True, cwd=project_dir, env=mirui_env,
+        ).strip()
+if mirui_stack_archive:
+    if not os.path.isabs(mirui_stack_archive) or not os.path.isfile(mirui_stack_archive):
+        raise RuntimeError("PET_P4_MIRUI_STACK_ARCHIVE must point to the built RISC-V archive")
+    env.AppendUnique(CPPDEFINES=[("HACHI_STACK_ENABLED", 1)])
+os.environ["PET_P4_MIRUI_STACK_ARCHIVE"] = mirui_stack_archive
+env["ENV"]["PET_P4_MIRUI_STACK_ARCHIVE"] = mirui_stack_archive
 
 
 def normalize_component_lock(source, target, env):

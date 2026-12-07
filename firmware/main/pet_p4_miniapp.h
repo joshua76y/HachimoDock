@@ -7,6 +7,7 @@
 
 #pragma once
 
+#include "pet_p4_clock_snapshot.h"
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -120,6 +121,7 @@ typedef struct {
 typedef struct {
   uint8_t count;
   uint32_t data_length;
+  uint32_t wasm_size; /* Bytes stored after the visible image data. */
   pet_p4_miniapp_sprite_t items[PET_P4_MINIAPP_SPRITE_MAX];
   uint8_t pixels[PET_P4_MINIAPP_SPRITE_PIXEL_BYTES_MAX];
 } pet_p4_miniapp_sprite_pack_t;
@@ -173,6 +175,7 @@ typedef struct {
   char media_source[48];
   char confirmation_prompt[121];
   uint32_t image_revision;
+  uint32_t wasm_revision; /* zero when the captured view does not use WASM */
   uint32_t media_generation; /* captured with view under the same runtime lock */
   bool surface_active,side_active,images_changed,confirmation_active;
 #if PET_P4_CELLS_V1
@@ -308,6 +311,17 @@ bool pet_p4_miniapp_dispatch_input(
   size_t action_size
 );
 
+#define PET_P4_WIDGET_TRANSFER_PROTOCOL "p4-widget-files-v2"
+#define PET_P4_WIDGET_CHUNK_BYTES 4096
+#define WIDGET_TRANSFER_FILES_MAX 128
+#define WIDGET_TRANSFER_BYTES_MAX (16U * 1024U * 1024U)
+bool pet_p4_miniapp_transfer_begin(const cJSON *payload, char *error, size_t error_size);
+bool pet_p4_miniapp_transfer_chunk(const cJSON *payload, char *error, size_t error_size);
+#define PET_P4_WIDGET_COMMIT_STORAGE_DEFERRED "component storage is busy; commit has not started; staged package preserved"
+#define PET_P4_WIDGET_COMMIT_AUDIO_BUSY "device audio is busy; catalog not committed; staged package preserved"
+#define PET_P4_WIDGET_COMMIT_STORAGE_INTERRUPTED "component storage interrupted; catalog not committed; staged package preserved"
+bool pet_p4_miniapp_transfer_commit(const cJSON *payload, char *error, size_t error_size);
+void pet_p4_miniapp_install_status(const cJSON *request, cJSON *response);
 bool pet_p4_miniapp_install_begin(const cJSON *payload, char *error, size_t error_size);
 #if PET_P4_STORAGE_PRESERVE_UNCHANGED
 bool pet_p4_miniapp_install_unchanged(void);

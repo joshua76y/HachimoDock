@@ -1,3 +1,4 @@
+#include "pet_p4_wasm_trial.h"
 #include "pet_p4_audio_patch.h"
 /*
  * [Input] UART/native USB protocol traffic, display/input state, and assets.
@@ -2167,6 +2168,7 @@ void app_main(void) {
   pet_p4_send_hello(&g_state, transport_send_line, NULL);
   xSemaphoreGive(g_state_mutex);
 #endif
+  pet_p4_wasm_reserve_worker();
   pet_p4_audio_send_status();
   if (lcd_err != ESP_OK || render_err != ESP_OK
       || usb_rx_created != pdPASS || uart_rx_created != pdPASS) {
@@ -2236,6 +2238,7 @@ void app_main(void) {
     bool nes_page = !strcmp(g_state.screen_page, "nes");
     if (!nes_page || !nes_background_paused) {
       pet_p4_miniapp_process(now_ms,!strcmp(g_state.screen_page,"app")&&!pet_p4_conversation_active(&g_state));
+      pet_p4_wasm_trial_tick(!strcmp(g_state.screen_page,"app")&&!pet_p4_conversation_active(&g_state));
       pet_p4_miniapp_host_process(now_ms,!strcmp(g_state.screen_page,"app")&&!pet_p4_conversation_active(&g_state));
       nes_background_paused = nes_page;
     }
