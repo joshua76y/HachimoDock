@@ -13,7 +13,7 @@
 - [x] 对照上游 Wi-Fi 断线恢复、语音确认及缓存形象校验，按当前 `pet_p4_wifi_bsp.c`、`pet_p4_voice_wifi.c` 和 TF 形象代码迁移，补充行为回归。
 - [x] 盘点 PetUI 依赖链，逐块移植 Mirui、凭据及资源控制能力，覆盖内存、协议与 UI 尺寸。
 - [x] 比对蓝牙和实时音频改动，适配设备板型并覆盖原有对话来源（R317 ESP-SR P4 v3 AEC 修复、AFE 延迟分位诊断及音量持久化合入 `r217`；BLE HID 快捷键 + BLE 配件监控 + PSRAM NimBLE + PC 配置界面合入 `r219` 并实机验证通过）。
-- [ ] 构建 PC 与 P4 固件，完成自动测试、USB 与 Wi-Fi 实机验证；任何不能验证的功能明确说明。发布前保护唯一客户端的版本和恢复路径。
+- [x] 构建 PC 与 P4 固件，完成自动测试、USB 与 Wi-Fi 实机验证；任何不能验证的功能明确说明。发布前保护唯一客户端的版本和恢复路径。
 
 ## 目前验证记录
 
@@ -28,3 +28,4 @@
 - **Step 3 (`3f86f32` + `928b809`, `0.7.106-p4-r218`)**：完成 PetUI / WAMR (`hachi_wamr`) / Mirui 3D (`pet-mirui-stack`) / 组件凭据库 (`pet_component_vault`) / WASM 音频 (`PET_P4_WASM_AUDIO`) / `p4-widget-files-v2` 固件与 PC 侧 6 个内置 WASM 包及全部 Rust 模块移植；固件 `2,841,280 B`（OTA 余量 `1.29 MiB`，`internalStaticBytes = 336,656 B`）；实机通过 `p4-widget-files-v2` 推送并运行 `wasm-2046`（`wasmFramesPublished: 834`, `wasmDroppedInputs: 0`）；PC Rust 133/133、Python 87/87 全过。
 - **Step 4 (`0.7.106-p4-r219`)**：完成 NimBLE over ESP-Hosted 1.4.7 VHCI 的 BLE HID 快捷键与 BLE 配件监控移植，适配 4.3" 五按键 + 摇杆（KEY4 绿 PTT 与 Boot B 本机独占，NES/审批/提问/语音录音自动隔离，长按 B 随时退出），启用 `CONFIG_BT_NIMBLE_MEM_ALLOC_MODE_EXTERNAL=y` 将 NimBLE 动态内存池迁至 PSRAM，并接入 PC 侧 `usb_bluetooth_keyboard_config` 命令与 `BluetoothShortcutPanel.jsx`。
   - **实测产物与实机验证**：固件 `2,984,912 B`（OTA 余量 **`1,209,392 B` / 1.15 MiB**，`internalStaticBytes = 338,176 B` / `430,080 B`）；实机 OTA 至 `ota_0` 启动验证 `bleHostState=1`、`bleHostError=0`、`keyboard/config` 配对广播 `bleAdvertising=true` 启停正常，Wi-Fi (`192.168.1.97`) + TF 卡 + 摇杆与按键全共存稳定，实机内部 SRAM 余量 `38,067 B`、PSRAM 余量 `15.98 MiB`；Python 87/87、JS 80/80、`vite build`、`cargo check --tests` 全过。
+- **Step 5（分支收敛与桌面发布）**：清理废弃 `firmware/components/libxnes` 与 `_staged/libxnes-unused`（-15,354 行）；基于干净提交 `653579bc2197` 编译 `v1`（`2,823,872 B`，OTA 余量 `1.31 MiB`）与 `v3`（`2,985,200 B`，OTA 余量 `1.15 MiB`）正式固件并同步内置到 `pc/src-tauri/firmware/esp32-p4/`，`npm run prepare:desktop` 全部发布门禁通过；合并回 `ESP32P4-Touch43` 主分支、清理集成 worktree 并构建安装新版 macOS `HachimiDock.app`。
