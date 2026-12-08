@@ -169,9 +169,11 @@ test("An unverified runtime does not fall back to the Linux hardware illustratio
 test("P4 map shows three hardware keys plus the joystick and every gesture row", () => {
   const css = readFileSync(join(here, "..", "styles.css"), "utf8");
   const dashboard = readFileSync(join(here, "..", "DeviceDashboard.jsx"), "utf8");
-  assert.match(source, /p4_sw1_short/);
-  assert.match(source, /p4_sw2_short/);
-  assert.match(source, /p4_sw3_short/);
+  assert.match(source, /p4_sw1_long/);
+  assert.match(source, /p4_sw2_long/);
+  assert.match(source, /p4_sw3_long/);
+  assert.match(source, /p4_sw4_hold/);
+  assert.match(source, /p4_boot/);
   assert.match(dashboard, /p4_sw1_long/);
   assert.match(dashboard, /p4_sw2_long/);
   assert.match(dashboard, /p4_sw3_long/);
@@ -237,11 +239,13 @@ test("Component-owned actions are not rendered as global hardware actions", () =
 test("P4 map matches the physical left-to-right 1红, 2黄, 3蓝, joystick layout", () => {
   assert.match(source, /board-button-map__body--p4/);
   assert.match(source, /board-button-map__control-deck/);
-  assert.match(source, /\["p4_sw1", "p4_sw1_short", 84, "1红"\]/);
-  assert.match(source, /\["p4_sw2", "p4_sw2_short", 150, "2黄"\]/);
-  assert.match(source, /\["p4_sw3", "p4_sw3_short", 216, "3蓝"\]/);
-  assert.match(source, /board-button-map__encoder--p4[\s\S]*cx="328" cy="242"/);
-  assert.match(source, /x=\{x\} y="218" width="48" height="48" rx="12"/);
+  assert.match(source, /\["p4_sw1", "p4_sw1_long", 66, "1红"\]/);
+  assert.match(source, /\["p4_sw2", "p4_sw2_long", 116, "2黄"\]/);
+  assert.match(source, /\["p4_sw3", "p4_sw3_long", 166, "3蓝"\]/);
+  assert.match(source, /\["p4_sw4", "p4_sw4_hold", 216, "4绿"\]/);
+  assert.match(source, /board-button-map__encoder--p4[\s\S]*cx="298" cy="244"/);
+  assert.match(source, /x=\{x\} y="220" width="42" height="48" rx="11"/);
+  assert.match(source, /data-button-id="p4_boot"/);
   assert.match(source, /board-button-map__encoder-label/);
   assert.match(source, /p4_joystick/);
   assert.match(source, /!isP4Runtime && controlRows\.map/);

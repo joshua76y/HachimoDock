@@ -133,16 +133,14 @@ export default function ChannelMatrixCard() {
   }, [detectedIds.join("|")]);
 
   const toggleCycle = useCallback((agentId) => {
-    setCheckedCycleIds((current) => {
-      const next = new Set(current);
-      if (next.has(agentId)) next.delete(agentId);
-      else next.add(agentId);
-      // Persist in detected-agent order so the cycle order is deterministic.
-      const ordered = detectedIds.filter((id) => next.has(id));
-      saveCycleAgentSelection(ordered);
-      return new Set(ordered);
-    });
-  }, [detectedIds]);
+    const next = new Set(checkedCycleIds);
+    if (next.has(agentId)) next.delete(agentId);
+    else next.add(agentId);
+    // Persist in detected-agent order so the cycle order is deterministic.
+    const ordered = detectedIds.filter((id) => next.has(id));
+    setCheckedCycleIds(new Set(ordered));
+    saveCycleAgentSelection(ordered);
+  }, [checkedCycleIds, detectedIds]);
 
   const appearanceForAgent = useCallback(
     (agentId) => {

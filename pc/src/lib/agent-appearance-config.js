@@ -139,7 +139,7 @@ export function loadAgentAppearanceMap(records = []) {
     if (raw) {
       const parsed = JSON.parse(raw);
       if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-        return sanitizeAgentAppearanceMap(parsed, records);
+        return { ...defaultAgentAppearanceMap(records), ...sanitizeAgentAppearanceMap(parsed, records) };
       }
     }
   } catch {}

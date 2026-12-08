@@ -42,6 +42,8 @@ const GENERIC_SESSION_TITLES = new Set([
   "WorkBuddy 会话",
   "Antigravity 会话",
   "Gemini App 会话",
+  "DeepSeek Harness 会话",
+  "DeepSeek 会话",
   "OpenClaw 会话",
 ]);
 

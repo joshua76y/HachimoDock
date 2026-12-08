@@ -279,7 +279,7 @@ test("ESP32-P4 exposes button presses plus all four joystick directions", () => 
   assert.ok(visibleOptions, "expected BUTTON_FUNCTION_OPTIONS");
   assert.ok(p4Options, "expected P4_CUSTOM_ACTION_OPTIONS");
   assert.match(dashboard, /export const DEFAULT_BUTTON_ACTIONS = \{[\s\S]*?p4_sw1_short:\s*"page_enter"/);
-  assert.match(dashboard, /p4_sw1_long:\s*"voice_ptt"/);
+  assert.match(dashboard, /p4_sw4_hold:\s*"voice_ptt"/);
   assert.match(dashboard, /p4_sw2_short:\s*"component_center"/);
   assert.match(dashboard.match(/export const DEFAULT_BUTTON_ACTIONS = \{([\s\S]*?)\};/)[1], /p4_sw2_long:\s*"realtime_chat"/);
   assert.match(dashboard, /export const DEFAULT_BUTTON_ACTIONS = \{[\s\S]*?p4_sw3_short:\s*"page_back"/);
@@ -503,7 +503,7 @@ test("board voice action injection status is surfaced in the voice panel", () =>
   assert.match(source, /const composerMode = normalizeText\(payload\.composerMode\)\.toLowerCase\(\)/);
   assert.match(source, /composerMode: action\.composerMode \|\| baseState\.flow\.composerMode/);
   assert.match(source, /\["visible", "focused-input"\]\.includes\(action\.composerMode\)[\s\S]*?composerError/);
-  assert.match(source, /composerMode === "focused-input"[\s\S]*?MiMoCode 当前光标/);
+  assert.match(source, /composerMode === "focused-input"[\s\S]*?\$\{visibleAgentLabel\} 当前光标/);
   assert.match(rust, /context\.target\.agent_id == "mimocode"/);
   assert.match(rust, /capture_focused_text_target/);
   assert.match(rust, /insert_at_focused_text_target/);
@@ -908,7 +908,7 @@ test("board button config sends twelve visible gestures as sixteen internal bind
 
   const panelSource = readSource("dashboard/BoardButtonPanel.jsx");
   assert.match(panelSource, /个手势/);
-  assert.match(panelSource, /12 GESTURES/);
+  assert.match(panelSource, /\{controlRows\.length\} GESTURES/);
   assert.match(panelSource, /已同步/);
   assert.match(panelSource, /同步到设备/);
 
@@ -1053,7 +1053,7 @@ test("manual P4 appearance recovery carries the exact board identity", () => {
     source,
     /invoke\("usb_sync_appearance", \{[\s\S]*appearanceId,[\s\S]*boardDeviceId: p4TargetBoardDeviceId/,
   );
-  assert.match(source, /\[p4TargetBoardDeviceId, push\]/);
+  assert.match(source, /p4TargetBoardDeviceId, push\]/);
 });
 
 // ---- NEW: 4-section IA tests (added in Step 1) ----

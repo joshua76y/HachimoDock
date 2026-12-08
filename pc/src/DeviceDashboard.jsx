@@ -95,6 +95,7 @@ import {
   DEVICE_BUTTON_CONFIG_MODEL_VERSION,
   DEVICE_BUTTON_CONFIG_STORAGE_KEY,
   migrateP4V7ShippedBoardDefaults,
+  migrateP4V10ButtonNaming,
 } from "./component-center/button-config.js";
 
 // ---------- Voice config storage + constants (re-exported for BoardButtonPanel) ----------
@@ -110,11 +111,13 @@ export const DEFAULT_BUTTON_ACTIONS = {
   encoder_button: "system_reset",
   encoder_rotate: "volume_adjust",
   p4_sw1_short: "page_enter",
-  p4_sw1_long: "voice_ptt",
+  p4_sw1_long: "disabled",
   p4_sw2_short: "component_center",
   p4_sw2_long: "realtime_chat",
   p4_sw3_short: "page_back",
   p4_sw3_long: "disabled",
+  p4_sw4_short: "disabled",
+  p4_sw4_hold: "voice_ptt",
   p4_encoder_press: "page_enter",
   p4_encoder_long: "disabled",
   p4_encoder_cw: "session_next",
@@ -126,10 +129,12 @@ export const DEFAULT_BUTTON_ACTIONS = {
 };
 
 export const P4_VOICE_BUTTON_OPTIONS = [
-  { id: P4_DEFAULT_VOICE_TRIGGER, rowId: "p4_sw1_long", label: "1红 长按", detail: "按住 1红 键开始录音，松开后只写入草稿。", event: "button.1.hold" },
+  { id: P4_DEFAULT_VOICE_TRIGGER, rowId: "p4_sw4_hold", label: "4绿 按住", detail: "按住 4绿 键开始录音，松开后只写入草稿。", event: "button.4.hold" },
+  { id: "sw1.hold", rowId: "p4_sw1_long", label: "1红 长按", detail: "按住 1红 键开始录音，松开后只写入草稿。", event: "button.1.hold" },
   { id: "sw2.hold", rowId: "p4_sw2_long", label: "2黄 长按", detail: "按住 2黄 键开始录音，松开后只写入草稿。", event: "button.2.hold" },
   { id: "sw3.hold", rowId: "p4_sw3_long", label: "3蓝 长按", detail: "按住 3蓝 键开始录音，松开后只写入草稿。", event: "button.3.hold" },
   { id: "encoder_button.hold", rowId: "p4_encoder_long", label: "K 摇杆按下长按", detail: "按住摇杆按下键 K 开始录音，松开后只写入草稿。", event: "button.k.hold" },
+  { id: "boot.hold", rowId: "p4_boot_long", label: "B键 长按", detail: "按住 B 键开始录音，松开后只写入草稿。", event: "button.b.hold" },
 ];
 export const VOICE_BUTTON_OPTIONS = P4_VOICE_BUTTON_OPTIONS;
 
@@ -192,11 +197,11 @@ const P4_CUSTOM_ACTION_OPTIONS = [
 ];
 export const P4_BUTTON_CONTROL_ROWS = [
   { id: "p4_sw1_short", controlId: "p4_sw1", label: "1红 短按", event: "button.1.short_press", defaultAction: "page_enter", actionOptions: P4_CUSTOM_ACTION_OPTIONS, supportsValue: true },
-  { id: "p4_sw1_long", controlId: "p4_sw1", label: "1红 长按", event: "button.1.long_press", holdEvent: "button.1.hold", defaultAction: "disabled", voiceFallbackAction: "disabled", actionOptions: ["voice_ptt", ...P4_CUSTOM_ACTION_OPTIONS], supportsValue: true },
+  { id: "p4_sw1_long", controlId: "p4_sw1", label: "1红 长按", event: "button.1.long_press", holdEvent: "button.1.hold", voiceTriggerId: "sw1.hold", defaultAction: "disabled", voiceFallbackAction: "disabled", actionOptions: ["voice_ptt", ...P4_CUSTOM_ACTION_OPTIONS], supportsValue: true },
   { id: "p4_sw2_short", controlId: "p4_sw2", label: "2黄 短按", event: "button.2.short_press", defaultAction: "component_center", defaultValue: P4_DEFAULT_PROMPT, actionOptions: P4_CUSTOM_ACTION_OPTIONS, supportsValue: true },
-  { id: "p4_sw2_long", controlId: "p4_sw2", label: "2黄 长按", event: "button.2.long_press", holdEvent: "button.2.hold", defaultAction: "realtime_chat", voiceFallbackAction: "disabled", actionOptions: ["voice_ptt", ...P4_CUSTOM_ACTION_OPTIONS], supportsValue: true },
+  { id: "p4_sw2_long", controlId: "p4_sw2", label: "2黄 长按", event: "button.2.long_press", holdEvent: "button.2.hold", voiceTriggerId: "sw2.hold", defaultAction: "realtime_chat", voiceFallbackAction: "disabled", actionOptions: ["voice_ptt", ...P4_CUSTOM_ACTION_OPTIONS], supportsValue: true },
   { id: "p4_sw3_short", controlId: "p4_sw3", label: "3蓝 短按", event: "button.3.short_press", defaultAction: "page_back", actionOptions: P4_CUSTOM_ACTION_OPTIONS, supportsValue: true },
-  { id: "p4_sw3_long", controlId: "p4_sw3", label: "3蓝 长按", event: "button.3.long_press", holdEvent: "button.3.hold", defaultAction: "disabled", voiceFallbackAction: "disabled", actionOptions: ["voice_ptt", ...P4_CUSTOM_ACTION_OPTIONS], supportsValue: true },
+  { id: "p4_sw3_long", controlId: "p4_sw3", label: "3蓝 长按", event: "button.3.long_press", holdEvent: "button.3.hold", voiceTriggerId: "sw3.hold", defaultAction: "disabled", voiceFallbackAction: "disabled", actionOptions: ["voice_ptt", ...P4_CUSTOM_ACTION_OPTIONS], supportsValue: true },
   { id: "p4_sw4_short", controlId: "p4_sw4", label: "4绿 短按", event: "button.4.short_press", defaultAction: "disabled", actionOptions: P4_CUSTOM_ACTION_OPTIONS, supportsValue: true },
   { id: "p4_sw4_hold", controlId: "p4_sw4", label: "4绿 按住", event: "button.4.hold", voiceTriggerId: "sw4.hold", defaultAction: "voice_ptt", voiceFallbackAction: "disabled", actionOptions: ["voice_ptt", ...P4_CUSTOM_ACTION_OPTIONS], supportsValue: true },
   { id: "p4_joystick_up", controlId: "p4_joystick", label: "摇杆向上", event: "joystick.up", defaultAction: "session_previous", actionOptions: P4_CUSTOM_ACTION_OPTIONS, supportsValue: true },
@@ -210,7 +215,7 @@ export const P4_BUTTON_CONTROL_ROWS = [
   /* BOOT 侧键 B：固件事件 button.b.*，此前在 PC 端完全没有配置入口。
    * round-5：B 键默认绑定 Agent 循环切换（多 Agent 依次切换跟随目标）。 */
   { id: "p4_boot_short", controlId: "p4_boot", label: "B键 短按", event: "button.b.short_press", defaultAction: "agent_next", actionOptions: P4_CUSTOM_ACTION_OPTIONS, supportsValue: true },
-  { id: "p4_boot_long", controlId: "p4_boot", label: "B键 长按", event: "button.b.long_press", holdEvent: "button.b.hold", defaultAction: "agent_previous", voiceFallbackAction: "disabled", actionOptions: ["voice_ptt", ...P4_CUSTOM_ACTION_OPTIONS], supportsValue: true },
+  { id: "p4_boot_long", controlId: "p4_boot", label: "B键 长按", event: "button.b.long_press", holdEvent: "button.b.hold", voiceTriggerId: "boot.hold", defaultAction: "agent_previous", voiceFallbackAction: "disabled", actionOptions: ["voice_ptt", ...P4_CUSTOM_ACTION_OPTIONS], supportsValue: true },
 ];
 
 const LEGACY_P4_DEFAULT_BUTTON_ACTIONS = {
@@ -369,7 +374,12 @@ export function buildBoardButtonConfigBindings(buttonActions = {}, buttonValues 
     if (action === "agent_prompt" || action === "miniapp_action") {
       binding.value = clampButtonActionValue(buttonValues[row.id] || row.defaultValue || "");
     }
-    if (!row.holdEvent) return [binding];
+    if (!row.holdEvent) {
+      if (action === "voice_ptt") {
+        return [{ event: row.otaEvent || row.event, action: voiceEnabled ? "voice_ptt" : "disabled" }];
+      }
+      return [binding];
+    }
     if (action === "voice_ptt") {
       return [
         { event: row.event, action: "disabled" },
@@ -448,7 +458,8 @@ function normalizeVoiceConfig(value = {}) {
 
 export function mergeBoardButtonConfig(currentConfig = {}, response = {}, runtime = "") {
   const boardMigration = migrateP4V7ShippedBoardDefaults(response, runtime);
-  const migratedResponse = boardMigration.response;
+  const v10Migration = migrateP4V10ButtonNaming(boardMigration.response, runtime);
+  const migratedResponse = v10Migration.response;
   const boardConfig = migratedResponse?.config && typeof migratedResponse.config === "object"
     ? migratedResponse.config
     : migratedResponse;
@@ -493,11 +504,12 @@ export function mergeBoardButtonConfig(currentConfig = {}, response = {}, runtim
   });
 
   const runtimeId = String(runtime || "").trim().toLowerCase();
-  const p4VoiceBindingEnabled = rows.some((row) => (
-    row.voiceTriggerId
-    && row.holdEvent
-    && bindingsByEvent.get(row.holdEvent)?.action === "voice_ptt"
-  ));
+  const p4VoiceBindingEnabled = rows.some((row) => {
+    const holdKey = row.holdEvent || row.event;
+    return row.voiceTriggerId
+      && holdKey
+      && bindingsByEvent.get(holdKey)?.action === "voice_ptt";
+  });
   const boardVoiceButton = String(
     boardConfig?.voiceButton || boardConfig?.voice_button || "",
   ).trim();
@@ -1597,7 +1609,9 @@ export default function DeviceDashboard({ active = true, binding, onUnbind, onOp
   /* 应急：客户端 UI 形象 vs 设备实际脱节时，绕过 desktop-pet-assignment.js 的
    * appearanceChanged 缓存判断，直接重新推送当前 active appearance 到设备 */
   const onForceSyncAppearance = useCallback(async () => {
+    if (!p4TargetBoardDeviceId || appearanceSync.pending) return;
     const appearanceId =
+      currentDisplay?.appearance?.id ||
       (typeof window !== "undefined" && window.localStorage
         ? window.localStorage.getItem(ACTIVE_APPEARANCE_KEY)
         : null) || BUILTIN_TERRIER_APPEARANCE_ID;
@@ -1618,12 +1632,29 @@ export default function DeviceDashboard({ active = true, binding, onUnbind, onOp
     } catch (err) {
       push({ tone: "error", title: "强制同步失败", message: typeof err === "string" ? err : String(err) });
     }
-  }, [p4TargetBoardDeviceId, push]);
+  }, [appearanceSync.pending, currentDisplay?.appearance?.id, p4TargetBoardDeviceId, push]);
 
   const onInputConfigReset = useCallback(async () => {
     buttonConfigRevisionRef.current += 1;
-    await refreshButtonConfigFromBoard();
-  }, [refreshButtonConfigFromBoard]);
+    if (!usb.connected || !hasKnownRuntime || !buttonConfigTargetBoardDeviceId) return;
+    try {
+      const boardConfig = await invoke("usb_get_button_config", {
+        expectedBoardDeviceId: buttonConfigTargetBoardDeviceId,
+      });
+      const hydrated = mergeBoardButtonConfig(voiceConfigRef.current, boardConfig, usb.runtime);
+      voiceConfigRef.current = hydrated;
+      saveVoiceConfig(hydrated);
+      setVoiceConfig(hydrated);
+      setVoiceConfigDirty(false);
+      setVoiceConfigOtaState({
+        pending: false,
+        tone: "success",
+        message: "已从设备加载默认按键配置。",
+      });
+    } catch {
+      await refreshButtonConfigFromBoard();
+    }
+  }, [buttonConfigTargetBoardDeviceId, hasKnownRuntime, refreshButtonConfigFromBoard, usb.connected, usb.runtime]);
 
   // Session, voice, and device synchronization must keep running across tabs,
   // but the dashboard's large control tree and media previews do not.

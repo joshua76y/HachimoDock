@@ -14,6 +14,17 @@ import Card from "../shell/Card.jsx";
 import Button from "../shell/Button.jsx";
 import { useToast } from "../shell/ToastStack.jsx";
 
+const AGENT_LABELS = {
+  codex: "Codex",
+  "claude-code": "Claude Code",
+  openclaw: "OpenClaw",
+  mimocode: "MiMoCode",
+  "deepseek-harness": "DeepSeek Harness",
+  workbuddy: "WorkBuddy",
+  antigravity: "Antigravity",
+  "gemini-app": "Gemini App",
+};
+
 export default function VoiceDraftCard() {
   const [draft, setDraft] = useState(null);
   const [busy, setBusy] = useState(false);
@@ -37,8 +48,8 @@ export default function VoiceDraftCard() {
         })
         .catch(() => {});
     };
-    attach("voice-draft-ready", (next) => setDraft(next));
-    attach("voice-draft-cleared", () => setDraft(null));
+    attach("voice-draft-ready", (next) => { setBusy(false); setDraft(next); });
+    attach("voice-draft-cleared", () => { setBusy(false); setDraft(null); });
     attach("voice-draft-result", (result) => {
       setBusy(false);
       push({
@@ -61,13 +72,14 @@ export default function VoiceDraftCard() {
       await invoke("voice_draft_submit");
       setDraft(null);
     } catch (error) {
-      setBusy(false);
       push({
         tone: "error",
         title: "发送失败",
         message: String(error?.message || error).slice(0, 160),
         ttl: 6_000,
       });
+    } finally {
+      setBusy(false);
     }
   }, [busy, draft, push]);
 
@@ -95,7 +107,7 @@ export default function VoiceDraftCard() {
   return (
     <Card
       title="识别结果 · 待确认"
-      subtitle={`目标 Agent：${draft.agentId || "未指定"} ｜ 摇杆右/确认键发送，摇杆左/返回键取消`}
+      subtitle={`目标 Agent：${AGENT_LABELS[draft.agentId] || draft.agentId || "未指定"} ｜ 摇杆向上发送，摇杆向下取消`}
       actions={(
         <>
           <Button variant="ghost" size="small" onClick={cancel} disabled={busy}>

@@ -85,10 +85,10 @@ export function needsVisibleComposerGuidance(state) {
   const isVisibleDesktopAgent = ["codex", "claude-code", "workbuddy", "deepseek-harness"].includes(state?.selectedAgentId)
     || ["codex", "claude-code", "workbuddy", "deepseek-harness"].includes(flow.agentId)
     || /ChatGPT|Codex|Claude|WorkBuddy|DeepSeek/i.test(details);
-  const isMimocode = state?.selectedAgentId === "mimocode"
-    || flow.agentId === "mimocode"
-    || /\bMiMoCode\b/i.test(details);
-  return (isVisibleDesktopAgent || isMimocode) && (
+  const isFocusedInputAgent = ["mimocode", "antigravity", "gemini-app"].includes(state?.selectedAgentId)
+    || ["mimocode", "antigravity", "gemini-app"].includes(flow.agentId)
+    || /\b(MiMoCode|Antigravity|Gemini App)\b/i.test(details);
+  return (isVisibleDesktopAgent || isFocusedInputAgent) && (
     /(macOS|Windows).*辅助功能/i.test(details)
     || /(macOS|Windows).*输入焦点无法确认/i.test(details)
     || /(macOS|Windows).*输入框已有用户草稿/i.test(details)
@@ -263,8 +263,12 @@ export default function VoiceAssistantPanel({
   const isMimocodeVoice = state.selectedAgentId === "mimocode"
     || state.deviceVoiceFlow?.agentId === "mimocode";
   const visibleVoiceAgentId = state.deviceVoiceFlow?.agentId || state.selectedAgentId;
-  const visibleVoiceAgentLabel = visibleVoiceAgentId === "deepseek-harness" ? "DeepSeek Harness" : visibleVoiceAgentId === "workbuddy" ? "WorkBuddy" : visibleVoiceAgentId === "claude-code"
-    ? "Claude"
+  const visibleVoiceAgentLabel = visibleVoiceAgentId === "deepseek-harness" ? "DeepSeek Harness"
+    : visibleVoiceAgentId === "workbuddy" ? "WorkBuddy"
+    : visibleVoiceAgentId === "claude-code" ? "Claude"
+    : visibleVoiceAgentId === "antigravity" ? "Antigravity"
+    : visibleVoiceAgentId === "gemini-app" ? "Gemini App"
+    : visibleVoiceAgentId === "mimocode" ? "MiMoCode"
     : "ChatGPT（Codex）";
   const hasLiveActivity = voicePhase !== "idle"
     || Boolean(state.deviceVoiceFlow?.text)
@@ -770,7 +774,7 @@ export default function VoiceAssistantPanel({
                 )}
                 {state.deviceVoiceFlow.composerMode === "focused-input" && (
                   <span className="voice-panel__composer-mode is-visible">
-                    MiMoCode 光标草稿
+                    {visibleVoiceAgentLabel} 光标草稿
                   </span>
                 )}
               </div>

@@ -88,7 +88,7 @@ test("Shows live P4 device microphone relay and recognition status", () => {
   assert.match(source, /实时识别文本/);
   assert.match(source, /\{visibleVoiceAgentLabel\} 可见同步/);
   assert.match(source, /visibleVoiceAgentId === "claude-code"[\s\S]*?"Claude"[\s\S]*?"ChatGPT（Codex）"/);
-  assert.match(source, /MiMoCode 光标草稿/);
+  assert.match(source, /\{visibleVoiceAgentLabel\} 光标草稿/);
   assert.doesNotMatch(source, /后台回退|会话桥接/);
   assert.match(source, /composerMode === "visible"/);
   assert.match(source, /composerMode === "focused-input"/);

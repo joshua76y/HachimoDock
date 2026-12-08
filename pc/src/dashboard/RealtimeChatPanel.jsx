@@ -48,7 +48,7 @@ export default function RealtimeChatPanel({ keyBound = false, onOpenApiSettings,
     let sequence = 0;
     const load = async () => {
       const request = ++sequence;
-      setCheck(current => ({ ...current, loading: true }));
+      setCheck(current => (current.settings ? current : { ...current, loading: true }));
       try {
         const [settings, speech] = await Promise.all([invoke("load_voice_chat_settings"), invoke("load_device_asr_settings")]);
         if (!cancelled && request === sequence) setCheck({ loading: false, settings: { ...settings, asrConfigured: speech?.configured === true } });

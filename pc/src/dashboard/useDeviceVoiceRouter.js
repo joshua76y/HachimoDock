@@ -301,10 +301,15 @@ export function deviceVoiceRouterReducer(state, action) {
 }
 
 export function transcriptMessage(payload, phase, composerMode) {
-  const visibleAgentLabel = normalizeText(payload?.agentId).toLowerCase() === "deepseek-harness" ? "DeepSeek Harness" : normalizeText(payload?.agentId).toLowerCase() === "workbuddy" ? "WorkBuddy" : normalizeText(payload?.agentId).toLowerCase() === "claude-code"
-    ? "Claude"
+  const normalizedAgent = normalizeText(payload?.agentId).toLowerCase();
+  const visibleAgentLabel = normalizedAgent === "deepseek-harness" ? "DeepSeek Harness"
+    : normalizedAgent === "workbuddy" ? "WorkBuddy"
+    : normalizedAgent === "claude-code" ? "Claude"
+    : normalizedAgent === "antigravity" ? "Antigravity"
+    : normalizedAgent === "gemini-app" ? "Gemini App"
+    : normalizedAgent === "mimocode" ? "MiMoCode"
     : "ChatGPT（Codex）";
-  if (["workbuddy", "codex", "claude-code"].includes(normalizeText(payload?.agentId).toLowerCase())) {
+  if (["workbuddy", "codex", "claude-code"].includes(normalizedAgent)) {
     if (phase === "listening" || phase === "partial") return "正在识别，松开后请在设备上确认。";
     if (phase === "finalizing" || phase === "recognizing") return "正在准备设备上的待确认文字...";
     if (phase === "draft_ready") return "请核对设备上的文字：摇杆向上发送，向下取消。";
@@ -318,7 +323,7 @@ export function transcriptMessage(payload, phase, composerMode) {
       return `正在聆听，识别文字会实时同步到 ${visibleAgentLabel} 输入框。`;
     }
     if (composerMode === "focused-input") {
-      return "正在聆听；松开后只把文字写入 MiMoCode 当前光标。";
+      return `正在聆听；松开后只把文字写入 ${visibleAgentLabel} 当前光标。`;
     }
     return "正在聆听并实时识别。";
   }
@@ -339,7 +344,7 @@ export function transcriptMessage(payload, phase, composerMode) {
   }
   if (phase === "draft_ready") {
     if (composerMode === "focused-input") {
-      return "语音文字已写入 MiMoCode，不会自动发送。";
+      return `语音文字已写入 ${visibleAgentLabel}，不会自动发送。`;
     }
     if (composerMode === "agent-bus") {
       return "语音文字已识别为待发送草稿，不会自动发送。";
@@ -348,12 +353,12 @@ export function transcriptMessage(payload, phase, composerMode) {
   }
   if (phase === "submitting") {
     if (composerMode === "visible") return `已收到确认键，正在通过 ${visibleAgentLabel} 输入框发送...`;
-    if (composerMode === "focused-input") return "已收到确认键，正在发送 MiMoCode 草稿...";
+    if (composerMode === "focused-input") return `已收到确认键，正在发送 ${visibleAgentLabel} 草稿...`;
     return "已收到确认键，正在发送到当前会话...";
   }
   if (phase === "submitted") {
     return composerMode === "focused-input"
-      ? "已通过设备确认键发送 MiMoCode 草稿。"
+      ? `已通过设备确认键发送 ${visibleAgentLabel} 草稿。`
       : `已通过 ${visibleAgentLabel} 可见输入框发送到当前会话。`;
   }
   if (phase === "cancelled") {

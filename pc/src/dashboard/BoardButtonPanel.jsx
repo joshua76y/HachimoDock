@@ -268,18 +268,18 @@ export default function BoardButtonPanel({
                   <circle className="board-button-map__screen-status" cx="108" cy="82" r="4" />
                   <text className="board-button-map__screen-kicker" x="120" y="86">HARDWARE INPUT</text>
                   <text className="board-button-map__screen-title" x="108" y="128">
-                    12 GESTURES
+                    {controlRows.length} GESTURES
                   </text>
                   <text className="board-button-map__screen-copy" x="108" y="153">
-                    1红 · 2黄 · 3蓝 · JOYSTICK
+                    1红 · 2黄 · 3蓝 · 4绿 · 摇杆K · B键
                   </text>
-                  <rect className="board-button-map__control-deck" x="66" y="206" width="324" height="76" rx="22" />
+                  <rect className="board-button-map__control-deck" x="56" y="206" width="344" height="76" rx="22" />
                   {[
-                    ["p4_sw1", "p4_sw1_short", 84, "1红"],
-                    ["p4_sw2", "p4_sw2_short", 150, "2黄"],
-                    ["p4_sw3", "p4_sw3_short", 216, "3蓝"],
-                    ["p4_sw4", "p4_sw4_short", 282, "4绿"],
-                  ].map(([controlId, activeActionId, x, label]) => (
+                    ["p4_sw1", "p4_sw1_long", 66, "1红"],
+                    ["p4_sw2", "p4_sw2_long", 116, "2黄"],
+                    ["p4_sw3", "p4_sw3_long", 166, "3蓝"],
+                    ["p4_sw4", "p4_sw4_hold", 216, "4绿"],
+                  ].map(([controlId, voiceRowId, x, label]) => (
                     <g
                       key={controlId}
                       onMouseEnter={() => setHoveredButton(controlId)}
@@ -289,16 +289,14 @@ export default function BoardButtonPanel({
                       <rect
                         className={[
                           "board-button-map__hardware-key",
-                          controlId === "p4_sw1"
-                            && buttonActions.p4_sw1_long === "voice_ptt"
-                            && voiceConfig.enabled
+                          buttonActions[voiceRowId] === "voice_ptt" && voiceConfig.enabled
                             ? "is-active"
                             : "",
                           isControlHovered(controlId) ? "is-hovered" : "",
                         ].filter(Boolean).join(" ")}
-                        x={x} y="218" width="48" height="48" rx="12"
+                        x={x} y="220" width="42" height="48" rx="11"
                       />
-                      <text className="board-button-map__hardware-key-label" x={x + 24} y="247" textAnchor="middle">
+                      <text className="board-button-map__hardware-key-label" x={x + 21} y="248" textAnchor="middle">
                         {label}
                       </text>
                     </g>
@@ -307,16 +305,35 @@ export default function BoardButtonPanel({
                     className={[
                       "board-button-map__encoder",
                       "board-button-map__encoder--p4",
+                      buttonActions.p4_encoder_long === "voice_ptt" && voiceConfig.enabled ? "is-active" : "",
+                      isControlHovered("p4_joystick") ? "is-hovered" : "",
                     ].filter(Boolean).join(" ")}
-                    cx="328" cy="242" r="32"
+                    cx="298" cy="244" r="28"
                     onMouseEnter={() => setHoveredButton("p4_joystick")}
                     onMouseLeave={() => setHoveredButton("")}
                     data-button-id="p4_joystick"
                   />
-                  <circle className="board-button-map__encoder-cap" cx="328" cy="242" r="24" />
-                  <text className="board-button-map__encoder-label" x="328" y="246" textAnchor="middle">
+                  <circle className="board-button-map__encoder-cap" cx="298" cy="244" r="20" />
+                  <text className="board-button-map__encoder-label" x="298" y="248" textAnchor="middle">
                     摇杆
                   </text>
+                  <g
+                    onMouseEnter={() => setHoveredButton("p4_boot")}
+                    onMouseLeave={() => setHoveredButton("")}
+                    data-button-id="p4_boot"
+                  >
+                    <rect
+                      className={[
+                        "board-button-map__hardware-key",
+                        buttonActions.p4_boot_long === "voice_ptt" && voiceConfig.enabled ? "is-active" : "",
+                        isControlHovered("p4_boot") ? "is-hovered" : "",
+                      ].filter(Boolean).join(" ")}
+                      x="340" y="220" width="44" height="48" rx="11"
+                    />
+                    <text className="board-button-map__hardware-key-label" x="362" y="248" textAnchor="middle">
+                      B键
+                    </text>
+                  </g>
                 </>
               ) : (
                 <>
@@ -371,7 +388,9 @@ export default function BoardButtonPanel({
                     <small>
                       {group.id === "p4_joystick"
                         ? "上、下、左、右与中按分别配置"
-                        : "短按、长按分别配置"}
+                        : group.id === "p4_sw4"
+                          ? "短按、按住分别配置"
+                          : "短按、长按分别配置"}
                     </small>
                   </span>
                 </div>
