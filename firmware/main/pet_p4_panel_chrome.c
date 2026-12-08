@@ -60,7 +60,8 @@ static struct {
   int host;            /* 主机（PC）在线 0/1 */
   unsigned int keys;   /* 按键实时电平位图：bit i = 第 i 个键按下（低电平有效） */
   unsigned int unread;
-} s_shown = {.batt = -999, .bars = -1, .keys = 0xFFFFFFFFu};
+  unsigned int input_gen; /* 按键配置代次：PC 同步配置后立即重绘侧栏 */
+} s_shown = {.batt = -999, .bars = -1, .keys = 0xFFFFFFFFu, .input_gen = 0};
 
 /* ── 基础绘制 ─────────────────────────────────────────────────────── */
 
@@ -103,7 +104,10 @@ static const uint8_t *cjk_lookup(uint32_t cp) {
 
 static int draw_cjk(uint32_t cp, int x, int y, uint16_t c) {
   const uint8_t *g = cjk_lookup(cp);
-  if (!g) return 16;
+  if (!g) {
+    draw_ascii('?', x + 4, y, c, 1);
+    return 16;
+  }
   for (int ry = 0; ry < 16; ry += 1) {
     uint16_t bits = (uint16_t) ((g[ry * 2] << 8) | g[ry * 2 + 1]);
     for (int rx = 0; rx < 16; rx += 1) {
@@ -240,13 +244,42 @@ static void draw_key_row(int x, int y, const char *label, const char *name,
     frame(x, y, 19, 19, color);
     text_center(label, x + 9, y + 2, color, 1);
     text(name, x + 25, y + 2, C_KEY_WHITE, 1);
-    text(gpio, x + 96, y + 2, C_TEXT, 1);
+    text(gpio, x + 112, y + 2, C_TEXT, 1);
     return;
   }
   fill(x, y, 19, 19, color);
   text_center(label, x + 9, y + 2, base_fg, 1);
   text(name, x + 25, y + 2, C_DIM, 1);
-  text(gpio, x + 96, y + 2, C_DIM, 1);
+  text(gpio, x + 112, y + 2, C_DIM, 1);
+}
+
+/* 将按键动作 ID 映射为侧栏短标签（宽度 <= 72px，所有非 ASCII 字均由
+ * tools/gen_chrome_font.py 收录到 pet_p4_chrome_font.h，禁止 silent 空白）。 */
+static const char *action_display_label(const char *action) {
+  if (!action || !action[0] || !strcmp(action, "disabled")) return "--";
+  if (!strcmp(action, "page_enter")) return "确认";
+  if (!strcmp(action, "component_center")) return "组件";
+  if (!strcmp(action, "page_back")) return "返回";
+  if (!strcmp(action, "voice_ptt")) return "录音";
+  if (!strcmp(action, "realtime_chat")) return "对话";
+  if (!strcmp(action, "nes_emulator")) return "NES游戏";
+  if (!strcmp(action, "session_next")) return "下会话";
+  if (!strcmp(action, "session_previous")) return "上会话";
+  if (!strcmp(action, "agent_next")) return "下Agent";
+  if (!strcmp(action, "agent_previous")) return "上Agent";
+  if (!strcmp(action, "agent_prompt")) return "发指令";
+  if (!strcmp(action, "session_clear")) return "清消息";
+  if (!strcmp(action, "message_page_previous")) return "上翻页";
+  if (!strcmp(action, "message_page_next")) return "下翻页";
+  if (!strcmp(action, "dsh_interrupt")) return "打断";
+  if (!strcmp(action, "agent_enter")) return "继续";
+  if (!strcmp(action, "miniapp_screen_tap")) return "点屏";
+  if (!strcmp(action, "miniapp_screen_long_press")) return "长按屏";
+  if (!strcmp(action, "miniapp_action")) return "组件键";
+  if (!strcmp(action, "page_toggle")) return "切页";
+  if (!strcmp(action, "page_main")) return "主页";
+  if (!strcmp(action, "page_app")) return "应用";
+  return "已绑";
 }
 
 /* ── 数据换算 ─────────────────────────────────────────────────────── */
@@ -299,6 +332,7 @@ static const char *state_word(const pet_p4_runtime_state_t *st, bool connected) 
 static const char *page_word(const pet_p4_runtime_state_t *st) {
   if (!strcmp(st->screen_page, "components")) return "组件";
   if (!strcmp(st->screen_page, "app")) return "应用";
+  if (!strcmp(st->screen_page, "nes")) return "NES";
   return "主页";
 }
 
@@ -340,41 +374,45 @@ static void redraw(const char *clock, const char *date, const char *net,
    * （中性灰），B=BOOT（中性灰）。框内键名、右侧用途 + 实际 GPIO 号，
    * 按下时方框反白。 */
   static const char *const labels[] = {"1", "2", "3", "4", "K", "B"};
-  /* 侧栏用途跟着设备当前绑定走，不再写死 —— 同步配置后这里立刻变化。 */
-  /* 侧栏只反映"短按"绑定：一行一个键，不再混用手势，避免看起来对不上。 */
+  /* 侧栏用途跟着设备当前绑定走，不再写死 —— 同步配置后这里立刻变化。
+   * 优先级：短按 → 长按 → 按住；三者皆显式 disabled 显示 "--"，完全无配置记录时用出厂默认。 */
   static const char *const key_events[] = {
     "button.1.short_press", "button.2.short_press", "button.3.short_press",
     "button.4.short_press", "button.k.short_press", "button.b.short_press",
   };
-  static const char *const key_default_names[] = {"确认", "组件", "返回", "录音", "确认", "—"};
-  /* 短按没绑定时，用"按住"补一条（4绿 的语音就在按住上），避免整行空白。 */
+  static const char *const key_long_events[] = {
+    "button.1.long_press", "button.2.long_press", "button.3.long_press",
+    "button.4.long_press", "button.k.long_press", "button.b.long_press",
+  };
   static const char *const key_hold_events[] = {
     "button.1.hold", "button.2.hold", "button.3.hold",
     "button.4.hold", "button.k.hold", "button.b.hold",
   };
+  static const char *const key_default_names[] = {"确认", "组件", "返回", "录音", "确认", "--"};
   const char *names[6];
   for (int i = 0; i < 6; i += 1) {
     char action[PET_P4_INPUT_ACTION_MAX] = {0};
-    names[i] = key_default_names[i];
-    bool has_short = pet_p4_input_action_for(key_events[i], action, sizeof(action))
-                     && strcmp(action, "disabled") != 0;
-    if (!has_short) {
+    bool configured = false;
+    bool found_active = false;
+    const char *const candidates[3] = {
+      key_events[i], key_long_events[i], key_hold_events[i]
+    };
+    for (int g = 0; g < 3; g += 1) {
       memset(action, 0, sizeof(action));
-      has_short = pet_p4_input_action_for(key_hold_events[i], action, sizeof(action))
-                  && strcmp(action, "disabled") != 0;
+      if (pet_p4_input_action_for(candidates[g], action, sizeof(action))) {
+        configured = true;
+        if (action[0] && strcmp(action, "disabled") != 0) {
+          found_active = true;
+          break;
+        }
+      }
     }
-    if (has_short) {
-      if (!strcmp(action, "page_enter")) names[i] = "确认";
-      else if (!strcmp(action, "component_center")) names[i] = "组件";
-      else if (!strcmp(action, "page_back")) names[i] = "返回";
-      else if (!strcmp(action, "voice_ptt")) names[i] = "录音";
-      else if (!strcmp(action, "realtime_chat")) names[i] = "对话";
-      else if (!strcmp(action, "session_next")) names[i] = "下一个";
-      else if (!strcmp(action, "session_previous")) names[i] = "上一个";
-      else if (!strcmp(action, "agent_next")) names[i] = "下个Agent";
-      else if (!strcmp(action, "agent_previous")) names[i] = "上个Agent";
-      else if (!strcmp(action, "disabled")) names[i] = "—";
-      else names[i] = "已绑";
+    if (found_active) {
+      names[i] = action_display_label(action);
+    } else if (configured) {
+      names[i] = "--";
+    } else {
+      names[i] = key_default_names[i];
     }
   }
   static const char *const gpios[] = {"29", "30", "25", "24", "28", "35"};
@@ -451,10 +489,13 @@ void pet_p4_panel_chrome_tick(const pet_p4_runtime_state_t *state, unsigned long
     if (levels[i] == 0) keys |= 1u << i;
   }
 
+  const unsigned int input_gen = pet_p4_input_config_generation();
+
   if (strcmp(s_shown.clock, clock) == 0 && strcmp(s_shown.date, date) == 0 &&
       strcmp(s_shown.net, net) == 0 && strcmp(s_shown.state, word) == 0 &&
       strcmp(s_shown.page, page) == 0 && s_shown.batt == batt && s_shown.bars == bars &&
-      strcmp(s_shown.agent, agent) == 0 && s_shown.host == host_online && s_shown.keys == keys && s_shown.unread == state->unread_other_agents) {
+      strcmp(s_shown.agent, agent) == 0 && s_shown.host == host_online && s_shown.keys == keys &&
+      s_shown.unread == state->unread_other_agents && s_shown.input_gen == input_gen) {
     return;
   }
 
@@ -469,6 +510,7 @@ void pet_p4_panel_chrome_tick(const pet_p4_runtime_state_t *state, unsigned long
   s_shown.host = host_online;
   s_shown.keys = keys;
   s_shown.unread = state->unread_other_agents;
+  s_shown.input_gen = input_gen;
 
   redraw(clock, date, net, word, page, batt, bars, host_online, keys, agent, state->unread_other_agents);
   s_dirty = true;

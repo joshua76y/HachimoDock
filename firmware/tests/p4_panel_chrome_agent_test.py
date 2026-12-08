@@ -30,6 +30,7 @@ def test_side_rail_names_the_followed_agent_and_uses_the_agent_badge(tmp_path):
     helper = static_function(source, "agent_display_name")
     accent = static_function(source, "agent_accent")
     badge = static_function(source, "draw_agent_badge")
+    action_label = static_function(source, "action_display_label")
     redraw = static_function(source, "redraw")
     harness = f'''\
 #include <assert.h>
@@ -68,6 +69,7 @@ static bool pet_p4_input_action_for(const char *event,char *action,unsigned long
 {helper}
 {accent}
 {badge}
+{action_label}
 {redraw}
 static void clear(void){{drawn_count=framed_count=0;}}
 static int contains(const char *value){{for(int i=0;i<drawn_count;i++)if(strcmp(drawn[i],value)==0)return i;return -1;}}

@@ -82,3 +82,5 @@ void pet_p4_input_get_joystick_snapshot(pet_p4_input_joystick_snapshot_t *snapsh
 
 /* 查询某事件当前绑定的动作名（未绑定返回 false）。侧栏用它显示真实配置。 */
 bool pet_p4_input_action_for(const char *event, char *out, size_t out_size);
+/* 配置变更代次（每次加载/同步/重置按键配置递增），供侧栏检测并立即重绘。 */
+unsigned int pet_p4_input_config_generation(void);

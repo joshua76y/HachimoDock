@@ -158,6 +158,7 @@ typedef struct {
 static const char *TAG = "pet-p4-input";
 static QueueHandle_t g_event_queue;
 static pet_p4_input_config_t g_config;
+static atomic_uint g_config_generation = 1;
 static atomic_uint g_dropped_events;
 static unsigned int g_event_sequence;
 static adc_oneshot_unit_handle_t g_joystick_adc;
@@ -654,6 +655,7 @@ static void load_persisted_config(void) {
   } else if (err != ESP_ERR_NVS_NOT_FOUND) {
     ESP_LOGW(TAG, "ignored invalid input config: %s", esp_err_to_name(err));
   }
+  atomic_fetch_add_explicit(&g_config_generation, 1, memory_order_release);
 }
 
 static pet_p4_input_binding_t *find_binding(pet_p4_input_config_t *config, const char *event);
@@ -664,6 +666,10 @@ bool pet_p4_input_action_for(const char *event, char *out, size_t out_size) {
   if (!binding) return false;
   copy_text(out, out_size, binding->action);
   return true;
+}
+
+unsigned int pet_p4_input_config_generation(void) {
+  return atomic_load_explicit(&g_config_generation, memory_order_acquire);
 }
 
 static pet_p4_input_binding_t *find_binding(pet_p4_input_config_t *config, const char *event) {
@@ -797,6 +803,7 @@ bool pet_p4_input_handle_config(
     return false;
   }
   g_config = *next;
+  atomic_fetch_add_explicit(&g_config_generation, 1, memory_order_release);
   free(next);
   send_config_ack(
     send_line,
@@ -1216,7 +1223,10 @@ esp_err_t pet_p4_input_reset_config(void) {
   static pet_p4_input_config_t defaults; /* 静态：同上 */
   load_default_config(&defaults);
   esp_err_t err = persist_config(&defaults);
-  if (err == ESP_OK) g_config = defaults;
+  if (err == ESP_OK) {
+    g_config = defaults;
+    atomic_fetch_add_explicit(&g_config_generation, 1, memory_order_release);
+  }
   return err;
 }
 
@@ -2097,6 +2107,12 @@ static void process_button_event(
     snprintf(event_name, sizeof(event_name), "%s.hold", prefix);
     const pet_p4_input_binding_t *binding = active_binding(event_name);
     if (binding && strcmp(binding->action, "disabled") != 0) {
+      /* Only voice_ptt uses hold_end (release to stop recording). Other actions
+       * bound to button.4.hold must fire once on hold_start, never twice on release. */
+      if (event->gesture == PET_P4_INPUT_GESTURE_HOLD_END
+          && strcmp(binding->action, "voice_ptt") != 0) {
+        return;
+      }
       dispatch_binding_event(
         state,
         send_line,
