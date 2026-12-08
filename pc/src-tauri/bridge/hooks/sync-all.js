@@ -36,6 +36,12 @@ function syncAllHooks(options = {}) {
   if (options.syncAntigravity === true) {
     run("antigravity", () => require("./antigravity-install.js").syncAntigravityHooks());
   }
+  if (options.syncCodex === true) {
+    run("codex", () => require("./codex-install.js").syncCodexHooks());
+  }
+  if (options.syncGeminiMcp === true) {
+    run("gemini-app", () => require("./gemini-mcp-install.js").syncGeminiMcp());
+  }
 
   return outcomes;
 

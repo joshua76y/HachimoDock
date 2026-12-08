@@ -53,6 +53,7 @@
 #include "cJSON.h"
 #include "pet_p4_json_source.h"
 #include "pet_p4_nes.h"
+#include "pet_p4_sd.h"
 #include "mbedtls/base64.h"
 #include "bsp/display.h"
 #include "esp_app_desc.h"
@@ -5112,6 +5113,92 @@ bool pet_p4_handle_line_with_reply(
       taskEXIT_CRITICAL(&g_wall_clock_lock);
     }
     send_protocol_ack_if_requested(send_line, ctx, topic, payload);
+  } else if (strcmp(topic, "nes/rom-list") == 0
+             || strcmp(topic, "nes/rom-upload-begin") == 0
+             || strcmp(topic, "nes/rom-upload-chunk") == 0
+             || strcmp(topic, "nes/rom-upload-commit") == 0
+             || strcmp(topic, "nes/rom-delete") == 0) {
+    const char *req_id = json_string(payload, "requestId");
+    char err_msg[96] = {0};
+    bool ok = false;
+    const char *action = "list";
+    cJSON *ack_root = cJSON_CreateObject();
+    cJSON *ack_payload = cJSON_CreateObject();
+    if (strcmp(topic, "nes/rom-list") == 0) {
+      action = "list";
+      bool mounted = pet_p4_sd_mounted();
+      if (mounted) {
+        (void)mkdir("/sdcard/hachimo", 0777);
+        (void)mkdir("/sdcard/hachimo/NES", 0777);
+        (void)pet_p4_nes_scan_roms();
+      }
+      ok = true;
+      if (ack_payload) {
+        cJSON_AddBoolToObject(ack_payload, "sdMounted", mounted);
+        cJSON_AddNumberToObject(ack_payload, "freeBytes", (double)pet_p4_sd_free_bytes());
+        cJSON_AddNumberToObject(ack_payload, "capacityBytes", (double)pet_p4_sd_capacity_bytes());
+        cJSON_AddBoolToObject(ack_payload, "nesActive", pet_p4_nes_active());
+        cJSON *items = cJSON_CreateArray();
+        unsigned count = mounted ? pet_p4_nes_rom_count() : 0;
+        for (unsigned i = 0; i < count; i++) {
+          const pet_nes_rom_entry_t *e = pet_p4_nes_rom_at(i);
+          if (!e) continue;
+          const char *slash = strrchr(e->path, '/');
+          const char *fname = slash ? slash + 1 : e->name;
+          cJSON *it = cJSON_CreateObject();
+          if (it) {
+            cJSON_AddStringToObject(it, "name", fname);
+            cJSON_AddNumberToObject(it, "size", (double)e->bytes);
+            cJSON_AddItemToArray(items, it);
+          }
+        }
+        cJSON_AddItemToObject(ack_payload, "items", items);
+      }
+    } else if (strcmp(topic, "nes/rom-upload-begin") == 0) {
+      action = "begin";
+      const char *name = json_string(payload, "name");
+      const cJSON *sz = cJSON_GetObjectItemCaseSensitive(payload, "size");
+      uint32_t size = cJSON_IsNumber(sz) && sz->valuedouble > 0 ? (uint32_t)sz->valuedouble : 0;
+      ok = pet_p4_nes_rom_upload_begin(name, size, err_msg, sizeof(err_msg));
+    } else if (strcmp(topic, "nes/rom-upload-chunk") == 0) {
+      action = "chunk";
+      const cJSON *sq = cJSON_GetObjectItemCaseSensitive(payload, "seq");
+      uint32_t seq = cJSON_IsNumber(sq) && sq->valuedouble >= 0 ? (uint32_t)sq->valuedouble : 0;
+      const char *b64 = json_string(payload, "data");
+      static uint8_t dec_buf[2304];
+      size_t dec_len = 0;
+      if (b64 && b64[0] && mbedtls_base64_decode(dec_buf, sizeof(dec_buf), &dec_len,
+                                                 (const unsigned char *)b64, strlen(b64)) == 0) {
+        ok = pet_p4_nes_rom_upload_chunk(seq, dec_buf, dec_len, err_msg, sizeof(err_msg));
+      } else {
+        snprintf(err_msg, sizeof(err_msg), "invalid base64 chunk");
+      }
+      if (ack_payload) cJSON_AddNumberToObject(ack_payload, "seq", (double)seq);
+    } else if (strcmp(topic, "nes/rom-upload-commit") == 0) {
+      action = "commit";
+      ok = pet_p4_nes_rom_upload_commit(err_msg, sizeof(err_msg));
+      if (ack_payload) cJSON_AddNumberToObject(ack_payload, "romCount", (double)pet_p4_nes_rom_count());
+    } else if (strcmp(topic, "nes/rom-delete") == 0) {
+      action = "delete";
+      const char *name = json_string(payload, "name");
+      ok = pet_p4_nes_rom_delete(name, err_msg, sizeof(err_msg));
+      if (ack_payload) cJSON_AddNumberToObject(ack_payload, "romCount", (double)pet_p4_nes_rom_count());
+    }
+    if (ack_root && ack_payload) {
+      cJSON_AddStringToObject(ack_root, "topic", "nes/rom-ack");
+      cJSON_AddStringToObject(ack_payload, "requestId", req_id ? req_id : "");
+      cJSON_AddStringToObject(ack_payload, "action", action);
+      cJSON_AddBoolToObject(ack_payload, "ok", ok);
+      if (!ok && err_msg[0]) cJSON_AddStringToObject(ack_payload, "error", err_msg);
+      cJSON_AddItemToObject(ack_root, "payload", ack_payload);
+      char *line = cJSON_PrintUnformatted(ack_root);
+      if (line && send_line) send_line(line, ctx);
+      cJSON_free(line);
+      cJSON_Delete(ack_root);
+    } else {
+      cJSON_Delete(ack_root);
+      cJSON_Delete(ack_payload);
+    }
   } else if (strcmp(topic, "control/apply-wifi") == 0) {
     /* PC 端 usb_apply_wifi(ssid, psk) 现成通道；上游原本只回 unsupported_topic。
      * 凭据落 NVS，并立即连 WiFi（已 init 过则只换配置重连）。 */

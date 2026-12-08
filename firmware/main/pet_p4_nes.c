@@ -37,6 +37,7 @@ void pet_infones_set_audio_sink(void (*sink)(short));
 #include <string.h>
 #include <dirent.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 static const char *TAG = "pet_nes";
 
@@ -875,4 +876,176 @@ pet_nes_diag_t pet_p4_nes_diagnostics(void)
     d.last_error = s_last_error;
     d.frames = s_frame_index;
     return d;
+}
+
+/* --------------------- TF-card NES ROM management ------------------------ */
+static FILE *s_upload_fp;
+static char s_upload_name[128];
+static uint32_t s_upload_expected;
+static uint32_t s_upload_written;
+static uint32_t s_upload_seq;
+static uint8_t s_upload_head[4];
+
+static bool valid_nes_rom_basename(const char *name)
+{
+    if (!name || !name[0]) return false;
+    size_t len = strlen(name);
+    if (len < 5 || len >= sizeof(s_upload_name) - 1) return false;
+    if (name[0] == '.' || strchr(name, '/') || strchr(name, '\\') || strstr(name, "..")) return false;
+    for (size_t i = 0; i < len; i++) {
+        unsigned char ch = (unsigned char)name[i];
+        if (ch < 0x20 || ch == 0x7f || ch == '"' || ch == ':' || ch == '*' || ch == '?' || ch == '<' || ch == '>' || ch == '|') {
+            return false;
+        }
+    }
+    return is_nes_ext(name);
+}
+
+static bool ensure_nes_rom_dir(char *err, size_t err_size)
+{
+    if (!pet_p4_sd_mounted()) {
+        snprintf(err, err_size, "TF card not mounted");
+        return false;
+    }
+    (void)mkdir("/sdcard/hachimo", 0777);
+    (void)mkdir(PET_NES_ROM_DIR, 0777);
+    return true;
+}
+
+void pet_p4_nes_rom_upload_abort(void)
+{
+    if (s_upload_fp) {
+        fclose(s_upload_fp);
+        s_upload_fp = NULL;
+    }
+    unlink(PET_NES_ROM_DIR "/.upload.tmp");
+    s_upload_name[0] = '\0';
+    s_upload_expected = 0;
+    s_upload_written = 0;
+    s_upload_seq = 0;
+    memset(s_upload_head, 0, sizeof(s_upload_head));
+}
+
+bool pet_p4_nes_rom_upload_begin(const char *name, uint32_t size, char *err, size_t err_size)
+{
+    pet_p4_nes_rom_upload_abort();
+    if (s_active) {
+        snprintf(err, err_size, "exit NES emulator before managing ROMs");
+        return false;
+    }
+    if (!ensure_nes_rom_dir(err, err_size)) return false;
+    if (!valid_nes_rom_basename(name)) {
+        snprintf(err, err_size, "invalid .nes file name");
+        return false;
+    }
+    if (size < 16 || size > PET_NES_ROM_MAX) {
+        snprintf(err, err_size, "ROM size out of range (16..%u bytes)", (unsigned)PET_NES_ROM_MAX);
+        return false;
+    }
+    s_upload_fp = fopen(PET_NES_ROM_DIR "/.upload.tmp", "wb");
+    if (!s_upload_fp) {
+        snprintf(err, err_size, "cannot open temp file on TF card");
+        return false;
+    }
+    snprintf(s_upload_name, sizeof(s_upload_name), "%s", name);
+    s_upload_expected = size;
+    s_upload_written = 0;
+    s_upload_seq = 0;
+    memset(s_upload_head, 0, sizeof(s_upload_head));
+    return true;
+}
+
+bool pet_p4_nes_rom_upload_chunk(uint32_t seq, const uint8_t *data, size_t len, char *err, size_t err_size)
+{
+    if (!s_upload_fp || !data || len == 0) {
+        snprintf(err, err_size, "no active ROM upload");
+        return false;
+    }
+    if (seq != s_upload_seq) {
+        snprintf(err, err_size, "unexpected chunk seq %u (expected %u)", (unsigned)seq, (unsigned)s_upload_seq);
+        return false;
+    }
+    if (s_upload_written + (uint32_t)len > s_upload_expected) {
+        pet_p4_nes_rom_upload_abort();
+        snprintf(err, err_size, "ROM upload exceeds declared size");
+        return false;
+    }
+    for (size_t i = 0; i < len && s_upload_written + (uint32_t)i < 4u; i++) {
+        s_upload_head[s_upload_written + (uint32_t)i] = data[i];
+    }
+    if (fwrite(data, 1, len, s_upload_fp) != len) {
+        pet_p4_nes_rom_upload_abort();
+        snprintf(err, err_size, "TF card write failed");
+        return false;
+    }
+    s_upload_written += (uint32_t)len;
+    s_upload_seq += 1;
+    return true;
+}
+
+bool pet_p4_nes_rom_upload_commit(char *err, size_t err_size)
+{
+    if (!s_upload_fp) {
+        snprintf(err, err_size, "no active ROM upload");
+        return false;
+    }
+    if (s_upload_written != s_upload_expected) {
+        pet_p4_nes_rom_upload_abort();
+        snprintf(err, err_size, "incomplete ROM upload");
+        return false;
+    }
+    if (memcmp(s_upload_head, "NES\x1a", 4) != 0) {
+        pet_p4_nes_rom_upload_abort();
+        snprintf(err, err_size, "invalid iNES header (missing NES\\x1a magic)");
+        return false;
+    }
+    fflush(s_upload_fp);
+    fsync(fileno(s_upload_fp));
+    fclose(s_upload_fp);
+    s_upload_fp = NULL;
+
+    char final_path[288];
+    int n = snprintf(final_path, sizeof(final_path), "%s/%s", PET_NES_ROM_DIR, s_upload_name);
+    if (n < 0 || (size_t)n >= sizeof(final_path)) {
+        pet_p4_nes_rom_upload_abort();
+        snprintf(err, err_size, "ROM path too long");
+        return false;
+    }
+    unlink(final_path);
+    if (rename(PET_NES_ROM_DIR "/.upload.tmp", final_path) != 0) {
+        pet_p4_nes_rom_upload_abort();
+        snprintf(err, err_size, "rename ROM on TF card failed");
+        return false;
+    }
+    s_upload_name[0] = '\0';
+    s_upload_expected = 0;
+    s_upload_written = 0;
+    s_upload_seq = 0;
+    (void)pet_p4_nes_scan_roms();
+    return true;
+}
+
+bool pet_p4_nes_rom_delete(const char *name, char *err, size_t err_size)
+{
+    if (s_active) {
+        snprintf(err, err_size, "exit NES emulator before deleting ROMs");
+        return false;
+    }
+    if (!ensure_nes_rom_dir(err, err_size)) return false;
+    if (!valid_nes_rom_basename(name)) {
+        snprintf(err, err_size, "invalid .nes file name");
+        return false;
+    }
+    char full_path[288];
+    int n = snprintf(full_path, sizeof(full_path), "%s/%s", PET_NES_ROM_DIR, name);
+    if (n < 0 || (size_t)n >= sizeof(full_path)) {
+        snprintf(err, err_size, "ROM path too long");
+        return false;
+    }
+    if (unlink(full_path) != 0) {
+        snprintf(err, err_size, "ROM not found or delete failed");
+        return false;
+    }
+    (void)pet_p4_nes_scan_roms();
+    return true;
 }

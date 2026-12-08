@@ -91,6 +91,13 @@ typedef struct {
 } pet_nes_diag_t;
 pet_nes_diag_t pet_p4_nes_diagnostics(void);
 
+/* TF-card NES ROM management over USB/TCP protocol (/sdcard/hachimo/NES/). */
+bool pet_p4_nes_rom_upload_begin(const char *name, uint32_t size, char *err, size_t err_size);
+bool pet_p4_nes_rom_upload_chunk(uint32_t seq, const uint8_t *data, size_t len, char *err, size_t err_size);
+bool pet_p4_nes_rom_upload_commit(char *err, size_t err_size);
+void pet_p4_nes_rom_upload_abort(void);
+bool pet_p4_nes_rom_delete(const char *name, char *err, size_t err_size);
+
 #ifdef __cplusplus
 }
 #endif
