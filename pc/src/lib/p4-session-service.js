@@ -40,6 +40,8 @@ const GENERIC_SESSION_TITLES = new Set([
   "Codex 会话",
   "MiMoCode 会话",
   "WorkBuddy 会话",
+  "Antigravity 会话",
+  "Gemini App 会话",
   "OpenClaw 会话",
 ]);
 

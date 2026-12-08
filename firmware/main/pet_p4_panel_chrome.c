@@ -186,6 +186,8 @@ static const char *agent_display_name(const char *agent) {
   if (!strcmp(agent, "mimocode")) return "MIMOCODE";
   if (!strcmp(agent, "deepseek-harness")) return "DEEPSEEK";
   if (!strcmp(agent, "workbuddy")) return "WORKBUDDY";
+  if (!strcmp(agent, "antigravity")) return "ANTIGRAVITY";
+  if (!strcmp(agent, "gemini-app")) return "GEMINI";
   return "AGENT";
 }
 
@@ -195,6 +197,8 @@ static uint16_t agent_accent(const char *agent) {
   if (!strcmp(agent ? agent : "", "openclaw")) return C_KEY_BLUE;
   if (!strcmp(agent ? agent : "", "deepseek-harness")) return C_KEY_YELLOW;
   if (!strcmp(agent ? agent : "", "workbuddy")) return C_KEY_GREEN;
+  if (!strcmp(agent ? agent : "", "antigravity")) return C_KEY_BLUE;
+  if (!strcmp(agent ? agent : "", "gemini-app")) return C_ACCENT;
   return C_DIM;
 }
 

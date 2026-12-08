@@ -318,7 +318,14 @@ class AgentSessionBus {
           }
           return session;
         });
-        if (agentId === "claude-code" || agentId === "codex" || agentId === "mimocode" || agentId === "workbuddy") {
+        if (
+          agentId === "claude-code"
+          || agentId === "codex"
+          || agentId === "mimocode"
+          || agentId === "workbuddy"
+          || agentId === "antigravity"
+          || agentId === "gemini-app"
+        ) {
           for (const status of Array.isArray(statuses) ? statuses : []) {
             const id = normalizeStatusId(status?.id);
             if (!id || seen.has(id)) continue;
@@ -327,9 +334,18 @@ class AgentSessionBus {
             const displayTitle = typeof status.displayTitle === "string"
               ? status.displayTitle.trim()
               : "";
+            const defaultTitle = agentId === "workbuddy"
+              ? "WorkBuddy 会话"
+              : agentId === "mimocode"
+                ? "MiMoCode 会话"
+                : agentId === "antigravity"
+                  ? "Antigravity 会话"
+                  : agentId === "gemini-app"
+                    ? "Gemini App"
+                    : "Claude 会话";
             const title = agentId === "codex"
               ? [statusTitle, displayTitle].find((value) => value && value !== "Codex 会话") || ""
-              : statusTitle || displayTitle || (agentId === "workbuddy" ? "WorkBuddy 会话" : agentId === "mimocode" ? "MiMoCode 会话" : "Claude 会话");
+              : statusTitle || displayTitle || defaultTitle;
             const resolvedDisplayTitle = agentId === "codex" && displayTitle === "Codex 会话"
               ? title
               : displayTitle || title;

@@ -1712,9 +1712,9 @@ function publishClawdState(config, payload) {
       cwd: typeof payload.cwd === "string" ? payload.cwd : "",
       transcriptPath: typeof payload.transcript_path === "string" ? payload.transcript_path : "",
     } : undefined,
-    messages: source === "claude-code" || source === "mimocode" ? {
+    messages: source === "claude-code" || source === "mimocode" || source === "antigravity" || source === "gemini-app" ? {
       lastUser: compactHookText(payload.prompt || payload.last_user_message, 1200),
-      lastAgent: compactHookText(payload.last_assistant_message, 2400),
+      lastAgent: compactHookText(payload.last_assistant_message || payload.display_content, 2400),
     } : undefined,
     detail: typeof payload.tool_name === "string" ? { toolName: payload.tool_name } : undefined,
     host: typeof payload.host === "string" ? payload.host : undefined,
@@ -2523,6 +2523,8 @@ async function main() {
       OpenClawAdapter,
       MiMoCodeAdapter,
       WorkBuddyAdapter,
+      AntigravityAdapter,
+      GeminiAppAdapter,
       DshAdapter,
     } = busModule;
     const busLog = (level, message, details) => log(level, `bus :: ${message}`, details);
@@ -2532,6 +2534,8 @@ async function main() {
       new OpenClawAdapter({ log: busLog }),
       new MiMoCodeAdapter({ log: busLog }),
       new WorkBuddyAdapter({ log: busLog }),
+      new AntigravityAdapter({ log: busLog }),
+      new GeminiAppAdapter({ log: busLog }),
       new DshAdapter({ log: busLog }),
     ];
     agentBus = createAgentSessionBus({

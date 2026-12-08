@@ -5373,6 +5373,12 @@ bool pet_p4_miniapp_sync_stats(const pet_p4_stats_model_t *stats) {
     agent_label = "MiMoCode";
   } else if (strcmp(stats->source, "openclaw") == 0) {
     agent_label = "OpenClaw";
+  } else if (strcmp(stats->source, "workbuddy") == 0) {
+    agent_label = "WorkBuddy";
+  } else if (strcmp(stats->source, "antigravity") == 0) {
+    agent_label = "Antigravity";
+  } else if (strcmp(stats->source, "gemini-app") == 0) {
+    agent_label = "Gemini App";
   } else {
     agent_label = stats->source[0] ? stats->source : "Agent";
   }
