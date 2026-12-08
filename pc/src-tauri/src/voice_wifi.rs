@@ -92,24 +92,40 @@ impl VoiceWifiReceiver {
         let sessions = Arc::new(AtomicU64::new(0));
         let bytes = Arc::new(AtomicU64::new(0));
         let dropped = Arc::new(AtomicU64::new(0));
+        let active_conns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let on_clip = Arc::new(on_clip);
 
-        let (run_flag, session_counter, byte_counter, drop_counter) = (
+        let (run_flag, session_counter, byte_counter, drop_counter, active_counter) = (
             running.clone(),
             sessions.clone(),
             bytes.clone(),
             dropped.clone(),
+            active_conns.clone(),
         );
 
         std::thread::spawn(move || {
+            const MAX_CONCURRENT_WIFI_AUDIO_CONNS: usize = 4;
             while run_flag.load(Ordering::SeqCst) {
                 match listener.accept() {
                     Ok((stream, _addr)) => {
+                        let prev = active_counter.fetch_add(1, Ordering::SeqCst);
+                        if prev >= MAX_CONCURRENT_WIFI_AUDIO_CONNS {
+                            active_counter.fetch_sub(1, Ordering::SeqCst);
+                            drop_counter.fetch_add(1, Ordering::SeqCst);
+                            drop(stream);
+                            continue;
+                        }
                         let on_clip = on_clip.clone();
                         let session_counter = session_counter.clone();
                         let byte_counter = byte_counter.clone();
                         let drop_counter = drop_counter.clone();
+                        let active_counter = active_counter.clone();
                         std::thread::spawn(move || {
+                            struct Guard(Arc<std::sync::atomic::AtomicUsize>);
+                            impl Drop for Guard {
+                                fn drop(&mut self) { self.0.fetch_sub(1, Ordering::SeqCst); }
+                            }
+                            let _guard = Guard(active_counter);
                             session_counter.fetch_add(1, Ordering::SeqCst);
                             handle_connection(stream, on_clip, byte_counter, drop_counter);
                         });

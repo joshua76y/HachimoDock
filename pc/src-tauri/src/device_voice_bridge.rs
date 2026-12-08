@@ -269,8 +269,10 @@ fn create_draft(app: &tauri::AppHandle, text: &str, agent_id: &str, target: Opti
         at_ms: stamp,
         target,
     };
-    let mut guard = VOICE_DRAFT.lock().map_err(|_| "语音草稿状态不可用".to_string())?;
-    *guard = Some(draft.clone());
+    {
+        let mut guard = VOICE_DRAFT.lock().map_err(|_| "语音草稿状态不可用".to_string())?;
+        *guard = Some(draft.clone());
+    }
     emit_voice_event(
         app,
         "voice-draft-ready",
@@ -287,17 +289,15 @@ fn create_draft(app: &tauri::AppHandle, text: &str, agent_id: &str, target: Opti
         draft.agent_id,
         draft.text.chars().count()
     ));
-    drop(guard);
     Ok(draft)
 }
 
 pub fn clear_draft(app: &tauri::AppHandle, reason: &str) {
-    if let Ok(mut guard) = VOICE_DRAFT.lock() {
-      if guard.take().is_some() {
+    let removed = VOICE_DRAFT.lock().ok().and_then(|mut guard| guard.take()).is_some();
+    if removed {
         notify_device_draft(app, false, reason);
         emit_voice_event(app, "voice-draft-cleared", serde_json::json!({"reason": reason}));
         bridge_log(&format!("voice draft cleared: {reason}"));
-      }
     }
 }
 
@@ -315,8 +315,10 @@ fn validate_draft_submission(draft: &VoiceDraft, current: &str, now: u128) -> Re
 }
 
 pub fn submit_draft(app: &tauri::AppHandle) -> Result<serde_json::Value, String> {
-    let mut guard = VOICE_DRAFT.lock().map_err(|_| "语音草稿状态不可用".to_string())?;
-    let draft = guard.take().ok_or_else(|| "没有待发送的语音草稿".to_string())?;
+    let draft = {
+        let mut guard = VOICE_DRAFT.lock().map_err(|_| "语音草稿状态不可用".to_string())?;
+        guard.take().ok_or_else(|| "没有待发送的语音草稿".to_string())?
+    };
     let current = followed_agent_id();
     if let Err((reason, error)) = validate_draft_submission(&draft, &current, now_ms()) {
         notify_device_draft(app, false, reason);
@@ -337,7 +339,6 @@ pub fn submit_draft(app: &tauri::AppHandle) -> Result<serde_json::Value, String>
     ));
     notify_device_draft(app, false, "submitting");
     emit_voice_event(app, "voice-draft-cleared", serde_json::json!({"reason": "submitting"}));
-    drop(guard);
     // Agent 注入可能耗时数分钟（CLI 冷启动 + 整轮回复）。同步等待会让
     // 「发送」按钮和摇杆手势卡死，因此后台执行，结果经事件回报前端。
     let app = app.clone();

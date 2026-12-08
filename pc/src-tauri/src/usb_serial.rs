@@ -3245,9 +3245,10 @@ impl UsbSerialManager {
         // 否则一条迟到的通知可能把草稿投到已切走的 Agent（隔离性）。
         if payload["active"].as_bool() == Some(true) {
             if let Ok(scope) = self.follow_scope.lock() {
-                if let Some(scope) = scope.as_ref() {
+                if let Some(scope) = scope.as_ref().filter(|s| s.generation == generation && s.board == board) {
                     let agent = payload["agentId"].as_str().unwrap_or_default();
-                    if agent.is_empty() || scope.agent != agent {
+                    let normalized = crate::normalize_agent_id(agent);
+                    if normalized.as_deref() != Some(scope.agent.as_str()) {
                         return Err("voice draft target is not the followed agent".into());
                     }
                 }
@@ -3641,7 +3642,10 @@ impl UsbSerialManager {
             if let Some(scope) = scope.as_mut().filter(|s| s.generation == conn.connection_id && s.board == conn.board_device_id) {
                 if next_follow.is_some() { scope.submitted = true; }
                 if topic == "session/current" {
-                    scope.session = payload["sessionId"].as_str().filter(|id| !id.is_empty() && *id != "auto").map(str::to_owned);
+                    let payload_agent = payload["agentId"].as_str().and_then(crate::normalize_agent_id);
+                    if payload_agent.is_none() || payload_agent.as_deref() == Some(scope.agent.as_str()) {
+                        scope.session = payload["sessionId"].as_str().filter(|id| !id.is_empty() && *id != "auto").map(str::to_owned);
+                    }
                 }
             }
         }

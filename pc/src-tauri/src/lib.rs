@@ -726,20 +726,26 @@ fn device_uses_joystick_confirmation(agent_id: &str) -> bool {
 }
 
 fn device_voice_platform_block_reason(agent_id: &str, is_macos: bool) -> Option<&'static str> {
-    (agent_id == "mimocode" && !is_macos).then_some(
-        "MiMoCode 的按键语音输入目前仅支持 macOS 终端；当前系统可使用状态跟随与设备实时对话。",
-    )
+    if is_macos {
+        return None;
+    }
+    match agent_id {
+        "mimocode" => Some("MiMoCode 的按键语音输入目前仅支持 macOS 终端；当前系统可使用状态跟随与设备实时对话。"),
+        "antigravity" => Some("Antigravity 的按键语音输入目前仅支持 macOS 窗口光标写入；当前系统可使用状态跟随、设备审批与提问弹窗。"),
+        "gemini-app" => Some("Gemini App 的按键语音输入目前仅支持 macOS 窗口光标写入；当前系统可使用 MCP 气泡与提问弹窗。"),
+        _ => None,
+    }
 }
 
 fn visible_composer_agent_label(agent_id: &str) -> &'static str {
-    if agent_id == "workbuddy" {
-        "WorkBuddy"
-    } else if agent_id == "deepseek-harness" {
-        "DeepSeek"
-    } else if agent_id == "claude-code" {
-        "Claude"
-    } else {
-        "ChatGPT（Codex）"
+    match agent_id {
+        "workbuddy" => "WorkBuddy",
+        "deepseek-harness" => "DeepSeek",
+        "claude-code" => "Claude",
+        "antigravity" => "Antigravity",
+        "gemini-app" => "Gemini App",
+        "mimocode" => "MiMoCode",
+        _ => "ChatGPT（Codex）",
     }
 }
 
@@ -1724,11 +1730,12 @@ fn finalize_device_voice_final(
             );
             return;
         };
+        let label_for_thread = label.to_string();
         thread::spawn(move || {
             if !device_voice_target_is_current(&context) {
                 cancel_device_voice_context(
                     &context,
-                    "voice target changed before MiMoCode draft insertion",
+                    &format!("voice target changed before {label_for_thread} draft insertion"),
                 );
                 return;
             }
@@ -1753,7 +1760,7 @@ fn finalize_device_voice_final(
                     revision,
                     &text,
                     &error,
-                    "MiMoCode 当前光标草稿写入失败",
+                    &format!("{label_for_thread} 当前光标草稿写入失败"),
                     "FOCUSED_TEXT_INPUT_FAILED",
                 ),
             }
@@ -2138,14 +2145,14 @@ fn confirm_pending_device_voice_draft(topic: &str, payload: &serde_json::Value) 
                 }
                 Ok(()) => cancel_device_voice_context(
                     &context,
-                    "voice target changed during MiMoCode draft confirmation",
+                    &format!("voice target changed during {label} draft confirmation"),
                 ),
                 Err(error) => report_device_voice_delivery_failure(
                     &context,
                     revision,
                     &text,
                     &error,
-                    "MiMoCode 确认键发送失败，语音草稿未自动重发",
+                    &format!("{label} 确认键发送失败，语音草稿未自动重发"),
                     "FOCUSED_TEXT_SUBMIT_FAILED",
                 ),
             },
@@ -5678,24 +5685,6 @@ fn is_allowed_button_config_event(event: &str) -> bool {
             | "button.b.long_press"
             | "button.b.hold"
             | "button.encoder.short_press"
-            | "button.1.short_press"
-            | "button.1.long_press"
-            | "button.1.hold"
-            | "button.2.short_press"
-            | "button.2.long_press"
-            | "button.2.hold"
-            | "button.3.short_press"
-            | "button.3.long_press"
-            | "button.3.hold"
-            | "button.4.short_press"
-            | "button.4.long_press"
-            | "button.4.hold"
-            | "button.k.short_press"
-            | "button.k.long_press"
-            | "button.k.hold"
-            | "button.b.short_press"
-            | "button.b.long_press"
-            | "button.b.hold"
             | "button.encoder.long_press"
             | "knob.rotate_cw / knob.rotate_ccw"
             | "screen.region.tap"

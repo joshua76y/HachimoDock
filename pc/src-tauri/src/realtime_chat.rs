@@ -201,6 +201,16 @@ fn refresh_device_stop_metadata(session:&Session){
     let confirmed=session.audio_requests.lock().map(|r|r.stopped()).unwrap_or(false);
     if confirmed&&session.cancelled.load(Ordering::SeqCst){
         if let Ok(mut status)=session.status.lock(){status.active=false;status.state="ended".into();status.device_stop_state="acknowledged_idle_observed".into();}
+        return;
+    }
+    if session.cancelled.load(Ordering::SeqCst)&&session.transport.is_some()&&!transport_current(session){
+        if let Ok(mut status)=session.status.lock(){
+            if status.state=="stop_unconfirmed"{
+                status.active=false;
+                status.state="ended".into();
+                status.device_stop_state="transport_replaced".into();
+            }
+        }
     }
 }
 fn active_session()->Option<Arc<Session>>{
@@ -567,7 +577,8 @@ fn realtime_entry_context(context: &str) -> bool {
 
 pub fn handle_input_event(app: &AppHandle, payload: &Value) -> bool {
     if let Some(session) = active_session() {
-        if payload.get("boardDeviceId").and_then(Value::as_str) == Some(session.board_device_id.as_str()) {
+        if (session.transport.is_none() || transport_current(&session))
+            && payload.get("boardDeviceId").and_then(Value::as_str) == Some(session.board_device_id.as_str()) {
             if payload.get("action").and_then(Value::as_str) == Some(ACTION_ID) { request_stop(&session, "key"); }
             return true; // No Agent/session navigation or submission while realtime owns this board.
         }
@@ -723,7 +734,7 @@ pub fn start(app: &AppHandle, mut input: RealtimeChatStartInput) -> Result<Realt
                 finish(&app_clone, &usb, &session, &reason, &error).await;
             }
             _ = async {
-                while transport_current(&session) && !session.cancelled.load(Ordering::SeqCst) {
+                while transport_current(&session) {
                     // Status snapshot only; no serial reader, probe or command.
                     tokio::time::sleep(Duration::from_millis(100)).await;
                 }

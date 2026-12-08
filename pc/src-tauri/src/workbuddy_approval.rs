@@ -196,7 +196,13 @@ mod unix {
                 v.get("CommandLine").or_else(|| v.get("command")).and_then(Value::as_str)
             });
             let (question_text, detail_text) = if let Some(cmd) = command_text.filter(|s| !s.trim().is_empty()) {
-                (format!("命令: {}\n目录: {cwd}", cmd.trim()), String::new())
+                let compact = format!("命令: {}\n目录: {cwd}", cmd.trim());
+                if compact.len() <= 1024 {
+                    (compact, String::new())
+                } else {
+                    // Keep question within QuestionSession's 1024-byte cap and place long commands in detail (2048-byte budget).
+                    (format!("工作目录: {cwd}"), format!("命令: {}", cmd.trim()))
+                }
             } else {
                 (format!("工作目录: {cwd}"), format!("工具输入: {input_json}"))
             };
@@ -253,7 +259,11 @@ mod unix {
                 Err(mpsc::TryRecvError::Empty) => {}
             }
             let mut byte = [0u8; 1];
-            match (&stream).read(&mut byte) { Ok(0) | Ok(_) => break, Err(e) if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::TimedOut => {}, Err(_) => break }
+            match (&stream).read(&mut byte) {
+                Ok(0) | Ok(_) => break,
+                Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut | std::io::ErrorKind::Interrupted) => {},
+                Err(_) => break,
+            }
             std::thread::sleep(Duration::from_millis(40));
         }
         if let Ok(mut p) = pending().lock() { if p.as_ref().is_some_and(|p| p.id == id) { p.take(); } }
@@ -501,7 +511,7 @@ mod unix {
                 let screen = model.screen().unwrap();
                 let rev = screen["revision"].as_u64().unwrap();
                 if screen["kind"] == "option" {
-                    assert!(pages > 20);
+                    assert!(pages >= 5);
                     model.apply_action("wb-test", "s", rev, "select").unwrap();
                     let rev = model.screen().unwrap()["revision"].as_u64().unwrap();
                     let answer = model.apply_action("wb-test", "s", rev, "confirm").unwrap().unwrap();
