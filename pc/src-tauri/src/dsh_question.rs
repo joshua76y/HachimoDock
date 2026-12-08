@@ -303,24 +303,105 @@ fn split_pages(text: &str, max_bytes: usize) -> Result<Vec<String>, &'static str
     Ok(result)
 }
 
-// The P4 page buffer holds 96 UTF-8 bytes and draws two 464px lines.
-// At most 36 glyphs fits even with full-width 24px glyphs plus spacing.
-fn split_question_pages(text: &str) -> Result<Vec<String>, &'static str> {
-    let mut pages = Vec::new();
-    for part in split_pages(text, 96)? {
-        let mut start = 0;
-        let mut count = 0;
-        for (index, _) in part.char_indices() {
-            if count == 36 {
-                pages.push(part[start..index].to_owned());
-                start = index;
-                count = 0;
-            }
-            count += 1;
+fn is_cjk_break_after(ch: char) -> bool {
+    matches!(ch, '。' | '！' | '？' | '；' | '：' | '，' | '、' | '）' | '】' | '」' | '》' | '…')
+}
+
+fn is_ascii_break_after(ch: char) -> bool {
+    matches!(ch, ' ' | '\t' | ',' | ';' | ':' | '/' | '-' | '_' | ')' | ']' | '}')
+}
+
+fn find_natural_split(slice: &str, max_bytes: usize, max_chars: usize) -> usize {
+    let mut hard_end = 0;
+    let mut chars = 0;
+    let mut last_cjk_break = None;
+    let mut last_ascii_break = None;
+    let min_bytes = max_bytes * 45 / 100;
+    let min_chars = max_chars * 45 / 100;
+
+    for (idx, ch) in slice.char_indices() {
+        let next = idx + ch.len_utf8();
+        if next > max_bytes || chars >= max_chars {
+            break;
         }
-        if start < part.len() { pages.push(part[start..].to_owned()); }
+        hard_end = next;
+        chars += 1;
+        if ch == '\n' || ch == '\r' {
+            return next;
+        }
+        if next >= min_bytes || chars >= min_chars {
+            if is_cjk_break_after(ch) {
+                last_cjk_break = Some(next);
+            } else if is_ascii_break_after(ch) {
+                last_ascii_break = Some(next);
+            }
+        }
+    }
+    if hard_end == slice.len() {
+        return hard_end;
+    }
+    last_cjk_break.or(last_ascii_break).unwrap_or(hard_end)
+}
+
+// The expanded 600x448 P4 dialog renders up to 5-6 lines of crisp 16px text
+// across a 532px body panel (~320 UTF-8 bytes / ~120 glyphs per page), breaking
+// preferentially at newlines, CJK punctuation, or ASCII word/path boundaries.
+const P4_QUESTION_PAGE_MAX_BYTES: usize = 320;
+const P4_QUESTION_PAGE_MAX_CHARS: usize = 120;
+
+fn split_question_pages(text: &str) -> Result<Vec<String>, &'static str> {
+    if text.is_empty() {
+        return Ok(vec![String::new()]);
+    }
+    let mut pages = Vec::new();
+    let mut rest = text;
+    while !rest.is_empty() {
+        let mut take = find_natural_split(rest, P4_QUESTION_PAGE_MAX_BYTES, P4_QUESTION_PAGE_MAX_CHARS);
+        if take == 0 {
+            return Err("page too small");
+        }
+        // Keep multiple short lines together on the same page as long as they fit.
+        if rest[..take].ends_with('\n') && take < rest.len() {
+            let mut combined = take;
+            let mut line_count = 1usize;
+            while combined < rest.len() && line_count < 5 {
+                let rem = &rest[combined..];
+                let rem_bytes = P4_QUESTION_PAGE_MAX_BYTES.saturating_sub(combined);
+                let rem_chars = P4_QUESTION_PAGE_MAX_CHARS.saturating_sub(rest[..combined].chars().count());
+                if rem_bytes == 0 || rem_chars == 0 {
+                    break;
+                }
+                let next_take = find_natural_split(rem, rem_bytes, rem_chars);
+                if next_take == 0 {
+                    break;
+                }
+                combined += next_take;
+                line_count += 1;
+                if !rest[..combined].ends_with('\n') {
+                    break;
+                }
+            }
+            take = combined;
+        }
+        pages.push(rest[..take].to_owned());
+        rest = &rest[take..];
     }
     Ok(pages)
+}
+
+fn truncate_utf8_bytes(text: &str, max_bytes: usize) -> String {
+    let trimmed = text.trim();
+    if trimmed.len() <= max_bytes {
+        return trimmed.to_owned();
+    }
+    let mut end = 0;
+    for (idx, ch) in trimmed.char_indices() {
+        if idx + ch.len_utf8() > max_bytes {
+            break;
+        }
+        end = idx + ch.len_utf8();
+    }
+    trimmed[..end].to_owned()
 }
 
 fn display_title_and_body(title: &str, body: &str) -> String {
@@ -360,6 +441,7 @@ fn bounded_text<'a>(
     };
     if (required && text.trim().is_empty())
         || text.len() > limit
+        || text.matches('\n').count() > 256
         || text
             .chars()
             .any(|c| c.is_control() && c != '\n' && c != '\r' && c != '\t')
@@ -470,13 +552,53 @@ impl QuestionSession {
         let pages = self.presentation_pages()?;
         let p = pages.get(self.page).ok_or("invalid page")?;
         let q = &self.questions[self.current];
-        Ok(
-            json!({"requestId":self.request_id,"sessionId":self.session_id,
-            "questionIndex":self.current,"questionCount":self.questions.len(),
-            "pageIndex":self.page,"pageCount":pages.len(),"revision":self.revision,"kind":p.kind,"text":p.text,
-            "optionIndex":p.option_index,"optionCount":q.options.len(),"multiSelect":q.multi,
-            "selected":p.option_index.map(|i| q.selected[i]).unwrap_or(false)}),
-        )
+        let title_src = if !q.header.trim().is_empty() {
+            q.header.as_str()
+        } else {
+            q.text.as_str()
+        };
+        let title = truncate_utf8_bytes(title_src, 96);
+        let options: Vec<Value> = q
+            .options
+            .iter()
+            .enumerate()
+            .map(|(idx, (label, _))| {
+                json!({
+                    "label": truncate_utf8_bytes(label, 64),
+                    "selected": q.selected[idx],
+                })
+            })
+            .collect();
+        Ok(json!({
+            "requestId": self.request_id,
+            "sessionId": self.session_id,
+            "questionIndex": self.current,
+            "questionCount": self.questions.len(),
+            "pageIndex": self.page,
+            "pageCount": pages.len(),
+            "revision": self.revision,
+            "kind": p.kind,
+            "title": title,
+            "text": p.text,
+            "optionIndex": p.option_index,
+            "optionCount": q.options.len(),
+            "multiSelect": q.multi,
+            "selected": p.option_index.map(|i| q.selected[i]).unwrap_or(false),
+            "options": options,
+        }))
+    }
+
+    pub(crate) fn jump_to_option(&mut self, index: usize) -> Result<(), &'static str> {
+        let pages = self.presentation_pages()?;
+        let target_page = pages
+            .iter()
+            .position(|p| p.option_index == Some(index))
+            .ok_or("invalid option")?;
+        self.page = target_page;
+        if self.questions[self.current].multi {
+            self.select(index)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn next_page(&mut self) -> Result<(), &'static str> {
@@ -542,6 +664,11 @@ impl QuestionSession {
                 }
                 self.confirm()?
             },
+            pick if pick.starts_with("pick:") => {
+                let idx = pick[5..].parse::<usize>().map_err(|_| "invalid option")?;
+                self.jump_to_option(idx)?;
+                None
+            }
             _ => return Err("unknown question action"),
         };
         self.revision = next_revision;
@@ -632,7 +759,7 @@ mod tests {
         let first: Vec<_> = pages.iter().filter(|p| p.option_index == Some(0)).collect();
         assert!(first.len() > 1);
         assert_eq!(first.iter().map(|p| p.text.as_str()).collect::<String>(), format!("方案甲：{description}"));
-        assert!(first.iter().all(|p| p.kind == "option" && p.text.len() <= 96 && p.text.chars().count() <= 36));
+        assert!(first.iter().all(|p| p.kind == "option" && p.text.len() <= P4_QUESTION_PAGE_MAX_BYTES && p.text.chars().count() <= P4_QUESTION_PAGE_MAX_CHARS));
     }
 
     #[test]
@@ -670,7 +797,7 @@ mod tests {
         let pages: Vec<_> = q.presentation_pages().unwrap().into_iter().filter(|p| p.kind == "question").collect();
         assert!(pages.len() <= 2);
         assert_eq!(pages.iter().map(|p| p.text.as_str()).collect::<String>(), long_text);
-        assert!(pages.iter().all(|p| p.text.len() <= 96 && p.text.chars().count() <= 36));
+        assert!(pages.iter().all(|p| p.text.len() <= P4_QUESTION_PAGE_MAX_BYTES && p.text.chars().count() <= P4_QUESTION_PAGE_MAX_CHARS));
     }
 
     #[test]
@@ -757,7 +884,12 @@ mod tests {
         ] {
             assert!(body.contains(part));
         }
-        assert!(pages.iter().all(|page| page.text.len() <= 96 && page.text.chars().count() <= 36));
+        assert!(pages.iter().all(|page| page.text.len() <= P4_QUESTION_PAGE_MAX_BYTES && page.text.chars().count() <= P4_QUESTION_PAGE_MAX_CHARS));
+        let screen = q.screen().unwrap();
+        assert_eq!(screen["title"], "请确认");
+        assert_eq!(screen["options"].as_array().unwrap().len(), 2);
+        assert_eq!(screen["options"][0]["label"], "方案甲");
+        assert_eq!(screen["options"][1]["label"], "方案乙");
     }
 
     #[test]
@@ -804,5 +936,28 @@ mod tests {
         assert!(q.confirm().unwrap().is_none());
         q.select(0).unwrap();
         assert_eq!(q.confirm().unwrap().unwrap()["answers"][0]["selected"][0], "方案乙");
+    }
+
+    #[test]
+    fn direct_option_pick_and_natural_boundary_wrapping_work_cleanly() {
+        let mut input = sample();
+        input["questions"][0]["question"] = json!(format!(
+            "第一段说明非常详细，需要在中文标点处自然断句。{}",
+            "继续补充说明内容，确保不在单词中间截断。".repeat(5)
+        ));
+        let mut q = QuestionSession::from_event(&input).unwrap();
+        let pages = q.presentation_pages().unwrap();
+        let q_pages: Vec<_> = pages.iter().filter(|p| p.kind == "question").collect();
+        assert!(q_pages.len() >= 2);
+        assert!(q_pages[0].text.ends_with('。') || q_pages[0].text.ends_with('，'));
+
+        let rev = q.screen().unwrap()["revision"].as_u64().unwrap();
+        q.apply_action("question-1", "session-1", rev, "pick:1").unwrap();
+        let picked = q.screen().unwrap();
+        assert_eq!(picked["optionIndex"], 1);
+        assert_eq!(picked["text"], "方案乙");
+        let rev2 = picked["revision"].as_u64().unwrap();
+        q.apply_action("question-1", "session-1", rev2, "confirm").unwrap();
+        assert_eq!(q.current, 1);
     }
 }

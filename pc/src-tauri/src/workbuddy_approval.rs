@@ -191,9 +191,18 @@ mod unix {
             (outer, session, json!({"requestId":format!("{prefix}-{outer}"),"sessionId":session,"questions":questions}))
         } else {
             let Some((outer, session, tool, cwd, input_json)) = decode(&data) else { trace("invalid_request"); respond(stream, "", None); return; };
+            let parsed_input = serde_json::from_str::<Value>(input_json).ok();
+            let command_text = parsed_input.as_ref().and_then(|v| {
+                v.get("CommandLine").or_else(|| v.get("command")).and_then(Value::as_str)
+            });
+            let (question_text, detail_text) = if let Some(cmd) = command_text.filter(|s| !s.trim().is_empty()) {
+                (format!("命令: {}\n目录: {cwd}", cmd.trim()), String::new())
+            } else {
+                (format!("工作目录: {cwd}"), format!("工具输入: {input_json}"))
+            };
             (outer, session, json!({"requestId":format!("{prefix}-{outer}"),"sessionId":session,"questions":[{
                 "id":format!("{agent}-permission"), "header":format!("{} {tool} 授权", agent_display(agent)),
-                "question":format!("工作目录: {cwd}"), "detail":format!("工具输入: {input_json}"),
+                "question":question_text, "detail":detail_text,
                 "options":[{"label":"允许"},{"label":"拒绝"}]}]}))
         };
         let Some(conn) = usb.approval_connection() else { trace("device_disconnected"); respond(stream, outer, None); return; };

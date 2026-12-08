@@ -4496,20 +4496,25 @@ bool pet_p4_handle_line_with_reply(
     if(identity)send_topic_payload(send_line,ctx,"debug/identity",identity);
     else send_protocol_ack(send_line,ctx,topic,payload,false,"identity_unavailable","bounded identity request or identity unavailable");
   } else if (strcmp(topic, "question/screen") == 0) {
-    pet_question_screen_t next = { .active = true, .option_index = -1 };
+    static pet_question_screen_t next;
+    memset(&next, 0, sizeof(next));
+    next.active = true;
+    next.option_index = -1;
     const char *rid = json_string(payload, "requestId"), *sid = json_string(payload, "sessionId");
     const char *kind = json_string(payload, "kind"), *text = json_string(payload, "text");
+    const char *title = json_string(payload, "title");
     const cJSON *sel = cJSON_GetObjectItemCaseSensitive(payload, "selected");
     const cJSON *multi = cJSON_GetObjectItemCaseSensitive(payload, "multiSelect");
     const cJSON *opt = cJSON_GetObjectItemCaseSensitive(payload, "optionIndex");
+    const cJSON *opts = cJSON_GetObjectItemCaseSensitive(payload, "options");
     const unsigned long long invalid = PET_P4_JSON_SAFE_INTEGER_MAX;
     unsigned long long revision = json_bounded_u64(payload, "revision", invalid - 1, invalid);
     unsigned long long pi = json_bounded_u64(payload, "pageIndex", 511, invalid);
     unsigned long long pc = json_bounded_u64(payload, "pageCount", 512, invalid);
     unsigned long long qi = json_bounded_u64(payload, "questionIndex", 2, invalid);
     unsigned long long qc = json_bounded_u64(payload, "questionCount", 3, invalid);
-    unsigned long long oc = json_bounded_u64(payload, "optionCount", 6, invalid);
-    unsigned long long oi = cJSON_IsNull(opt) ? invalid : json_bounded_u64(payload, "optionIndex", 5, invalid);
+    unsigned long long oc = json_bounded_u64(payload, "optionCount", PET_QUESTION_MAX_OPTIONS, invalid);
+    unsigned long long oi = cJSON_IsNull(opt) ? invalid : json_bounded_u64(payload, "optionIndex", PET_QUESTION_MAX_OPTIONS - 1, invalid);
     bool fields = strlen(rid) < sizeof(next.request_id) && strlen(sid) < sizeof(next.session_id)
       && strlen(kind) < sizeof(next.kind) && strlen(text) < sizeof(next.text)
       && cJSON_IsBool(sel) && cJSON_IsBool(multi) && opt && (cJSON_IsNull(opt) || oi != invalid)
@@ -4517,10 +4522,23 @@ bool pet_p4_handle_line_with_reply(
     if (fields) {
       copy_text(next.request_id, sizeof(next.request_id), rid); copy_text(next.session_id, sizeof(next.session_id), sid);
       copy_text(next.kind, sizeof(next.kind), kind); copy_text(next.text, sizeof(next.text), text);
+      copy_text(next.title, sizeof(next.title), title);
       next.revision = revision; next.page_index = (unsigned)pi; next.page_count = (unsigned)pc;
       next.question_index = (unsigned)qi; next.question_count = (unsigned)qc; next.option_count = (unsigned)oc;
       next.option_index = cJSON_IsNull(opt) ? -1 : (int)oi;
       next.selected = cJSON_IsTrue(sel); next.multi_select = cJSON_IsTrue(multi);
+      if (cJSON_IsArray(opts)) {
+        int n = cJSON_GetArraySize(opts);
+        if (n > PET_QUESTION_MAX_OPTIONS) n = PET_QUESTION_MAX_OPTIONS;
+        for (int i = 0; i < n; ++i) {
+          const cJSON *item = cJSON_GetArrayItem(opts, i);
+          if (!cJSON_IsObject(item)) break;
+          const char *lbl = json_string(item, "label");
+          copy_text(next.option_labels[next.option_labels_count], sizeof(next.option_labels[0]), lbl);
+          next.option_selected[next.option_labels_count] = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(item, "selected"));
+          next.option_labels_count += 1;
+        }
+      }
     }
     bool ok = fields && !state->approval_active && pet_question_screen_update(&state->question_screen, &next);
     send_protocol_ack(send_line, ctx, topic, payload, ok, ok ? "ok" : "invalid_question_screen", ok ? NULL : "invalid or stale question screen");

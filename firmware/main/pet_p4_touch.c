@@ -555,7 +555,7 @@ void pet_p4_touch_process(
         g_question_stroke = state && state->question_screen.active;
         g_question_choice = 0; g_question_revision = 0; g_question_request[0] = '\0';
         if (g_question_stroke && monotonic_ms() - sample.pointer.ts_ms <= 150) {
-          g_question_choice = pet_question_button_hit(sample.pointer.x, sample.pointer.y);
+          g_question_choice = pet_question_button_hit_for(&state->question_screen, sample.pointer.x, sample.pointer.y);
           g_question_revision = state->question_screen.revision;
           snprintf(g_question_request, sizeof(g_question_request), "%s", state->question_screen.request_id);
         }
@@ -563,7 +563,7 @@ void pet_p4_touch_process(
       if (sample.has_gesture && sample.gesture.gesture == PET_P4_TOUCH_TAP && g_question_stroke && g_question_choice &&
           state && state->question_screen.active && g_question_revision == state->question_screen.revision &&
           !strcmp(g_question_request, state->question_screen.request_id) &&
-          pet_question_button_hit(sample.gesture.x, sample.gesture.y) == g_question_choice &&
+          pet_question_button_hit_for(&state->question_screen, sample.gesture.x, sample.gesture.y) == g_question_choice &&
           monotonic_ms() - sample.gesture.ts_ms <= 150) {
         const char *action = pet_question_touch_action(&state->question_screen, g_question_choice);
         if (action) (void)pet_p4_input_question_action(state, send_line, ctx, action);

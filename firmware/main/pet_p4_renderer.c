@@ -7471,37 +7471,197 @@ static void draw_approval_button(
   draw_text_center(label, x + w / 2, text_y_in_box(label, 2, y, h), w - 24, ink, 2);
 }
 
-/* R5 DSH approval: a modal dark card over the current page. It never mutates
- * normal page rendering; it is the last paint before rotation so it covers the
- * home page, component center and mini-app frames identically. */
-static void draw_question_overlay(const pet_p4_runtime_state_t *state) {
+static bool is_question_break_after(uint32_t cp) {
+  return cp == ' ' || cp == '\t' || cp == ',' || cp == ';' || cp == ':' ||
+         cp == '/' || cp == '-' || cp == '_' || cp == ')' || cp == ']' ||
+         cp == 0x3002u || cp == 0xFF0Cu || cp == 0x3001u || cp == 0xFF1Bu ||
+         cp == 0xFF1Au || cp == 0xFF01u || cp == 0xFF1Fu || cp == 0xFF09u ||
+         cp == 0x3011u || cp == 0x300Du || cp == 0x2026u;
+}
+
+static __attribute__((noinline)) void draw_question_body_lines(
+    const char *body, int x, int y, int max_px, int max_lines, int line_h, uint16_t color) {
+  static char line_buf[256];
+  const char *cursor = body ? body : "";
+  for (int line = 0; line < max_lines && *cursor; ++line) {
+    while (*cursor == ' ' || *cursor == '\t') cursor += 1;
+    if (!*cursor) break;
+    const char *scan = cursor;
+    const char *hard_end = cursor;
+    const char *soft_end = NULL;
+    int used_px = 0;
+    bool hit_newline = false;
+    while (*scan) {
+      if (*scan == '\r' || *scan == '\n') {
+        hit_newline = true;
+        hard_end = scan;
+        break;
+      }
+      const char *next = scan;
+      uint32_t cp = utf8_next(&next);
+      uint32_t next_cp = utf8_peek(next);
+      int g = medium_glyph_width(cp, next_cp);
+      int adv = g > 0 ? g + 1 : 0;
+      if (used_px > 0 && used_px + adv > max_px) break;
+      used_px += adv;
+      scan = next;
+      hard_end = scan;
+      if (used_px >= (max_px * 45) / 100 && is_question_break_after(cp)) {
+        soft_end = scan;
+      }
+    }
+    const char *line_end = (!hit_newline && *scan && soft_end && soft_end > cursor) ? soft_end : hard_end;
+    if (line_end <= cursor) break;
+    const char *next_cursor = line_end;
+    if (hit_newline) {
+      if (*next_cursor == '\r') next_cursor += 1;
+      if (*next_cursor == '\n') next_cursor += 1;
+    }
+    size_t len = (size_t)(line_end - cursor);
+    if (len >= sizeof(line_buf)) len = sizeof(line_buf) - 1;
+    memcpy(line_buf, cursor, len);
+    line_buf[len] = '\0';
+    bool is_last = (line == max_lines - 1) && (*next_cursor != '\0');
+    draw_text_line_medium_vcenter(line_buf, x, y + line * line_h, line_h, max_px, color, is_last);
+    cursor = next_cursor;
+  }
+}
+
+static void draw_question_option_card(
+    int rx, int ry, int rw, int rh, unsigned idx, const char *label,
+    bool focused, bool checked, bool multi_select) {
+  uint16_t fill = focused ? (checked ? rgb565(22, 62, 42) : rgb565(56, 42, 16))
+                : checked ? rgb565(18, 44, 32) : rgb565(24, 30, 36);
+  uint16_t border = focused ? (checked ? rgb565(88, 232, 156) : rgb565(255, 196, 64))
+                  : checked ? rgb565(64, 184, 120) : rgb565(62, 72, 82);
+  uint16_t pill_bg = focused ? (checked ? rgb565(72, 212, 138) : rgb565(255, 186, 48))
+                   : checked ? rgb565(48, 152, 96) : rgb565(46, 54, 62);
+  uint16_t pill_fg = (focused || checked) ? rgb565(14, 18, 22) : rgb565(210, 218, 224);
+  uint16_t text_fg = focused ? rgb565(255, 255, 255)
+                   : checked ? rgb565(186, 246, 212) : rgb565(200, 208, 214);
+  fill_round_rect_outline(rx, ry, rw, rh, 10, fill, border);
+  int badge_h = rh >= 40 ? 24 : 20;
+  int badge_w = multi_select ? 30 : 24;
+  int badge_x = rx + 10;
+  int badge_y = ry + (rh - badge_h) / 2;
+  fill_round_rect(badge_x, badge_y, badge_w, badge_h, 6, pill_bg);
+  char badge[8];
+  if (multi_select && checked) snprintf(badge, sizeof(badge), "V%u", idx + 1);
+  else snprintf(badge, sizeof(badge), "%u", idx + 1);
+  draw_text_center(badge, badge_x + badge_w / 2, text_y_in_box(badge, 1, badge_y, badge_h), badge_w, pill_fg, 1);
+  int text_x = badge_x + badge_w + 10;
+  int text_w = rw - (text_x - rx) - 10;
+  if (text_w > 16) {
+    const char *display = (label && label[0]) ? label : badge;
+    draw_text_line_medium_vcenter(display, text_x, ry, rh, text_w, text_fg, true);
+  }
+}
+
+/* R5 question & approval modal: full-width 600x448 dark card over the current
+ * page with clear numbered option cards, natural multi-line text wrapping, and
+ * a clean 2-button footer (joystick handles all page/option navigation). */
+static __attribute__((noinline)) void draw_question_overlay(const pet_p4_runtime_state_t *state) {
   if (!state || !state->question_screen.active) return;
   const pet_question_screen_t *q = &state->question_screen;
-  uint16_t ink = rgb565(235, 238, 240), muted = rgb565(150, 160, 166);
-  uint16_t outline = rgb565(255, 176, 32), panel = rgb565(18, 22, 26);
-  char progress[64];
-  blend_rect(0, 0, PET_P4_UI_WIDTH, PET_P4_UI_HEIGHT, 0, 0, 0, 168);
-  fill_round_rect_outline(60, 64, 520, 352, 20, panel, outline);
-  snprintf(progress, sizeof(progress), "问题 %u/%u  页 %u/%u", q->question_index + 1,
-      q->question_count, q->page_index + 1, q->page_count);
-  draw_text_line("Agent 问询", 88, 90, 230, ink, 2, false);
-  draw_text_right(progress, 550, 96, 230, outline, 1);
-  fill_rect(88, 140, 464, 1, rgb565(58, 64, 70));
-  const char *label = !strcmp(q->kind, "header") ? "标题" : !strcmp(q->kind, "question") ? "问题" :
-    !strcmp(q->kind, "detail") ? "详细内容" : !strcmp(q->kind, "option") ? "选项" : "选项说明";
-  draw_text_line(label, 88, 158, 180, muted, 1, false);
-  if (q->option_index >= 0) {
-    snprintf(progress, sizeof(progress), "%u/%u %s", (unsigned)q->option_index + 1,
-        q->option_count, q->multi_select ? (q->selected ? "已勾选" : "未勾选") : "当前选项");
-    draw_text_right(progress, 550, 158, 210, q->selected ? rgb565(122, 236, 172) : muted, 1);
+  const uint16_t ink = rgb565(238, 242, 246);
+  const uint16_t ivory = rgb565(250, 241, 204);
+  const uint16_t muted = rgb565(146, 158, 168);
+  const uint16_t outline = rgb565(255, 176, 32);
+  const uint16_t panel = rgb565(18, 22, 26);
+  const uint16_t inset = rgb565(11, 15, 19);
+  const uint16_t divider = rgb565(56, 64, 72);
+  static char progress[64];
+  static char right_label[32];
+
+  blend_rect(0, 0, PET_P4_UI_WIDTH, PET_P4_UI_HEIGHT, 0, 0, 0, 176);
+  fill_round_rect_outline(20, 16, 600, 448, 18, panel, outline);
+
+  /* Header bar: clear title on left + compact progress on right */
+  const char *header_title = q->title[0] ? q->title : "Agent 问询";
+  draw_text_line_vcenter(header_title, 42, 24, 40, 406, ivory, 2, true);
+  if (q->question_count > 1) {
+    snprintf(progress, sizeof(progress), "题 %u/%u · 页 %u/%u",
+             q->question_index + 1, q->question_count, q->page_index + 1, q->page_count);
+  } else if (q->page_count > 1) {
+    snprintf(progress, sizeof(progress), "页 %u/%u", q->page_index + 1, q->page_count);
+  } else {
+    progress[0] = '\0';
   }
-  draw_card_body_lines(q->text, 88, 190, 464, ink, NULL);
-  const char *hint = q->multi_select ? "摇杆翻页 · 按下勾选 · 红键提交 · B键取消" :
-    q->option_index >= 0 ? "摇杆翻页 · 按下或红键提交当前选项 · B键取消" : "摇杆翻到选项后提交 · B键取消";
-  draw_text_line(q->waiting ? "等待电脑响应…" : hint, 88, 310, 464, muted, 1, false);
-  const char *labels[] = {"上页", "下页", q->multi_select ? "勾选" : "取消", "提交"};
-  for (int i = 0; i < 4; ++i) draw_approval_button(88 + i * 118, 354, 108, 46,
-      labels[i], rgb565(28, 36, 40), rgb565(90, 106, 110), ink);
+  if (progress[0]) draw_text_right(progress, 598, 36, 156, outline, 1);
+  fill_rect(42, 70, 556, 1, divider);
+
+  unsigned selected_count = 0;
+  for (unsigned i = 0; i < q->option_labels_count && i < PET_QUESTION_MAX_OPTIONS; ++i) {
+    if (q->option_selected[i]) selected_count += 1;
+  }
+
+  if (q->option_index < 0) {
+    /* Question / detail reading mode */
+    const char *tag = !strcmp(q->kind, "detail") ? "详细内容" : "问题内容";
+    draw_text_line(tag, 42, 78, 180, rgb565(120, 196, 255), 1, false);
+    if (q->option_labels_count > 0) {
+      snprintf(progress, sizeof(progress), "共 %u 个选项 · 摇杆下拨或点选", q->option_labels_count);
+      draw_text_right(progress, 598, 78, 340, muted, 1);
+    }
+    fill_round_rect(42, 100, 556, 186, 12, inset);
+    draw_question_body_lines(q->text, 56, 106, 528, 6, 28, ink);
+
+    /* Simultaneous numbered option preview pills (tappable!) */
+    for (unsigned i = 0; i < q->option_labels_count && i < PET_QUESTION_MAX_OPTIONS; ++i) {
+      int rx = 0, ry = 0, rw = 0, rh = 0;
+      if (pet_question_option_rect(q, i, &rx, &ry, &rw, &rh)) {
+        draw_question_option_card(rx, ry, rw, rh, i, q->option_labels[i], false, q->option_selected[i], q->multi_select);
+      }
+    }
+  } else {
+    /* Option selection mode: all numbered options visible at top + full focused detail below */
+    for (unsigned i = 0; i < q->option_labels_count && i < PET_QUESTION_MAX_OPTIONS; ++i) {
+      int rx = 0, ry = 0, rw = 0, rh = 0;
+      if (pet_question_option_rect(q, i, &rx, &ry, &rw, &rh)) {
+        bool is_focused = ((int)i == q->option_index);
+        bool is_checked = q->multi_select ? q->option_selected[i] : is_focused;
+        draw_question_option_card(rx, ry, rw, rh, i, q->option_labels[i], is_focused, is_checked, q->multi_select);
+      }
+    }
+
+    /* Detail box for the currently focused option */
+    uint16_t accent = q->selected ? rgb565(88, 232, 156) : rgb565(255, 196, 64);
+    fill_round_rect(42, 232, 556, 130, 12, inset);
+    fill_round_rect(42, 238, 5, 118, 2, accent);
+    snprintf(progress, sizeof(progress), "选项 %u/%u · %s",
+             (unsigned)q->option_index + 1, q->option_count,
+             q->multi_select ? (q->selected ? "已勾选" : "未勾选") : "当前选中");
+    draw_text_line(progress, 58, 240, 320, accent, 1, false);
+    draw_question_body_lines(q->text, 58, 264, 526, 3, 28, ink);
+  }
+
+  /* Concise joystick navigation hint (replaces redundant prev/next buttons) */
+  const char *hint = q->waiting ? "正在提交到电脑…"
+      : q->multi_select ? "摇杆切页/选选项 · 按下或左键勾选 · 右键提交 · B键取消"
+      : q->option_index >= 0 ? "摇杆切换选项 · 按下摇杆或点右按钮确认 · B键取消"
+      : "摇杆下/右选选项 · 摇杆上/左翻页 · 也可直接点选项";
+  draw_text_center(hint, 320, 372, 556, q->waiting ? outline : muted, 1);
+
+  /* Clean 2-button bottom bar (NO prev/next buttons!) */
+  const char *left_label = q->multi_select ? (q->selected ? "取消勾选" : "勾选当前") : "取消";
+  uint16_t left_fill = q->multi_select ? rgb565(22, 42, 62) : rgb565(52, 22, 22);
+  uint16_t left_border = q->multi_select ? rgb565(86, 168, 240) : rgb565(224, 92, 86);
+  uint16_t left_ink = q->multi_select ? rgb565(176, 220, 255) : rgb565(255, 156, 148);
+  draw_approval_button(42, 398, 266, 46, left_label, left_fill, left_border, left_ink);
+
+  bool can_confirm = q->multi_select ? (selected_count > 0 || q->selected) : (q->option_index >= 0);
+  if (q->multi_select) {
+    if (selected_count > 0) snprintf(right_label, sizeof(right_label), "提交已选 (%u)", selected_count);
+    else snprintf(right_label, sizeof(right_label), "请先勾选");
+  } else if (q->option_index >= 0) {
+    snprintf(right_label, sizeof(right_label), "确认选项 %u", (unsigned)q->option_index + 1);
+  } else {
+    snprintf(right_label, sizeof(right_label), "请先选选项");
+  }
+  uint16_t right_fill = can_confirm ? rgb565(18, 62, 40) : rgb565(28, 34, 40);
+  uint16_t right_border = can_confirm ? rgb565(72, 212, 138) : rgb565(74, 84, 92);
+  uint16_t right_ink = can_confirm ? rgb565(142, 246, 186) : muted;
+  draw_approval_button(332, 398, 266, 46, right_label, right_fill, right_border, right_ink);
 }
 
 static void draw_approval_overlay(
