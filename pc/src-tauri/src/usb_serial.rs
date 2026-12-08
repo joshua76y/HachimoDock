@@ -1840,6 +1840,11 @@ impl UsbFollowScope {
         } else if topic == "session/current" {
             payload["agentId"].as_str()
         } else if topic == "speech/text" {
+            if payload["directMcp"].as_bool() == Some(true)
+                && payload["source"].as_str() == Some("gemini-app")
+            {
+                return true;
+            }
             payload["source"].as_str().or_else(|| payload["agentId"].as_str())
         } else { return true; };
         let source = source.and_then(crate::normalize_agent_id);

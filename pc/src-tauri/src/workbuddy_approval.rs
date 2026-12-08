@@ -174,7 +174,12 @@ mod unix {
         let Some((stream, kind, agent, data)) = read_request(stream) else { trace("invalid_http"); return; };
         if kind == RouteKind::Bubble {
             let Some((outer, text)) = decode_bubble(&data) else { trace("invalid_bubble"); respond(stream, "", None); return; };
-            let ok = usb.send_speech(text).is_ok();
+            let ok = usb.send("speech/text", &json!({
+                "text": text,
+                "source": "gemini-app",
+                "agentId": "gemini-app",
+                "directMcp": true,
+            })).is_ok();
             trace(if ok { "bubble_sent" } else { "bubble_send_failed" });
             respond(stream, outer, Some(json!({ "ok": ok })));
             return;
