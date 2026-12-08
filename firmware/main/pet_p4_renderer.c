@@ -8083,6 +8083,282 @@ esp_err_t pet_p4_renderer_render_transfer_status(
   );
 }
 
+static void nes_format_rom_title(const pet_nes_rom_entry_t *rom, char *out, size_t out_size)
+{
+  if (!out || out_size == 0) return;
+  out[0] = '\0';
+  if (!rom) return;
+  const char *src = rom->name[0] ? rom->name : rom->path;
+  const char *slash = strrchr(src, '/');
+  if (slash && slash[1]) src = slash + 1;
+  size_t len = strlen(src);
+  if (len >= 4 && strcasecmp(src + len - 4, ".nes") == 0) {
+    len -= 4;
+  }
+  if (len >= out_size) len = out_size - 1;
+  memcpy(out, src, len);
+  out[len] = '\0';
+  bool has_space = strchr(out, ' ') != NULL;
+  if (!has_space) {
+    for (size_t i = 0; i < len; i += 1) {
+      if (out[i] == '_') out[i] = ' ';
+    }
+  }
+}
+
+static void nes_format_rom_size(uint32_t bytes, char *out, size_t out_size)
+{
+  if (!out || out_size == 0) return;
+  if (bytes >= 1024U * 1024U) {
+    snprintf(out, out_size, "%.1f MB", (double)bytes / (1024.0 * 1024.0));
+  } else if (bytes >= 1024U) {
+    unsigned kb = (unsigned)((bytes + 512U) / 1024U);
+    if (kb == 0) kb = 1;
+    snprintf(out, out_size, "%u KB", kb);
+  } else {
+    snprintf(out, out_size, "%u B", (unsigned)bytes);
+  }
+}
+
+static void draw_nes_controller_badge(int x, int y, int w, int h, int radius)
+{
+  const uint16_t badge_red = rgb565(224, 62, 68);
+  const uint16_t badge_hi  = rgb565(242, 98, 98);
+  const uint16_t white     = rgb565(250, 250, 252);
+  const uint16_t gold      = rgb565(252, 206, 86);
+  fill_round_rect(x, y, w, h, radius, badge_red);
+  fill_rect(x + radius, y + 2, w - radius * 2, 2, badge_hi);
+  /* Geometric D-pad on left */
+  int dx = x + w / 4;
+  int dy = y + h / 2;
+  int arm = h >= 48 ? 8 : 5;
+  int thick = h >= 48 ? 6 : 4;
+  fill_round_rect(dx - arm, dy - thick / 2, arm * 2 + 1, thick, 1, white);
+  fill_round_rect(dx - thick / 2, dy - arm, thick, arm * 2 + 1, 1, white);
+  /* Geometric A / B round buttons on right */
+  int r = h >= 48 ? 4 : 2;
+  fill_ellipse(x + (w * 64) / 100, y + (h * 58) / 100, r, r, gold);
+  fill_ellipse(x + (w * 80) / 100, y + (h * 40) / 100, r, r, gold);
+}
+
+static void draw_nes_play_triangle(int x, int cy, uint16_t color)
+{
+  for (int col = 0; col < 6; col += 1) {
+    int half = 5 - col;
+    fill_rect(x + col, cy - half, 1, half * 2 + 1, color);
+  }
+}
+
+static void render_nes_picker_page(void)
+{
+  const uint16_t bg          = rgb565(16, 20, 30);
+  const uint16_t header_bg   = rgb565(24, 31, 46);
+  const uint16_t header_line = rgb565(46, 58, 82);
+  const uint16_t card_bg     = rgb565(25, 32, 47);
+  const uint16_t card_line   = rgb565(42, 53, 74);
+  const uint16_t card_shadow = rgb565(10, 13, 21);
+  const uint16_t sel_bg      = rgb565(40, 52, 78);
+  const uint16_t accent_red  = rgb565(232, 68, 72);
+  const uint16_t accent_gold = rgb565(248, 196, 76);
+  const uint16_t ink         = rgb565(244, 247, 252);
+  const uint16_t sel_ink     = rgb565(255, 242, 196);
+  const uint16_t muted       = rgb565(146, 160, 186);
+  const uint16_t pill_bg     = rgb565(34, 44, 64);
+  const uint16_t page_bg     = rgb565(56, 46, 30);
+  const uint16_t page_line   = rgb565(178, 136, 54);
+  const uint16_t err_bg      = rgb565(74, 24, 30);
+  const uint16_t err_ink     = rgb565(255, 214, 214);
+  const uint16_t footer_bg   = rgb565(22, 28, 42);
+  const uint16_t footer_line = rgb565(40, 50, 72);
+
+  static const uint16_t cart_hi[6] = {
+    0xB9C8u, /* crimson  (186, 58, 66) */
+    0x3B98u, /* cobalt   (56, 114, 196) */
+    0x2CAEu, /* emerald  (44, 148, 108) */
+    0xC425u, /* amber    (196, 132, 42) */
+    0x7AB7u, /* violet   (126, 86, 186) */
+    0x2C94u, /* teal     (42, 144, 162) */
+  };
+  static const uint16_t cart_lo[6] = {
+    0x5146u, /* dim crimson */
+    0x222Bu, /* dim cobalt */
+    0x1B09u, /* dim emerald */
+    0x5AC4u, /* dim amber */
+    0x3A2Cu, /* dim violet */
+    0x1AEAu, /* dim teal */
+  };
+
+  fill_rect(0, 0, PET_P4_UI_WIDTH, PET_P4_UI_HEIGHT, bg);
+
+  const unsigned count = pet_p4_nes_rom_count();
+  const unsigned cursor = count > 0 && pet_p4_nes_picker_cursor() < count
+    ? pet_p4_nes_picker_cursor() : 0;
+  const unsigned pages = count > 0
+    ? (count + PET_NES_PICKER_PAGE_SIZE - 1U) / PET_NES_PICKER_PAGE_SIZE : 1U;
+  const unsigned page = count > 0 ? (cursor / PET_NES_PICKER_PAGE_SIZE) : 0U;
+  const unsigned first = page * PET_NES_PICKER_PAGE_SIZE;
+  const pet_nes_diag_t diag = pet_p4_nes_diagnostics();
+  const char *last_err = (diag.last_error && diag.last_error[0]) ? diag.last_error : "";
+
+  /* Header card (y = 12..69, h = 58): icon + title on left, two strictly separated pills on right */
+  fill_round_rect_outline(16, 12, 608, 58, 14, header_bg, header_line);
+  draw_nes_controller_badge(28, 23, 38, 36, 9);
+  draw_text_line_vcenter("NES 游戏库", 78, 12, 58, 290, ink, 2, true);
+
+  char count_buf[24];
+  snprintf(count_buf, sizeof(count_buf), "共 %u 款", count);
+  fill_round_rect(402, 25, 104, 32, 16, pill_bg);
+  draw_text_center(count_buf, 454, text_y_in_box(count_buf, 1, 25, 32), 92, rgb565(204, 214, 232), 1);
+
+  char page_buf[24];
+  snprintf(page_buf, sizeof(page_buf), "%u / %u 页", page + 1U, pages);
+  if (pages > 1U) {
+    fill_round_rect_outline(
+      PET_NES_PICKER_PAGE_PILL_X, PET_NES_PICKER_PAGE_PILL_Y,
+      PET_NES_PICKER_PAGE_PILL_W, PET_NES_PICKER_PAGE_PILL_H,
+      16, page_bg, page_line
+    );
+  } else {
+    fill_round_rect(
+      PET_NES_PICKER_PAGE_PILL_X, PET_NES_PICKER_PAGE_PILL_Y,
+      PET_NES_PICKER_PAGE_PILL_W, PET_NES_PICKER_PAGE_PILL_H,
+      16, pill_bg
+    );
+  }
+  draw_text_center(
+    page_buf,
+    PET_NES_PICKER_PAGE_PILL_X + PET_NES_PICKER_PAGE_PILL_W / 2,
+    text_y_in_box(page_buf, 1, PET_NES_PICKER_PAGE_PILL_Y, PET_NES_PICKER_PAGE_PILL_H),
+    PET_NES_PICKER_PAGE_PILL_W - 12,
+    pages > 1U ? accent_gold : muted,
+    1
+  );
+
+  if (count == 0U) {
+    fill_round_rect_outline(16, 80, 608, 346, 16, header_bg, header_line);
+    draw_nes_controller_badge(284, 128, 72, 60, 14);
+    draw_text_center(
+      last_err[0] ? last_err : "未找到 NES 游戏",
+      320, 212, 540, ink, 2
+    );
+    draw_text_center(
+      "在桌面端 HachimiDock「管理 NES 游戏」上传 .nes 文件",
+      320, 266, 560, muted, 1
+    );
+    fill_round_rect(196, 304, 248, 30, 15, pill_bg);
+    draw_text_center(
+      "/sdcard/hachimo/NES/",
+      320, text_y_in_box("/sdcard/hachimo/NES/", 1, 304, 30), 232, accent_gold, 1
+    );
+  } else {
+    char title_buf[96];
+    char size_buf[20];
+    char idx_buf[8];
+    for (unsigned r = 0; r < PET_NES_PICKER_PAGE_SIZE; r += 1U) {
+      unsigned i = first + r;
+      if (i >= count) break;
+      const pet_nes_rom_entry_t *rom = pet_p4_nes_rom_at(i);
+      if (!rom) continue;
+      const bool selected = (i == cursor);
+      const int cx = PET_NES_PICKER_LIST_X;
+      const int cy = PET_NES_PICKER_LIST_Y + (int)r * PET_NES_PICKER_CARD_STEP_Y;
+      const int cw = PET_NES_PICKER_CARD_W;
+      const int ch = PET_NES_PICKER_CARD_H;
+
+      fill_round_rect(cx, cy + 2, cw, ch, 12, card_shadow);
+      if (selected) {
+        fill_round_rect_outline(cx, cy, cw, ch, 12, sel_bg, accent_gold);
+        fill_round_rect_outline(cx + 1, cy + 1, cw - 2, ch - 2, 11, sel_bg, accent_gold);
+        fill_round_rect(cx + 8, cy + 10, 5, ch - 20, 2, accent_red);
+      } else {
+        fill_round_rect_outline(cx, cy, cw, ch, 12, card_bg, card_line);
+      }
+
+      /* Mini cartridge number chip (x = 36..72) */
+      uint16_t chip_color = selected ? cart_hi[i % 6U] : cart_lo[i % 6U];
+      fill_round_rect(cx + 20, cy + 9, 36, 30, 8, chip_color);
+      fill_rect(cx + 26, cy + 11, 24, 2, selected ? accent_gold : rgb565(96, 112, 140));
+      snprintf(idx_buf, sizeof(idx_buf), "%02u", i + 1U);
+      draw_text_center(
+        idx_buf,
+        cx + 38,
+        text_y_in_box(idx_buf, 1, cy + 11, 28),
+        32,
+        selected ? ink : rgb565(196, 206, 224),
+        1
+      );
+
+      /* Full UTF-8 title without .nes extension (x = 84..456, max 372px) */
+      nes_format_rom_title(rom, title_buf, sizeof(title_buf));
+      draw_text_line_medium_vcenter(
+        title_buf[0] ? title_buf : rom->name,
+        cx + 68, cy, ch, 372,
+        selected ? sel_ink : ink,
+        true
+      );
+
+      /* File size right-aligned (x = 464..532, max 68px) */
+      nes_format_rom_size(rom->bytes, size_buf, sizeof(size_buf));
+      draw_text_right(
+        size_buf,
+        cx + 516,
+        text_y_in_box(size_buf, 1, cy, ch),
+        68,
+        selected ? rgb565(204, 216, 236) : muted,
+        1
+      );
+
+      /* Right action / type pill (x = 542..614, w = 72) */
+      if (selected) {
+        fill_round_rect(cx + 526, cy + 11, 72, 26, 13, accent_red);
+        draw_nes_play_triangle(cx + 538, cy + 24, ink);
+        draw_text_line_vcenter("启动", cx + 550, cy + 11, 26, 42, ink, 1, false);
+      } else {
+        fill_round_rect(cx + 526, cy + 11, 72, 26, 13, pill_bg);
+        draw_text_center("NES", cx + 562, text_y_in_box("NES", 1, cy + 11, 26), 60, muted, 1);
+      }
+    }
+
+    /* Dedicated strip between list (bottom=398) and footer (top=436): y = 404..430 */
+    if (last_err[0]) {
+      fill_round_rect_outline(16, 404, 608, 26, 10, err_bg, accent_red);
+      draw_text_center(
+        last_err, 320, text_y_in_box(last_err, 1, 404, 26), 584, err_ink, 1
+      );
+    } else if (pages > 1U && pages <= 12U) {
+      int total_w = (int)(pages - 1U) * 14 + 20;
+      int cur_x = 320 - total_w / 2;
+      for (unsigned p = 0; p < pages; p += 1U) {
+        if (p == page) {
+          fill_round_rect(cur_x, 414, 20, 6, 3, accent_gold);
+          cur_x += 26;
+        } else {
+          fill_ellipse(cur_x + 3, 417, 3, 3, rgb565(68, 82, 110));
+          cur_x += 14;
+        }
+      }
+    } else if (pages > 12U) {
+      char hint_buf[40];
+      snprintf(hint_buf, sizeof(hint_buf), "第 %u / %u 页  ·  左右方向翻页", page + 1U, pages);
+      draw_text_center(hint_buf, 320, text_y_in_box(hint_buf, 1, 404, 26), 560, muted, 1);
+    } else {
+      draw_text_center(
+        "TF 卡目录: /sdcard/hachimo/NES/",
+        320, text_y_in_box("TF 卡目录: /sdcard/hachimo/NES/", 1, 404, 26),
+        560, rgb565(104, 118, 144), 1
+      );
+    }
+  }
+
+  /* Bottom control bar (y = 436..468, h = 32) */
+  fill_round_rect_outline(16, 436, 608, 32, 12, footer_bg, footer_line);
+  draw_text_center(
+    "上下选择  ·  左右翻页  ·  确认/轻点启动  ·  长按K退出",
+    320, text_y_in_box("上下选择  ·  左右翻页  ·  确认/轻点启动  ·  长按K退出", 1, 436, 32),
+    588, rgb565(172, 186, 212), 1
+  );
+}
+
 esp_err_t pet_p4_renderer_render_nes(unsigned long long now_ms)
 {
   (void)now_ms;
@@ -8094,7 +8370,9 @@ esp_err_t pet_p4_renderer_render_nes(unsigned long long now_ms)
     (g_native_framebuffer_index + 1U) % PET_P4_NATIVE_OUTPUT_BUFFER_COUNT;
   g_native_framebuffer = g_native_framebuffers[g_native_framebuffer_index];
 
-  if (!pet_p4_nes_draw(g_framebuffer, PET_P4_UI_WIDTH, PET_P4_UI_HEIGHT)) {
+  if (pet_p4_nes_picker_active()) {
+    render_nes_picker_page();
+  } else if (!pet_p4_nes_draw(g_framebuffer, PET_P4_UI_WIDTH, PET_P4_UI_HEIGHT)) {
     snprintf(g_last_render_page, sizeof(g_last_render_page), "%s", "nes");
     return ESP_ERR_INVALID_STATE;
   }

@@ -63,14 +63,14 @@ static uint8_t s_pulse_left[8];             /* frames remaining per bit index */
 static atomic_bool s_exit_pending;
 static atomic_bool s_active;
 static uint32_t s_frame_index;
-static char s_loaded_name[13];
+static char s_loaded_name[96];
 static char s_last_error[96];
 
 /* UI mode: ROM picker vs. running game. */
 typedef enum { NES_MODE_IDLE = 0, NES_MODE_PICKER, NES_MODE_PLAY } nes_mode_t;
 static _Atomic(nes_mode_t) s_mode;
 static unsigned s_picker_cursor;
-#define NES_PICKER_PAGE_SIZE 10   /* one column, 10 rows per page */
+#define NES_PICKER_PAGE_SIZE PET_NES_PICKER_PAGE_SIZE   /* one column, 6 spacious cards per page */
 
 /* ---------------------- lock-free frame handoff --------------------------
  * The renderer must never hold the emulator lock: a 640x480 blit plus panel
@@ -286,6 +286,13 @@ static bool is_nes_ext(const char *name)
     return strcasecmp(name + n - 4, ".NES") == 0;
 }
 
+static int compare_rom_entry(const void *a, const void *b)
+{
+    const pet_nes_rom_entry_t *ea = (const pet_nes_rom_entry_t *)a;
+    const pet_nes_rom_entry_t *eb = (const pet_nes_rom_entry_t *)b;
+    return strcasecmp(ea->name, eb->name);
+}
+
 unsigned pet_p4_nes_scan_roms(void)
 {
     if (!pet_p4_sd_mounted() && !pet_p4_sd_retry()) {
@@ -347,6 +354,10 @@ unsigned pet_p4_nes_scan_roms(void)
     }
     closedir(dir);
 
+    if (count > 1) {
+        qsort(table, count, sizeof(pet_nes_rom_entry_t), compare_rom_entry);
+    }
+
     s_roms->entries = table;
     s_roms->count = count;
     if (count == 0) {
@@ -403,15 +414,56 @@ void pet_p4_nes_picker_move(int dx, int dy)
     if (s_mode != NES_MODE_PICKER) return;
     unsigned count = pet_p4_nes_rom_count();
     if (count == 0) return;
-    /* Single-column list: up/down move one game; left/right turn a page. */
-    int cur = (int)s_picker_cursor;
-    if (dy < 0) cur -= 1;
-    else if (dy > 0) cur += 1;
-    else if (dx < 0) cur -= NES_PICKER_PAGE_SIZE;
-    else if (dx > 0) cur += NES_PICKER_PAGE_SIZE;
-    if (cur < 0) cur = 0;
-    if (cur >= (int)count) cur = (int)count - 1;
-    s_picker_cursor = (unsigned)cur;
+    /* Single-column list: up/down move one game (wrapping); left/right turn a page. */
+    unsigned cur = s_picker_cursor < count ? s_picker_cursor : 0;
+    if (dy < 0) {
+        cur = (cur == 0) ? (count - 1) : (cur - 1);
+    } else if (dy > 0) {
+        cur = (cur + 1 >= count) ? 0 : (cur + 1);
+    } else if (dx < 0) {
+        unsigned pages = (count + NES_PICKER_PAGE_SIZE - 1) / NES_PICKER_PAGE_SIZE;
+        unsigned page = cur / NES_PICKER_PAGE_SIZE;
+        page = (page == 0) ? (pages - 1) : (page - 1);
+        cur = page * NES_PICKER_PAGE_SIZE;
+    } else if (dx > 0) {
+        unsigned pages = (count + NES_PICKER_PAGE_SIZE - 1) / NES_PICKER_PAGE_SIZE;
+        unsigned page = (cur / NES_PICKER_PAGE_SIZE + 1) % pages;
+        cur = page * NES_PICKER_PAGE_SIZE;
+    }
+    if (cur >= count) cur = count - 1;
+    s_picker_cursor = cur;
+    s_last_error[0] = '\0';
+}
+
+bool pet_p4_nes_picker_select(unsigned index)
+{
+    if (s_mode != NES_MODE_PICKER) return false;
+    unsigned count = pet_p4_nes_rom_count();
+    if (index >= count) return false;
+    s_picker_cursor = index;
+    s_last_error[0] = '\0';
+    return true;
+}
+
+int pet_p4_nes_picker_hit(int x, int y)
+{
+    if (s_mode != NES_MODE_PICKER) return -1;
+    unsigned count = pet_p4_nes_rom_count();
+    if (count == 0) return -1;
+    if (x < PET_NES_PICKER_LIST_X || x >= PET_NES_PICKER_LIST_X + PET_NES_PICKER_CARD_W) {
+        return -1;
+    }
+    unsigned cur = s_picker_cursor < count ? s_picker_cursor : 0;
+    unsigned first = (cur / NES_PICKER_PAGE_SIZE) * NES_PICKER_PAGE_SIZE;
+    for (unsigned r = 0; r < NES_PICKER_PAGE_SIZE; r++) {
+        unsigned idx = first + r;
+        if (idx >= count) break;
+        int top = PET_NES_PICKER_LIST_Y + (int)r * PET_NES_PICKER_CARD_STEP_Y;
+        if (y >= top && y < top + PET_NES_PICKER_CARD_H) {
+            return (int)idx;
+        }
+    }
+    return -1;
 }
 
 bool pet_p4_nes_picker_confirm(void)
@@ -773,13 +825,13 @@ bool pet_p4_nes_draw(uint16_t *fb, int fb_width, int fb_height)
     const uint16_t C_BOX  = 0x4208;               /* dim panel */
 
     if (s_mode == NES_MODE_PICKER) {
-        /* Clear */
+        /* Fallback picker (main UI renders the full anti-aliased picker in pet_p4_renderer.c). */
         nes_fill_rect(fb, fb_width, fb_height, 0, 0, fb_width, fb_height, C_BG);
         nes_draw_text(fb, fb_width, fb_height, 24, 20, "NES GAMES", C_TEXT, 3);
         unsigned count = pet_p4_nes_rom_count();
-        char buf[16];
+        char buf[32];
         snprintf(buf, sizeof(buf), "%u GAMES", count);
-        nes_draw_text(fb, fb_width, fb_height, 400, 24, buf, C_TEXT, 2);
+        nes_draw_text(fb, fb_width, fb_height, 340, 24, buf, C_TEXT, 2);
 
         if (count == 0) {
             nes_draw_text(fb, fb_width, fb_height, 24, 120,
@@ -794,34 +846,34 @@ bool pet_p4_nes_draw(uint16_t *fb, int fb_width, int fb_height)
         if (pages == 0) pages = 1;
         unsigned page = s_picker_cursor / NES_PICKER_PAGE_SIZE;
         unsigned first = page * NES_PICKER_PAGE_SIZE;
-        snprintf(buf, sizeof(buf), "PAGE %u/%u", page + 1, pages);
-        nes_draw_text(fb, fb_width, fb_height, 430, 24, buf, C_HI, 2);
+        snprintf(buf, sizeof(buf), "P %u/%u", page + 1, pages);
+        nes_draw_text(fb, fb_width, fb_height, 510, 24, buf, C_HI, 2);
 
-        const int row_h = 36;
-        const int start_y = 76;
+        const int row_h = 54;
+        const int start_y = 80;
         for (unsigned r = 0; r < NES_PICKER_PAGE_SIZE; r++) {
             unsigned i = first + r;
             int x = 24;
             int y = start_y + (int)r * row_h;
             if (i >= count) break;
             bool selected = (i == s_picker_cursor);
-            nes_fill_rect(fb, fb_width, fb_height, x - 4, y - 4, 560, row_h - 4,
+            nes_fill_rect(fb, fb_width, fb_height, x - 8, y, 608, 48,
                           selected ? C_BOX : C_BG);
             if (selected) {
-                nes_fill_rect(fb, fb_width, fb_height, x - 4, y - 4, 560, 2, C_HI);
-                nes_fill_rect(fb, fb_width, fb_height, x - 4, y + row_h - 8, 560, 2, C_HI);
+                nes_fill_rect(fb, fb_width, fb_height, x - 8, y, 608, 2, C_HI);
+                nes_fill_rect(fb, fb_width, fb_height, x - 8, y + 46, 608, 2, C_HI);
             }
-            snprintf(buf, sizeof(buf), "%2u.", i + 1);
-            nes_draw_text(fb, fb_width, fb_height, x, y, buf,
+            snprintf(buf, sizeof(buf), "%02u.", i + 1);
+            nes_draw_text(fb, fb_width, fb_height, x, y + 16, buf,
                           selected ? C_HI : C_TEXT, 2);
             const pet_nes_rom_entry_t *rom = pet_p4_nes_rom_at(i);
-            if (rom) nes_draw_text(fb, fb_width, fb_height, x + 66, y, rom->name,
+            if (rom) nes_draw_text(fb, fb_width, fb_height, x + 56, y + 16, rom->name,
                                    selected ? C_HI : C_TEXT, 2);
         }
         if (s_last_error[0])
-            nes_draw_text(fb, fb_width, fb_height, 24, 430, s_last_error, C_HI, 1);
+            nes_draw_text(fb, fb_width, fb_height, 24, 412, s_last_error, C_HI, 1);
         nes_draw_text(fb, fb_width, fb_height, 24, 448,
-                      "UP/DN: PICK  L/R: PAGE  A/START: LOAD  HOLD K: EXIT", C_TEXT, 1);
+                      "UP/DN: PICK  L/R: PAGE  A/K: LOAD  HOLD K: EXIT", C_TEXT, 1);
         return true;
     }
 

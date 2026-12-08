@@ -24,10 +24,22 @@ extern "C" {
 #define PET_NES_BTN_RIGHT   (1u << 0)
 
 typedef struct {
-    char name[13];    /* 8.3 short name, NUL terminated */
+    char name[96];    /* display filename (UTF-8, NUL terminated) */
     char path[288];   /* directory plus a full FAT long filename */
     uint32_t bytes;
 } pet_nes_rom_entry_t;
+
+/* Shared geometry for the 640x480 NES ROM picker (renderer + touch hit-test). */
+#define PET_NES_PICKER_PAGE_SIZE      6U
+#define PET_NES_PICKER_LIST_X         16
+#define PET_NES_PICKER_LIST_Y         80
+#define PET_NES_PICKER_CARD_W         608
+#define PET_NES_PICKER_CARD_H         48
+#define PET_NES_PICKER_CARD_STEP_Y    54
+#define PET_NES_PICKER_PAGE_PILL_X    516
+#define PET_NES_PICKER_PAGE_PILL_Y    25
+#define PET_NES_PICKER_PAGE_PILL_W    96
+#define PET_NES_PICKER_PAGE_PILL_H    32
 
 /* Scan /sdcard/hachimo/NES/ for *.NES. Result lives in PSRAM; call again
  * to refresh. Returns number of games found (0 if card absent/empty). */
@@ -47,7 +59,11 @@ bool pet_p4_nes_open(unsigned index);
 /* ROM picker controls (only meaningful while the picker is shown). */
 bool pet_p4_nes_picker_active(void);
 void pet_p4_nes_picker_move(int dx, int dy);
+bool pet_p4_nes_picker_select(unsigned index);
 unsigned pet_p4_nes_picker_cursor(void);
+/* Hit-test logical (640x480) touch coordinates against the current picker page.
+ * Returns ROM index >= 0 on card hit, or -1 if outside cards. */
+int pet_p4_nes_picker_hit(int x, int y);
 /* Confirm the highlighted ROM. Returns true if a game started. */
 bool pet_p4_nes_picker_confirm(void);
 /* Leave the running game and return to the ROM picker. */

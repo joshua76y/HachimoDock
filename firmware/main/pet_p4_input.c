@@ -1874,7 +1874,8 @@ static bool dispatch_nes_input(
     if (strcmp(event_name, "knob.rotate_cw") == 0) { pet_p4_nes_picker_move(1, 0); return true; }
     if (strcmp(event_name, "button.1.short_press") == 0
         || strcmp(event_name, "button.3.short_press") == 0
-        || strcmp(event_name, "button.4.short_press") == 0) {
+        || strcmp(event_name, "button.4.short_press") == 0
+        || strcmp(event_name, "button.k.short_press") == 0) {
       pet_p4_nes_picker_confirm(); return true;
     }
     /* Other keys ignored in the picker. */

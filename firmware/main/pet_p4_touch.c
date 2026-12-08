@@ -523,10 +523,31 @@ void pet_p4_touch_process(
   if (!g_touch_queue) return;
   while (xQueueReceive(g_touch_queue, &sample, 0) == pdTRUE) {
     if (state && strcmp(state->screen_page, "nes") == 0 && pet_p4_nes_active()) {
-      /* While NES owns the display, ignore touch so swipes cannot orphan NES
-       * and taps cannot click hidden approval/question modals. */
+      /* While NES owns the display, never let touches fall through to global
+       * swipes or hidden approval/question modals. In the ROM picker, support
+       * card taps, page-pill tap, and left/right swipe paging directly. */
       g_approval_stroke = g_question_stroke = false;
       g_test_stroke = g_component_stroke = g_app_stroke = false;
+      if (pet_p4_nes_picker_active() && sample.has_gesture) {
+        const pet_p4_touch_event_t *g = &sample.gesture;
+        if (g->gesture == PET_P4_TOUCH_SWIPE_LEFT) {
+          pet_p4_nes_picker_move(1, 0);
+        } else if (g->gesture == PET_P4_TOUCH_SWIPE_RIGHT) {
+          pet_p4_nes_picker_move(-1, 0);
+        } else if (g->gesture == PET_P4_TOUCH_TAP) {
+          if (g->x >= PET_NES_PICKER_PAGE_PILL_X
+              && g->x < PET_NES_PICKER_PAGE_PILL_X + PET_NES_PICKER_PAGE_PILL_W
+              && g->y >= PET_NES_PICKER_PAGE_PILL_Y
+              && g->y < PET_NES_PICKER_PAGE_PILL_Y + PET_NES_PICKER_PAGE_PILL_H) {
+            pet_p4_nes_picker_move(1, 0);
+          } else {
+            int hit = pet_p4_nes_picker_hit(g->x, g->y);
+            if (hit >= 0 && pet_p4_nes_picker_select((unsigned)hit)) {
+              (void)pet_p4_nes_picker_confirm();
+            }
+          }
+        }
+      }
       continue;
     }
     if (sample.has_gesture && pet_p4_touch_feedback_due(&sample.gesture, monotonic_ms()))
