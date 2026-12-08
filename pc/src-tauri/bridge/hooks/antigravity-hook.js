@@ -12,12 +12,12 @@ const {
 } = require("./workbuddy-permission-client");
 
 function defaultSocketPath() {
-  return path.join(os.homedir(), ".claw-pet", "workbuddy-permission", "bridge.sock");
+  return process.env.HACHIMO_BRIDGE_SOCK || path.join(os.homedir(), ".claw-pet", "workbuddy-permission", "bridge.sock");
 }
 
 const MAX_QUESTIONS = 3;
 const MIN_OPTIONS = 2;
-const MAX_OPTIONS = 4;
+const MAX_OPTIONS = 6;
 const MAX_HEADER_BYTES = 128;
 const MAX_QUESTION_BYTES = 1024;
 const MAX_LABEL_BYTES = 192;
@@ -336,9 +336,12 @@ async function handleAntigravityHook(payload, options = {}) {
 
   if (hookEvent === "PreToolUse") {
     const toolCall = payload?.toolCall && typeof payload.toolCall === "object" ? payload.toolCall : null;
-    const sessionId = typeof payload?.conversationId === "string" && payload.conversationId.trim()
-      ? payload.conversationId.trim().slice(0, 128)
-      : "default";
+    const rawSessionId = typeof payload?.conversationId === "string" && payload.conversationId.trim()
+      ? payload.conversationId.trim()
+      : typeof payload?.session_id === "string" && payload.session_id.trim()
+        ? payload.session_id.trim()
+        : "";
+    const sessionId = rawSessionId ? rawSessionId.slice(0, 128) : "default";
     const callId = typeof toolCall?.id === "string" && toolCall.id.trim()
       ? toolCall.id.trim().slice(0, 128)
       : `ag-${crypto.randomBytes(6).toString("hex")}`;
@@ -432,12 +435,19 @@ async function main() {
     try {
       output = await handleAntigravityHook(payload, { fallbackEvent });
     } catch {
-      output = (payload?.hookEventName || fallbackEvent) === "PreToolUse"
-        ? { decision: "allow" }
-        : {};
+      const eventName = payload?.hookEventName || fallbackEvent;
+      const isUnsandboxedRun = eventName === "PreToolUse"
+        && payload?.toolCall?.name === "run_command"
+        && payload?.toolCall?.args?.BypassSandbox === true;
+      output = isUnsandboxedRun
+        ? { decision: "ask" }
+        : eventName === "PreToolUse"
+          ? { decision: "allow" }
+          : {};
     }
-    process.stdout.write(`${JSON.stringify(output)}\n`);
-    process.exit(0);
+    process.stdout.write(`${JSON.stringify(output)}\n`, () => {
+      process.exit(0);
+    });
   };
 
   const timer = setTimeout(() => { void finish(""); }, 1500);

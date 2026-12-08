@@ -855,7 +855,12 @@ class CodexLogMonitor {
     const fingerprint = JSON.stringify({
       state,
       event,
-      display: extra.display,
+      display: extra.display && {
+        title: extra.display.title,
+        content: extra.display.content,
+        status: extra.display.status,
+        event: extra.display.event,
+      },
       taskCorrelation: extra.taskCorrelation,
       completedWork: extra.turn.completedWork,
       final: extra.messages.lastFinal,

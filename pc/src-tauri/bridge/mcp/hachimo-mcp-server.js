@@ -65,7 +65,7 @@ const TOOLS = [
               options: {
                 type: "array",
                 minItems: 2,
-                maxItems: 4,
+                maxItems: 6,
                 items: {
                   type: "object",
                   properties: {
@@ -95,7 +95,7 @@ function postGeminiState(state, displayContent, options = {}) {
     const body = {
       agent_id: "gemini-app",
       session_id: "gemini-app",
-      event: state === "waiting_user" ? "Notification" : "Stop",
+      event: state === "waiting_user" ? "mcp.turn.start" : "Stop",
       state,
       session_title: "Gemini App",
       session_title_explicit: false,
@@ -118,7 +118,9 @@ async function handleToolCall(name, args = {}, options = {}) {
     }
     const bubbleFn = options.pushBubble || pushGeminiAppBubble;
     const ok = await bubbleFn(socketPath, text, options.bubbleTimeoutMs || 3000);
-    await postGeminiState("done", text, options);
+    if (ok) {
+      await postGeminiState("done", text, options);
+    }
     return {
       isError: !ok,
       content: [
@@ -140,7 +142,7 @@ async function handleToolCall(name, args = {}, options = {}) {
         content: [
           {
             type: "text",
-            text: "参数错误：questions 需包含 1~3 个问题，每个问题需有 2~4 个非重复选项。",
+            text: "参数错误：questions 需包含 1~3 个问题，每个问题需有 2~6 个非重复选项。",
           },
         ],
       };
@@ -280,10 +282,11 @@ function createStdioServer(input = process.stdin, output = process.stdout, optio
       });
   };
 
+  const MAX_BUFFER_BYTES = 4 * 1024 * 1024;
   const drain = () => {
     while (buffer.length > 0) {
-      const asStr = buffer.toString("utf8");
-      if (/^Content-Length:/i.test(asStr)) {
+      const asStr = buffer.toString("utf8", 0, Math.min(buffer.length, 64));
+      if (/^(Content-Length|Content-Type):/i.test(asStr)) {
         const headerEnd = buffer.indexOf("\r\n\r\n");
         if (headerEnd === -1) return;
         const header = buffer.slice(0, headerEnd).toString("utf8");
@@ -293,6 +296,10 @@ function createStdioServer(input = process.stdin, output = process.stdout, optio
           continue;
         }
         const length = Number.parseInt(match[1], 10);
+        if (!Number.isFinite(length) || length < 0 || length > MAX_BUFFER_BYTES) {
+          buffer = Buffer.alloc(0);
+          return;
+        }
         const bodyStart = headerEnd + 4;
         if (buffer.length < bodyStart + length) return;
         useContentLength = true;
@@ -310,8 +317,14 @@ function createStdioServer(input = process.stdin, output = process.stdout, optio
     }
   };
 
+  input.on("error", () => {});
+  if (output && typeof output.on === "function") output.on("error", () => {});
   input.on("data", (chunk) => {
     buffer = Buffer.concat([buffer, Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)]);
+    if (buffer.length > MAX_BUFFER_BYTES) {
+      buffer = Buffer.alloc(0);
+      return;
+    }
     drain();
   });
 }

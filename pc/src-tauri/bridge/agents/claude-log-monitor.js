@@ -268,7 +268,12 @@ class ClaudeLogMonitor {
     const fingerprint = JSON.stringify({
       state,
       event,
-      display: extra.display,
+      display: extra.display && {
+        title: extra.display.title,
+        content: extra.display.content,
+        status: extra.display.status,
+        event: extra.display.event,
+      },
       tokenUsage: extra.tokenUsage && {
         totalTokens: extra.tokenUsage.totalTokens,
         inputTokens: extra.tokenUsage.inputTokens,

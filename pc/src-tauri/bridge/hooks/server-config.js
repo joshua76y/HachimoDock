@@ -142,6 +142,12 @@ function isClawdResponse(res, body) {
 
 function probePort(port, timeoutMs, callback, options = {}) {
   const httpGet = options.httpGet || http.get;
+  let settled = false;
+  const finish = (ok) => {
+    if (settled) return;
+    settled = true;
+    callback(ok);
+  };
   const req = httpGet(
     { hostname: "127.0.0.1", port, path: STATE_PATH, timeout: timeoutMs },
     (res) => {
@@ -150,19 +156,25 @@ function probePort(port, timeoutMs, callback, options = {}) {
       res.on("data", (chunk) => {
         if (body.length < 256) body += chunk;
       });
-      res.on("end", () => callback(isClawdResponse(res, body)));
+      res.on("end", () => finish(isClawdResponse(res, body)));
     }
   );
 
-  req.on("error", () => callback(false));
+  req.on("error", () => finish(false));
   req.on("timeout", () => {
     req.destroy();
-    callback(false);
+    finish(false);
   });
 }
 
 function postStateToPort(port, payload, timeoutMs, callback, options = {}) {
   const httpRequest = options.httpRequest || http.request;
+  let settled = false;
+  const finish = (ok, usedPort) => {
+    if (settled) return;
+    settled = true;
+    callback(ok, usedPort);
+  };
   const req = httpRequest(
     {
       hostname: "127.0.0.1",
@@ -178,7 +190,7 @@ function postStateToPort(port, payload, timeoutMs, callback, options = {}) {
     (res) => {
       if (readHeader(res, CLAWD_SERVER_HEADER) === CLAWD_SERVER_ID) {
         res.resume();
-        callback(true, port);
+        finish(true, port);
         return;
       }
 
@@ -187,14 +199,14 @@ function postStateToPort(port, payload, timeoutMs, callback, options = {}) {
       res.on("data", (chunk) => {
         if (responseBody.length < 256) responseBody += chunk;
       });
-      res.on("end", () => callback(isClawdResponse(res, responseBody), port));
+      res.on("end", () => finish(isClawdResponse(res, responseBody), port));
     }
   );
 
-  req.on("error", () => callback(false, port));
+  req.on("error", () => finish(false, port));
   req.on("timeout", () => {
     req.destroy();
-    callback(false, port);
+    finish(false, port);
   });
   req.end(payload);
 }

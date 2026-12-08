@@ -70,6 +70,9 @@ function isNewTurnStartSignal(payload) {
     "task_started",
     "session.start",
     "session.pre",
+    "session.userquery.pre",
+    "preinvocation",
+    "mcp.turn",
     "agent.lifecycle.start",
     "sessions.changed.start",
     "sessions.changed.send",
@@ -100,7 +103,7 @@ function isToolStartSignal(payload, state, previousState) {
   const event = normalizeLower(payload.event);
   if (TOOL_START_EVENTS.has(payload.event)) return true;
   if (event.includes("function_call")) return true;
-  if (event.includes("tooluse") && !event.includes("failure")) return true;
+  if (event.includes("tooluse") && !event.startsWith("post") && !event.includes("failure")) return true;
   const reason = normalizeLower(payload.reason);
   if (reason === "agent.tool" || reason === "session.tool") return true;
   if (reason.startsWith("agent.tool.") || reason.startsWith("session.tool.")) {

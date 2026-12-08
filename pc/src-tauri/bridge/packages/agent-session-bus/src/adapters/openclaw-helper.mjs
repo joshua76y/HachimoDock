@@ -208,7 +208,7 @@ async function main() {
 
   emit({
     type: "result",
-    text: fullText,
+    text: tokenEmittedFromStream ? "" : fullText,
     meta: result?.meta || null,
     sessionId: finalSid || null,
   });

@@ -1200,40 +1200,53 @@ class HookHttpServer {
   }
 
   readRequestJson(req, maxBytes, callback) {
-    let body = "";
+    const chunks = [];
     let bodySize = 0;
     let tooLarge = false;
+    let settled = false;
+    const done = (error, data) => {
+      if (settled) return;
+      settled = true;
+      callback(error, data);
+    };
+
+    req.on("error", (error) => {
+      done(error || new Error("request stream error"));
+    });
 
     req.on("data", (chunk) => {
-      if (tooLarge) return;
-      bodySize += chunk.length;
+      if (tooLarge || settled) return;
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      bodySize += buf.length;
       if (bodySize > maxBytes) {
         tooLarge = true;
+        chunks.length = 0;
         return;
       }
-      body += chunk;
+      chunks.push(buf);
     });
 
     req.on("end", () => {
       if (tooLarge) {
-        callback(new Error("payload too large"));
+        done(new Error("payload too large"));
         return;
       }
 
-      if (!body) {
-        callback(null, {});
+      if (chunks.length === 0) {
+        done(null, {});
         return;
       }
 
       try {
+        const body = Buffer.concat(chunks).toString("utf8");
         const data = JSON.parse(body);
         if (!data || typeof data !== "object") {
-          callback(new Error("payload must be an object"));
+          done(new Error("payload must be an object"));
           return;
         }
-        callback(null, data);
+        done(null, data);
       } catch (error) {
-        callback(error);
+        done(error);
       }
     });
   }
@@ -1458,10 +1471,16 @@ function injectViaAgentBusOnce(agentBus, injectBody, options = {}) {
   }
 
   return new Promise((resolve, reject) => {
+    const { StringDecoder } = require("string_decoder");
     let settled = false;
+    let wallClockTimer = null;
     const finish = (error, value) => {
       if (settled) return;
       settled = true;
+      if (wallClockTimer) {
+        clearTimeout(wallClockTimer);
+        wallClockTimer = null;
+      }
       if (error) reject(error);
       else resolve(value);
     };
@@ -1536,9 +1555,10 @@ function injectViaAgentBusOnce(agentBus, injectBody, options = {}) {
         }
       };
 
+      const decoder = new StringDecoder("utf8");
       res.on("data", (chunk) => {
         if (settled) return;
-        streamBuffer += chunk.toString("utf8");
+        streamBuffer += decoder.write(chunk);
         let sep = streamBuffer.indexOf("\n\n");
         while (sep >= 0) {
           const block = streamBuffer.slice(0, sep);
@@ -1551,6 +1571,18 @@ function injectViaAgentBusOnce(agentBus, injectBody, options = {}) {
 
       res.on("end", () => {
         if (settled) return;
+        const tail = decoder.end();
+        if (tail) {
+          streamBuffer += tail;
+          let sep = streamBuffer.indexOf("\n\n");
+          while (sep >= 0) {
+            const block = streamBuffer.slice(0, sep);
+            streamBuffer = streamBuffer.slice(sep + 2);
+            consumeBlock(block);
+            if (settled) return;
+            sep = streamBuffer.indexOf("\n\n");
+          }
+        }
         if (summary.done) {
           finish(null, summary);
           return;
@@ -1561,6 +1593,15 @@ function injectViaAgentBusOnce(agentBus, injectBody, options = {}) {
         finish(error);
       });
     });
+
+    wallClockTimer = setTimeout(() => {
+      const error = new Error(`agent-session-bus inject timeout after ${timeoutMs}ms`);
+      error.code = "AGENT_BUS_INJECT_TIMEOUT";
+      error.statusCode = 504;
+      req.destroy(error);
+      finish(error);
+    }, timeoutMs);
+    if (typeof wallClockTimer.unref === "function") wallClockTimer.unref();
 
     req.on("timeout", () => {
       const error = new Error(`agent-session-bus inject timeout after ${timeoutMs}ms`);
