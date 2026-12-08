@@ -115,6 +115,28 @@ test("a source-scoped card binds voice to its original Agent and Session while s
     sessionId: "review-42",
   });
   assert.equal(formatDeviceSessionTitle(session), "CLAUDE · Review layout");
+  assert.equal(
+    formatDeviceSessionTitle({
+      id: "antigravity::conv-1",
+      sourceSessionId: "conv-1",
+      agentId: "antigravity",
+      name: "Antigravity 会话",
+      displayTitle: "Antigravity",
+      cwd: "/Users/demo/Hachimo",
+    }),
+    "ANTIGRAVITY · Hachimo",
+  );
+  assert.equal(
+    formatDeviceSessionTitle({
+      id: "antigravity::conv-2",
+      sourceSessionId: "conv-2",
+      agentId: "antigravity",
+      name: "移植 ESP32-P4 固件",
+      displayTitle: "Antigravity",
+      cwd: "/Users/demo/Hachimo",
+    }),
+    "ANTIGRAVITY · 移植 ESP32-P4 固件",
+  );
 });
 
 test("P4 card content prefers live text, suppresses plugin payloads, and respects UTF-8 limits", () => {

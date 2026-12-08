@@ -1787,7 +1787,9 @@ function buildAntigravityHookDisplay(payload, status, event) {
     speaking: "正在回复", waiting_user: "等待确认", done: "已完成",
     error: "执行失败", idle: "等待任务", sleeping: "会话已结束",
   }[status] || "正在处理";
-  return { title: "Antigravity", content, status, event, updatedAtMs: Date.now() };
+  const explicitTitle = compactHookText(payload?.session_title, 120);
+  const title = explicitTitle && explicitTitle !== "Antigravity 会话" ? explicitTitle : "";
+  return { title, content, status, event, updatedAtMs: Date.now() };
 }
 
 function buildGeminiAppHookDisplay(payload, status, event) {
@@ -1796,7 +1798,9 @@ function buildGeminiAppHookDisplay(payload, status, event) {
     speaking: "正在回复", waiting_user: "等待确认", done: "已完成",
     error: "执行失败", idle: "等待任务", sleeping: "会话已结束",
   }[status] || "正在处理";
-  return { title: "Gemini App", content, status, event, updatedAtMs: Date.now() };
+  const explicitTitle = compactHookText(payload?.session_title, 120);
+  const title = explicitTitle && explicitTitle !== "Gemini App" && explicitTitle !== "Gemini App 会话" ? explicitTitle : "";
+  return { title, content, status, event, updatedAtMs: Date.now() };
 }
 
 function publishPermissionRequest(config, payload) {

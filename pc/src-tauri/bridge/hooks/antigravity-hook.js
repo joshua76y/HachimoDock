@@ -22,6 +22,7 @@ const MAX_HEADER_BYTES = 128;
 const MAX_QUESTION_BYTES = 1024;
 const MAX_LABEL_BYTES = 192;
 const MAX_DESCRIPTION_BYTES = 512;
+const MAX_TRANSCRIPT_HEAD_BYTES = 16 * 1024;
 const MAX_TRANSCRIPT_TAIL_BYTES = 64 * 1024;
 
 function cleanLine(value, maxBytes) {
@@ -54,10 +55,63 @@ function cleanDisplayText(value, maxChars = 240) {
   return stripped.length > maxChars ? `${stripped.slice(0, maxChars - 1)}…` : stripped;
 }
 
+function stripUserRequestTags(raw) {
+  if (typeof raw !== "string") return "";
+  const match = raw.match(/<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/i);
+  const inner = match ? match[1] : raw.replace(/<(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|CONTEXT_SUMMARY)>[\s\S]*?<\/(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|CONTEXT_SUMMARY)>/gi, "");
+  return cleanDisplayText(inner, 48);
+}
+
+function extractConversationTitle(transcriptPath, fallbackUserInput, cwd) {
+  if (typeof transcriptPath === "string" && transcriptPath.trim()) {
+    try {
+      const stat = fs.statSync(transcriptPath);
+      if (stat.isFile() && stat.size > 0) {
+        const readSize = Math.min(stat.size, MAX_TRANSCRIPT_HEAD_BYTES);
+        const buffer = Buffer.alloc(readSize);
+        const fd = fs.openSync(transcriptPath, "r");
+        try {
+          fs.readSync(fd, buffer, 0, readSize, 0);
+        } finally {
+          fs.closeSync(fd);
+        }
+        const lines = buffer.toString("utf8").split(/\r?\n/).filter((line) => line.trim().startsWith("{"));
+        for (const line of lines) {
+          try {
+            const entry = JSON.parse(line);
+            const isUser = entry?.type === "USER_INPUT"
+              || entry?.source === "USER_EXPLICIT"
+              || String(entry?.role || "").toLowerCase() === "user";
+            if (!isUser) continue;
+            const rawText = typeof entry.content === "string"
+              ? entry.content
+              : (typeof entry.text === "string" ? entry.text : "");
+            const title = stripUserRequestTags(rawText);
+            if (title) return title;
+          } catch {
+            // Ignore malformed or truncated line
+          }
+        }
+      }
+    } catch {
+      // Missing transcript is non-fatal
+    }
+  }
+  const fromInput = stripUserRequestTags(fallbackUserInput);
+  if (fromInput) return fromInput;
+  if (typeof cwd === "string" && cwd.trim()) {
+    const base = path.basename(cwd.trim().replace(/[\\/]+$/, ""));
+    if (base) return cleanDisplayText(base, 48);
+  }
+  return "";
+}
+
 function textFromMessageEntry(entry) {
   if (!entry || typeof entry !== "object") return "";
+  if (entry.type === "GENERIC" || entry.type === "USER_INPUT" || entry.type === "SYSTEM_MESSAGE") return "";
+  const isPlannerResponse = entry.source === "MODEL" && entry.type === "PLANNER_RESPONSE";
   const role = String(entry.role || entry.author || entry.speaker || entry.type || "").toLowerCase();
-  const isAssistant = role.includes("assistant") || role.includes("model") || role.includes("agent");
+  const isAssistant = isPlannerResponse || role.includes("assistant") || role.includes("model") || role.includes("agent");
   if (!isAssistant) return "";
 
   const candidates = [
@@ -242,13 +296,14 @@ function statePayloadForHook(payload, overrides = {}) {
     }
   }
 
+  const realTitle = extractConversationTitle(payload.transcriptPath, payload.lastUserInput, cwd);
   return {
     agent_id: "antigravity",
     session_id: sessionId,
     event,
     state,
-    session_title: "Antigravity 会话",
-    session_title_explicit: false,
+    session_title: realTitle || "Antigravity 会话",
+    session_title_explicit: Boolean(realTitle),
     ...(cwd ? { cwd } : {}),
     ...(toolName ? { tool_name: toolName } : {}),
     ...(displayContent ? { display_content: displayContent } : {}),
@@ -412,6 +467,8 @@ if (require.main === module) {
 module.exports = {
   cleanLine,
   cleanDisplayText,
+  stripUserRequestTags,
+  extractConversationTitle,
   extractLastAssistantReply,
   normalizeAskQuestions,
   formatDeviceAnswerReason,

@@ -105,14 +105,59 @@ export function p4SessionSwitchTarget(currentSessionId, sessions, agentId, direc
   );
 }
 
+function isRedundantAgentTitle(title, agentId, agentLabel) {
+  const norm = (value) => normalizeText(value).toLowerCase().replace(/[\s\-_·]+/g, "");
+  const t = norm(title);
+  if (!t) return true;
+  const redundant = new Set(
+    [
+      agentId,
+      agentLabel,
+      `${agentLabel}会话`,
+      `${agentId}会话`,
+      "antigravity",
+      "antigravity会话",
+      "workbuddy",
+      "workbuddy会话",
+      "geminiapp",
+      "geminiapp会话",
+      "gemini",
+      "deepseekharness",
+      "deepseek",
+      "codex",
+      "codex会话",
+      "claude",
+      "claudecode",
+      "claude会话",
+      "mimocode",
+      "mimocode会话",
+      "openclaw",
+      "openclaw会话",
+      "会话",
+    ].map(norm).filter(Boolean),
+  );
+  return redundant.has(t);
+}
+
+function basenameFromCwd(cwd) {
+  const cleaned = normalizeText(cwd).replace(/[\\/]+$/, "");
+  if (!cleaned) return "";
+  const parts = cleaned.split(/[\\/]/).filter(Boolean);
+  return parts[parts.length - 1] || "";
+}
+
 export function formatDeviceSessionTitle(session, fallbackSessionId = "") {
-  const title = p4SessionDisplayTitle(session);
+  const rawTitle = p4SessionDisplayTitle(session);
   const agentId = normalizeText(session?.agentId).toLowerCase();
   const agentLabel = P4_AGENT_CARD_LABELS[agentId] || agentId.toUpperCase();
+  const title = isRedundantAgentTitle(rawTitle, agentId, agentLabel)
+    ? basenameFromCwd(session?.cwd)
+    : rawTitle;
   if (title) return agentLabel ? `${agentLabel} · ${title}` : title;
-  const sessionId = normalizeText(session?.id) || normalizeText(fallbackSessionId);
+  const sessionId = normalizeText(session?.sourceSessionId) || normalizeText(session?.id) || normalizeText(fallbackSessionId);
   const fallback = sessionId && sessionId !== "auto" ? `会话 ${sessionId.slice(0, 8)}` : "";
-  return agentLabel && fallback ? `${agentLabel} · ${fallback}` : fallback;
+  if (agentLabel && fallback) return `${agentLabel} · ${fallback}`;
+  return agentLabel || fallback;
 }
 
 export function p4SessionBindingTarget(session, fallbackAgentId = "") {

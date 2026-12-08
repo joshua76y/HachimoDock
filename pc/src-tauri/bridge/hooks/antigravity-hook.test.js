@@ -7,6 +7,7 @@ const http = require("node:http");
 const os = require("node:os");
 const path = require("node:path");
 const {
+  extractConversationTitle,
   extractLastAssistantReply,
   normalizeAskQuestions,
   handleAntigravityHook,
@@ -18,19 +19,24 @@ function mkShortTempDir(prefix) {
   return fs.mkdtempSync(path.join(base, prefix));
 }
 
-test("extractLastAssistantReply reads latest assistant message from JSONL transcript", () => {
+test("extractConversationTitle and extractLastAssistantReply parse Antigravity transcript format", () => {
   const dir = mkShortTempDir("ag-tr-");
   const file = path.join(dir, "transcript.jsonl");
   fs.writeFileSync(
     file,
     [
-      JSON.stringify({ role: "user", content: "hi" }),
-      JSON.stringify({ role: "assistant", content: "旧回复" }),
-      JSON.stringify({ role: "user", content: "next" }),
-      JSON.stringify({ role: "model", parts: [{ text: "已经完成 **Antigravity** 接入！" }] }),
+      JSON.stringify({
+        step_index: 0,
+        source: "USER_EXPLICIT",
+        type: "USER_INPUT",
+        content: "<USER_REQUEST>\n移植 ESP32-P4 桌面宠物固件与按键交互\n</USER_REQUEST>\n<ADDITIONAL_METADATA>time</ADDITIONAL_METADATA>",
+      }),
+      JSON.stringify({ step_index: 1, source: "MODEL", type: "GENERIC", content: "tool output ignored" }),
+      JSON.stringify({ step_index: 2, source: "MODEL", type: "PLANNER_RESPONSE", content: "已经完成 **Antigravity** 接入！" }),
     ].join("\n") + "\n",
   );
   try {
+    assert.equal(extractConversationTitle(file, "", "/tmp/Hachimo"), "移植 ESP32-P4 桌面宠物固件与按键交互");
     assert.equal(extractLastAssistantReply(file), "已经完成 Antigravity 接入！");
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
