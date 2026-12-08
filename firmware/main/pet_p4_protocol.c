@@ -442,13 +442,19 @@ static void flush_deferred_reply(pet_p4_send_line_fn send_line,void *ctx){
   }
 }
 #endif
+static portMUX_TYPE g_wall_clock_lock = portMUX_INITIALIZER_UNLOCKED;
+
 /* Best-effort host wall clock from the latest system/heartbeat tsMs. Returns 0
  * until an anchor was received, so callers can fail closed instead of guessing. */
 static unsigned long long host_wall_clock_estimate_ms(unsigned long long now_ms) {
-  unsigned long long elapsed_ms;
-  if (!g_host_wall_clock_ms || !g_host_wall_clock_at_ms) return 0;
-  elapsed_ms = now_ms >= g_host_wall_clock_at_ms ? now_ms - g_host_wall_clock_at_ms : 0;
-  return g_host_wall_clock_ms + elapsed_ms;
+  unsigned long long base_ms, at_ms, elapsed_ms;
+  taskENTER_CRITICAL(&g_wall_clock_lock);
+  base_ms = g_host_wall_clock_ms;
+  at_ms = g_host_wall_clock_at_ms;
+  taskEXIT_CRITICAL(&g_wall_clock_lock);
+  if (!base_ms || !at_ms) return 0;
+  elapsed_ms = now_ms >= at_ms ? now_ms - at_ms : 0;
+  return base_ms + elapsed_ms;
 }
 
 /* 侧栏时钟用：没收到 heartbeat 锚点前返回 0，调用方自己显示 "--:--"。 */
@@ -4833,6 +4839,9 @@ bool pet_p4_handle_line_with_reply(
       cJSON_Delete(root);
       return false;
     }
+    if (strcmp(state->screen_page, "nes") == 0 && strcmp(page, "nes") != 0 && pet_p4_nes_active()) {
+      pet_p4_nes_close();
+    }
     copy_text(state->screen_page, sizeof(state->screen_page), page);
     send_protocol_ack_if_requested(send_line, ctx, topic, payload);
   } else if (strcmp(topic, "stats/update") == 0 || strcmp(topic, "runtime/stats") == 0) {
@@ -4957,7 +4966,10 @@ bool pet_p4_handle_line_with_reply(
       if(!pet_p4_miniapp_media_active()&&!pet_p4_miniapp_host_source(json_string(payload,"source"))) {
         pet_p4_miniapp_catalog_activate_id("music-player");
       }
-      if(pet_p4_miniapp_media_active()||pet_p4_miniapp_host_source(json_string(payload,"source")))copy_text(state->screen_page,sizeof(state->screen_page),"app");
+      if(pet_p4_miniapp_media_active()||pet_p4_miniapp_host_source(json_string(payload,"source"))){
+        if(strcmp(state->screen_page,"nes")==0&&pet_p4_nes_active())pet_p4_nes_close();
+        copy_text(state->screen_page,sizeof(state->screen_page),"app");
+      }
     }
     state->last_update_ms += 1;
   } else if (strcmp(topic, "audio/volume") == 0) {
@@ -5094,8 +5106,10 @@ bool pet_p4_handle_line_with_reply(
         send_line("{\"topic\":\"wasm/uv_request\",\"payload\":{}}", ctx);
     }
     if (host_ts_ms >= PET_P4_WALL_CLOCK_EPOCH_MIN_MS) {
+      taskENTER_CRITICAL(&g_wall_clock_lock);
       g_host_wall_clock_ms = host_ts_ms;
       g_host_wall_clock_at_ms = heartbeat_now_ms;
+      taskEXIT_CRITICAL(&g_wall_clock_lock);
     }
     send_protocol_ack_if_requested(send_line, ctx, topic, payload);
   } else if (strcmp(topic, "control/apply-wifi") == 0) {

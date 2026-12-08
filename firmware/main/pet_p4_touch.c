@@ -22,6 +22,7 @@
 
 #include "pet_p4_assets.h"
 #include "pet_p4_miniapp.h"
+#include "pet_p4_nes.h"
 #include "pet_p4_center_layout.h"
 #include "pet_p4_touch_core.h"
 
@@ -521,6 +522,13 @@ void pet_p4_touch_process(
   touch_sample_t sample;
   if (!g_touch_queue) return;
   while (xQueueReceive(g_touch_queue, &sample, 0) == pdTRUE) {
+    if (state && strcmp(state->screen_page, "nes") == 0 && pet_p4_nes_active()) {
+      /* While NES owns the display, ignore touch so swipes cannot orphan NES
+       * and taps cannot click hidden approval/question modals. */
+      g_approval_stroke = g_question_stroke = false;
+      g_test_stroke = g_component_stroke = g_app_stroke = false;
+      continue;
+    }
     if (sample.has_gesture && pet_p4_touch_feedback_due(&sample.gesture, monotonic_ms()))
       (void)pet_p4_audio_touch_feedback();
     /* The modal owns the entire touch stroke, even over a running component.

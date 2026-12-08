@@ -158,6 +158,7 @@ typedef struct {
 static const char *TAG = "pet-p4-input";
 static QueueHandle_t g_event_queue;
 static pet_p4_input_config_t g_config;
+static portMUX_TYPE g_config_lock = portMUX_INITIALIZER_UNLOCKED;
 static atomic_uint g_config_generation = 1;
 static atomic_uint g_dropped_events;
 static unsigned int g_event_sequence;
@@ -576,10 +577,12 @@ static bool migrate_v9_config(pet_p4_input_config_t *config) {
   return true;
 }
 
+static pet_p4_input_binding_t *find_binding(pet_p4_input_config_t *config, const char *event);
+
 static bool migrate_v10_config(pet_p4_input_config_t *config) {
-  if (!config) return false;
+  if (!config || config->version != 10 || !config_bindings_are_valid(config)) return false;
   /* v11：语音按键从 1红 改到 4绿。旧配置里 1红 按住若仍是 voice_ptt，
-   * 清空它，避免两个键同时触发录音；4绿 按住补上 voice_ptt。 */
+   * 清空它，避免两个键同时触发录音；4绿 按住若尚无条目则补上 voice_ptt。 */
   migrate_default_binding(
     config,
     "button.1.hold",
@@ -588,14 +591,18 @@ static bool migrate_v10_config(pet_p4_input_config_t *config) {
     "disabled",
     ""
   );
-  migrate_default_binding(
-    config,
-    "button.4.hold",
-    "disabled",
-    "",
-    "voice_ptt",
-    ""
-  );
+  if (find_binding(config, "button.4.hold")) {
+    migrate_default_binding(
+      config,
+      "button.4.hold",
+      "disabled",
+      "",
+      "voice_ptt",
+      ""
+    );
+  } else {
+    add_default_binding(config, "button.4.hold", "voice_ptt", "");
+  }
   config->version = PET_P4_INPUT_CONFIG_VERSION;
   return true;
 }
@@ -609,7 +616,7 @@ static bool migrate_input_config(pet_p4_input_config_t *config) {
   if (config->version == 6 && !migrate_v6_config(config)) return false;
   if (config->version == 7 && !migrate_v7_config(config)) return false;
   if (config->version == 8 && !migrate_v8_config(config)) return false;
-  if (config->version == 9) return migrate_v9_config(config);
+  if (config->version == 9 && !migrate_v9_config(config)) return false;
   return config->version == 10 && migrate_v10_config(config);
 }
 
@@ -632,7 +639,9 @@ static void load_persisted_config(void) {
   esp_err_t err = nvs_get_blob(handle, PET_P4_INPUT_NVS_KEY, &stored, &size);
   nvs_close(handle);
   if (err == ESP_OK && size == sizeof(stored) && config_is_valid(&stored)) {
+    taskENTER_CRITICAL(&g_config_lock);
     g_config = stored;
+    taskEXIT_CRITICAL(&g_config_lock);
     ESP_LOGI(TAG, "restored %u input bindings from NVS", (unsigned int) g_config.binding_count);
   } else if (err == ESP_OK && size == sizeof(stored)) {
     const uint32_t stored_version = stored.version;
@@ -641,7 +650,9 @@ static void load_persisted_config(void) {
       return;
     }
     esp_err_t persist_err = persist_config(&stored);
+    taskENTER_CRITICAL(&g_config_lock);
     g_config = stored;
+    taskEXIT_CRITICAL(&g_config_lock);
     if (persist_err == ESP_OK) {
       ESP_LOGI(
         TAG,
@@ -658,14 +669,17 @@ static void load_persisted_config(void) {
   atomic_fetch_add_explicit(&g_config_generation, 1, memory_order_release);
 }
 
-static pet_p4_input_binding_t *find_binding(pet_p4_input_config_t *config, const char *event);
-
 bool pet_p4_input_action_for(const char *event, char *out, size_t out_size) {
   if (!event || !out || out_size == 0) return false;
+  bool found = false;
+  taskENTER_CRITICAL(&g_config_lock);
   const pet_p4_input_binding_t *binding = find_binding(&g_config, event);
-  if (!binding) return false;
-  copy_text(out, out_size, binding->action);
-  return true;
+  if (binding) {
+    copy_text(out, out_size, binding->action);
+    found = true;
+  }
+  taskEXIT_CRITICAL(&g_config_lock);
+  return found;
 }
 
 unsigned int pet_p4_input_config_generation(void) {
@@ -802,7 +816,9 @@ bool pet_p4_input_handle_config(
     send_config_ack(send_line, ctx, legacy_button_config, request_id, false, 0, error);
     return false;
   }
+  taskENTER_CRITICAL(&g_config_lock);
   g_config = *next;
+  taskEXIT_CRITICAL(&g_config_lock);
   atomic_fetch_add_explicit(&g_config_generation, 1, memory_order_release);
   free(next);
   send_config_ack(
@@ -1224,7 +1240,9 @@ esp_err_t pet_p4_input_reset_config(void) {
   load_default_config(&defaults);
   esp_err_t err = persist_config(&defaults);
   if (err == ESP_OK) {
+    taskENTER_CRITICAL(&g_config_lock);
     g_config = defaults;
+    taskEXIT_CRITICAL(&g_config_lock);
     atomic_fetch_add_explicit(&g_config_generation, 1, memory_order_release);
   }
   return err;
@@ -1351,17 +1369,31 @@ bool pet_p4_input_question_action(pet_p4_runtime_state_t *state, pet_p4_send_lin
   return sent;
 }
 
+static bool approval_decision_for_event(const pet_p4_input_event_t *event, bool *allow);
+
 static bool handle_question_input(pet_p4_runtime_state_t *state, pet_p4_send_line_fn send_line,
     void *ctx, const pet_p4_input_event_t *event) {
   if (!state || !event || !state->question_screen.active) return false;
+  if (event->gesture == PET_P4_INPUT_GESTURE_HOLD_END && state->session_voice_active) {
+    /* Stop any PTT capture started before the question modal appeared. */
+    state->session_voice_active = false;
+    (void) pet_p4_audio_capture_stop();
+  }
   const char *action = NULL;
   if (event->control == PET_P4_INPUT_CONTROL_JOYSTICK && event->gesture == PET_P4_INPUT_GESTURE_DIRECTION) {
     if (event->delta == PET_P4_JOYSTICK_UP || event->delta == PET_P4_JOYSTICK_LEFT) action = "previous";
     if (event->delta == PET_P4_JOYSTICK_DOWN || event->delta == PET_P4_JOYSTICK_RIGHT) action = "next";
   } else if (event->gesture == PET_P4_INPUT_GESTURE_SHORT_PRESS) {
-    if (event->control == PET_P4_INPUT_CONTROL_JOY_PRESS) action = pet_question_press_action(&state->question_screen);
-    if (event->control == PET_P4_INPUT_CONTROL_KEY1) action = "confirm";
-    if (event->control == PET_P4_INPUT_CONTROL_BOOT) action = "cancel";
+    bool allow = false;
+    if (event->control == PET_P4_INPUT_CONTROL_JOY_PRESS) {
+      action = pet_question_press_action(&state->question_screen);
+    } else if (approval_decision_for_event(event, &allow)) {
+      action = allow ? "confirm" : "cancel";
+    } else if (event->control == PET_P4_INPUT_CONTROL_KEY1) {
+      action = "confirm";
+    } else if (event->control == PET_P4_INPUT_CONTROL_BOOT) {
+      action = "cancel";
+    }
   }
   if (action) (void)pet_p4_input_question_action(state, send_line, ctx, action);
   return true;
@@ -2015,6 +2047,7 @@ static void dispatch_binding_event(
         handled_locally = true;
       } else {
         handled_locally = pet_p4_audio_capture_start(state && state->session_queue_count == 0) == ESP_OK;
+        if (!handled_locally && state) state->session_voice_active = false;
       }
     }
   }

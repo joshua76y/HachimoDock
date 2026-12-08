@@ -47,7 +47,7 @@
  * healthy connection halfway through its first JSON line.  Large configuration
  * and inventory replies can need several Wi-Fi windows; retain their JSONL
  * tail for up to three seconds rather than corrupting the stream. */
-#define TCP_SEND_RETRY_BUDGET_US 3000000
+#define TCP_SEND_RETRY_BUDGET_US 120000
 
 /* main.c 注入 */
 static pet_p4_tcp_enqueue_fn g_enqueue;

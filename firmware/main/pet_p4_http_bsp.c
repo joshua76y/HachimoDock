@@ -83,7 +83,7 @@ static esp_err_t status_get(httpd_req_t *req) {
   esp_chip_info_t chip;
   esp_chip_info(&chip);
 
-  char body[1792];
+  static char body[1792];
   char tf_pack[65];
   tf_pack[0] = '\0';
   pet_p4_raw_assets_tf_pack_id(tf_pack, sizeof(tf_pack));

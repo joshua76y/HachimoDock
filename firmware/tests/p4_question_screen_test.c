@@ -42,9 +42,21 @@ int main(void) {
   assert(!strcmp(pet_question_press_action(&current), "confirm"));
   assert(!strcmp(pet_question_touch_action(&current, 1), "cancel"));
   assert(!strcmp(pet_question_touch_action(&current, 2), "confirm"));
+  /* Disabled confirm on text-only page (option_index < 0) must not emit "confirm" */
+  current.option_index = -1;
+  assert(pet_question_touch_action(&current, 2) == NULL);
+  assert(!pet_question_screen_action(&current, "confirm"));
+  /* Multi-select: left button is "cancel" when option_index < 0, "select" on option page */
   current.multi_select = true;
+  assert(!strcmp(pet_question_touch_action(&current, 1), "cancel"));
+  assert(pet_question_touch_action(&current, 2) == NULL);
+  current.option_index = 0;
+  memset(current.option_selected, 0, sizeof(current.option_selected));
+  current.selected = false;
   assert(!strcmp(pet_question_press_action(&current), "select"));
   assert(!strcmp(pet_question_touch_action(&current, 1), "select"));
+  assert(pet_question_touch_action(&current, 2) == NULL);
+  current.option_selected[0] = true;
   assert(!strcmp(pet_question_touch_action(&current, 2), "confirm"));
   page.active = true; page.revision = 4; page.page_count = 513;
   assert(!pet_question_screen_update(&current, &page));

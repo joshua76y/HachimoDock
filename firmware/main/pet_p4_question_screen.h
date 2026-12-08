@@ -96,6 +96,20 @@ static inline int pet_question_button_hit(int x, int y) {
   return pet_question_button_hit_for(NULL, x, y);
 }
 
+static inline bool pet_question_can_confirm(const pet_question_screen_t *page) {
+  if (!page || !page->active) return false;
+  if (page->multi_select) {
+    if (page->selected) return true;
+    unsigned limit = page->option_labels_count <= PET_QUESTION_MAX_OPTIONS
+      ? page->option_labels_count : PET_QUESTION_MAX_OPTIONS;
+    for (unsigned i = 0; i < limit; ++i) {
+      if (page->option_selected[i]) return true;
+    }
+    return false;
+  }
+  return page->option_index >= 0;
+}
+
 static inline const char *pet_question_press_action(const pet_question_screen_t *page) {
   return page && page->multi_select ? "select" : "confirm";
 }
@@ -104,8 +118,8 @@ static inline const char *pet_question_touch_action(const pet_question_screen_t 
   static const char *const k_picks[PET_QUESTION_MAX_OPTIONS] = {
     "pick:0", "pick:1", "pick:2", "pick:3", "pick:4", "pick:5"
   };
-  if (button == 1) return page && page->multi_select ? "select" : "cancel";
-  if (button == 2) return "confirm";
+  if (button == 1) return (page && page->multi_select && page->option_index >= 0) ? "select" : "cancel";
+  if (button == 2) return pet_question_can_confirm(page) ? "confirm" : NULL;
   if (button >= 100 && button < 100 + PET_QUESTION_MAX_OPTIONS) {
     unsigned idx = (unsigned)(button - 100);
     if (page && idx < page->option_count) return k_picks[idx];
@@ -147,7 +161,9 @@ static inline bool pet_question_screen_action(pet_question_screen_t *current, co
   if ((!strcmp(action, "next") && current->page_index + 1 < current->page_count) ||
       (!strcmp(action, "previous") && (current->page_index > 0 || current->question_index > 0)) ||
       (!strcmp(action, "select") && current->option_index >= 0) ||
-      is_pick || !strcmp(action, "confirm") || !strcmp(action, "cancel")) {
+      is_pick ||
+      (!strcmp(action, "confirm") && pet_question_can_confirm(current)) ||
+      !strcmp(action, "cancel")) {
     current->waiting = true;
     return true;
   }

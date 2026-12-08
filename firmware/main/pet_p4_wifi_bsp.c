@@ -171,8 +171,12 @@ esp_err_t pet_p4_wifi_init(const char *ssid, const char *password) {
   ESP_RETURN_ON_ERROR(ensure_netif(), TAG, "netif 初始化失败");
   ESP_RETURN_ON_ERROR(ensure_event_loop(), TAG, "事件循环创建失败");
 
-  esp_netif_t *sta = esp_netif_create_default_wifi_sta();
-  if (sta) esp_netif_set_hostname(sta, PET_P4_WIFI_HOSTNAME);
+  static esp_netif_t *s_sta_netif;
+  static bool s_handlers_registered;
+  if (!s_sta_netif) {
+    s_sta_netif = esp_netif_create_default_wifi_sta();
+    if (s_sta_netif) esp_netif_set_hostname(s_sta_netif, PET_P4_WIFI_HOSTNAME);
+  }
 
   /* 🔴 必须显式初始化 ESP-Hosted 的 SDIO 传输层。
    * esp_hosted 1.4.* 里 esp_hosted_host_init.c 用的是
@@ -198,14 +202,17 @@ esp_err_t pet_p4_wifi_init(const char *ssid, const char *password) {
            (int) cfg.mgmt_sbuf_num);
   ESP_RETURN_ON_ERROR(esp_wifi_init(&cfg), TAG, "wifi 初始化失败");
 
-  ESP_RETURN_ON_ERROR(
-    esp_event_handler_instance_register(WIFI_EVENT, ESP_EVENT_ANY_ID,
-                                        &on_wifi_event, NULL, NULL),
-    TAG, "注册 WiFi 事件失败");
-  ESP_RETURN_ON_ERROR(
-    esp_event_handler_instance_register(IP_EVENT, ESP_EVENT_ANY_ID,
-                                        &on_wifi_event, NULL, NULL),
-    TAG, "注册 IP 事件失败");
+  if (!s_handlers_registered) {
+    ESP_RETURN_ON_ERROR(
+      esp_event_handler_instance_register(WIFI_EVENT, ESP_EVENT_ANY_ID,
+                                          &on_wifi_event, NULL, NULL),
+      TAG, "注册 WiFi 事件失败");
+    ESP_RETURN_ON_ERROR(
+      esp_event_handler_instance_register(IP_EVENT, ESP_EVENT_ANY_ID,
+                                          &on_wifi_event, NULL, NULL),
+      TAG, "注册 IP 事件失败");
+    s_handlers_registered = true;
+  }
 
   wifi_config_t wc;
   wifi_fill_config(&wc, ssid, password);

@@ -7511,11 +7511,17 @@ static __attribute__((noinline)) void draw_question_body_lines(
       }
     }
     const char *line_end = (!hit_newline && *scan && soft_end && soft_end > cursor) ? soft_end : hard_end;
-    if (line_end <= cursor) break;
     const char *next_cursor = line_end;
     if (hit_newline) {
       if (*next_cursor == '\r') next_cursor += 1;
       if (*next_cursor == '\n') next_cursor += 1;
+    }
+    if (line_end <= cursor) {
+      if (next_cursor > cursor) {
+        cursor = next_cursor;
+        continue;
+      }
+      break;
     }
     size_t len = (size_t)(line_end - cursor);
     if (len >= sizeof(line_buf)) len = sizeof(line_buf) - 1;
@@ -7643,13 +7649,14 @@ static __attribute__((noinline)) void draw_question_overlay(const pet_p4_runtime
   draw_text_center(hint, 320, 372, 556, q->waiting ? outline : muted, 1);
 
   /* Clean 2-button bottom bar (NO prev/next buttons!) */
-  const char *left_label = q->multi_select ? (q->selected ? "取消勾选" : "勾选当前") : "取消";
-  uint16_t left_fill = q->multi_select ? rgb565(22, 42, 62) : rgb565(52, 22, 22);
-  uint16_t left_border = q->multi_select ? rgb565(86, 168, 240) : rgb565(224, 92, 86);
-  uint16_t left_ink = q->multi_select ? rgb565(176, 220, 255) : rgb565(255, 156, 148);
+  const bool left_is_toggle = q->multi_select && q->option_index >= 0;
+  const char *left_label = left_is_toggle ? (q->selected ? "取消勾选" : "勾选当前") : "取消";
+  uint16_t left_fill = left_is_toggle ? rgb565(22, 42, 62) : rgb565(52, 22, 22);
+  uint16_t left_border = left_is_toggle ? rgb565(86, 168, 240) : rgb565(224, 92, 86);
+  uint16_t left_ink = left_is_toggle ? rgb565(176, 220, 255) : rgb565(255, 156, 148);
   draw_approval_button(42, 398, 266, 46, left_label, left_fill, left_border, left_ink);
 
-  bool can_confirm = q->multi_select ? (selected_count > 0 || q->selected) : (q->option_index >= 0);
+  bool can_confirm = pet_question_can_confirm(q);
   if (q->multi_select) {
     if (selected_count > 0) snprintf(right_label, sizeof(right_label), "提交已选 (%u)", selected_count);
     else snprintf(right_label, sizeof(right_label), "请先勾选");
@@ -8071,7 +8078,7 @@ esp_err_t pet_p4_renderer_render_transfer_status(
     0,
     0,
     BSP_LCD_H_RES,
-    BSP_LCD_V_RES,
+    PET_P4_PANEL_CONTENT_H,
     g_native_framebuffer
   );
 }
@@ -8094,7 +8101,7 @@ esp_err_t pet_p4_renderer_render_nes(unsigned long long now_ms)
   snprintf(g_last_render_page, sizeof(g_last_render_page), "%s", "nes");
   ESP_RETURN_ON_ERROR(rotate_landscape_to_panel(), TAG, "rotate NES framebuffer");
   return pet_p4_lcd_draw_rgb565(
-    0, 0, BSP_LCD_H_RES, BSP_LCD_V_RES, g_native_framebuffer
+    0, 0, BSP_LCD_H_RES, PET_P4_PANEL_CONTENT_H, g_native_framebuffer
   );
 }
 

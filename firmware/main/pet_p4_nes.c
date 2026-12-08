@@ -173,6 +173,8 @@ static const uint8_t nes_font[][5] = {
   {0x00,0x60,0x60,0x00,0x00}, /* . */
   {0x40,0x40,0x40,0x40,0x40}, /* _ */
   {0x08,0x08,0x08,0x08,0x08}, /* - */
+  {0x20,0x10,0x08,0x04,0x02}, /* / */
+  {0x00,0x14,0x00,0x00,0x00}, /* : */
 };
 /* Alphabet, digits, and the three punctuation glyphs are stored compactly. */
 
@@ -197,6 +199,8 @@ static void nes_draw_char(uint16_t *fb, int w, int h, int x, int y, char ch, uin
     else if (k == '.') glyph = 36;
     else if (k == '_') glyph = 37;
     else if (k == '-') glyph = 38;
+    else if (k == '/') glyph = 39;
+    else if (k == ':') glyph = 40;
     else return;
     const uint8_t *g = nes_font[glyph];
     for (int col = 0; col < 5; col++) {

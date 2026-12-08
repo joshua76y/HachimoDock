@@ -236,9 +236,10 @@ static void draw_agent_badge(const char *agent, unsigned int unread) {
  * 用途文字提亮——按哪个键看哪个方框立刻反白，就是接线自检。 */
 static void draw_key_row(int x, int y, const char *label, const char *name,
                          const char *gpio, uint16_t color, bool pressed) {
-  /* 亮色底（黄/绿）用深色字，暗色底（红/蓝/灰）用亮色字 */
-  const uint16_t base_fg =
-    (((color >> 5) & 0x3Fu) > ((color >> 11) & 0x1Fu)) ? C_BG : C_TEXT;
+  /* 按 RGB565 感知亮度选文字色：亮底（黄/绿）用深色字，暗底（红/蓝/灰）用亮色字 */
+  const unsigned int luma =
+    ((color >> 11) & 0x1Fu) * 3u + ((color >> 5) & 0x3Fu) * 3u + (color & 0x1Fu);
+  const uint16_t base_fg = (luma >= 160u) ? C_BG : C_TEXT;
   if (pressed) {
     fill(x, y, 19, 19, C_KEY_WHITE);
     frame(x, y, 19, 19, color);
@@ -443,6 +444,8 @@ esp_err_t pet_p4_panel_chrome_init(void) {
   if (!s_rot) s_rot = (uint16_t *) heap_caps_calloc((size_t) 480 * 160, sizeof(uint16_t),
                                                     MALLOC_CAP_8BIT);
   if (!s_bar || !s_rot) {
+    if (s_bar) { heap_caps_free(s_bar); s_bar = NULL; }
+    if (s_rot) { heap_caps_free(s_rot); s_rot = NULL; }
     ESP_LOGE(TAG, "状态栏缓冲分配失败");
     return ESP_ERR_NO_MEM;
   }

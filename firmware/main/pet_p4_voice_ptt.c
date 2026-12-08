@@ -357,26 +357,33 @@ bool pet_p4_voice_ptt_draft_active(void) {
   return true;
 }
 
+static void copy_utf8_bounded(char *dst, size_t dst_size, const char *src) {
+  if (!dst || dst_size == 0) return;
+  if (!src) { dst[0] = '\0'; return; }
+  size_t len = strnlen(src, dst_size - 1);
+  if (len == dst_size - 1 && src[len] != '\0') {
+    while (len > 0 && ((unsigned char)src[len] & 0xC0u) == 0x80u) len -= 1;
+  }
+  memcpy(dst, src, len);
+  dst[len] = '\0';
+}
+
 void pet_p4_voice_ptt_set_draft(bool active, const char *text, const char *hint) {
   (void) hint;
-  atomic_store_explicit(&g_draft_active, active, memory_order_release);
   if (active) {
-    /* 与 PC 端 VOICE_DRAFT_TTL_MS(180s) 对齐；PC 失联时自动恢复原按键设定 */
+    /* Write deadline and caption BEFORE publishing g_draft_active=true so the
+     * render/input task never observes a stale deadline and auto-expires it. */
+    char staged[256];
+    copy_utf8_bounded(staged, sizeof(staged), (text && text[0]) ? text : "");
+    taskENTER_CRITICAL(&g_draft_lock);
+    memcpy(g_draft_text, staged, sizeof(g_draft_text));
+    taskEXIT_CRITICAL(&g_draft_lock);
     const uint64_t now = (uint64_t) (esp_timer_get_time() / 1000ULL);
     atomic_store_explicit(&g_draft_until_ms, now + 180000ULL, memory_order_relaxed);
-    if (text && text[0]) {
-      char staged[256];
-      snprintf(staged, sizeof(staged), "%s", text);
-      taskENTER_CRITICAL(&g_draft_lock);
-      memcpy(g_draft_text, staged, sizeof(g_draft_text));
-      taskEXIT_CRITICAL(&g_draft_lock);
-    } else {
-      taskENTER_CRITICAL(&g_draft_lock);
-      g_draft_text[0] = '\0';
-      taskEXIT_CRITICAL(&g_draft_lock);
-    }
+    atomic_store_explicit(&g_draft_active, true, memory_order_release);
     ESP_LOGI(TAG, "voice draft mode ON (caption pinned)");
   } else {
+    atomic_store_explicit(&g_draft_active, false, memory_order_release);
     taskENTER_CRITICAL(&g_draft_lock);
     g_draft_text[0] = '\0';
     taskEXIT_CRITICAL(&g_draft_lock);
@@ -387,9 +394,7 @@ void pet_p4_voice_ptt_set_draft(bool active, const char *text, const char *hint)
 void pet_p4_voice_ptt_copy_draft_text(char *out, size_t size) {
   if (!out || size == 0) return;
   taskENTER_CRITICAL(&g_draft_lock);
-  size_t len = strnlen(g_draft_text, size - 1);
-  memcpy(out, g_draft_text, len);
-  out[len] = '\0';
+  copy_utf8_bounded(out, size, g_draft_text);
   taskEXIT_CRITICAL(&g_draft_lock);
 }
 
