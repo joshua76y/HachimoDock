@@ -262,6 +262,30 @@ int main(void) {{
   assert(strcmp(row_names[0], "确认") == 0);
   assert(strcmp(row_names[4], "确认") == 0);
   assert(strcmp(row_names[5], "--") == 0);
+
+  /* Scenario 4: NES gameplay overrides side-rail key hints with NES controller labels. */
+  g_bindings = s1; g_binding_count = sizeof(s1) / sizeof(s1[0]); row_count = 0;
+  redraw("16:20","12/08 周二","USB","空闲","NES",80,3,1,0,"antigravity",0);
+  assert(row_count == 6);
+  assert(strcmp(row_names[0], "START") == 0);
+  assert(strcmp(row_names[1], "SELECT") == 0);
+  assert(strcmp(row_names[2], "B键") == 0);
+  assert(strcmp(row_names[3], "A键") == 0);
+  assert(strcmp(row_names[4], "长按返回") == 0);
+  assert(strcmp(row_names[5], "--") == 0);
+  for (int i = 0; i < 6; i++) assert_renderable(row_names[i]);
+
+  /* Scenario 5: NES ROM picker shows picker-specific key hints. */
+  row_count = 0;
+  redraw("16:20","12/08 周二","USB","空闲","NES_PICK",80,3,1,0,"antigravity",0);
+  assert(row_count == 6);
+  assert(strcmp(row_names[0], "确认") == 0);
+  assert(strcmp(row_names[1], "--") == 0);
+  assert(strcmp(row_names[2], "确认") == 0);
+  assert(strcmp(row_names[3], "确认") == 0);
+  assert(strcmp(row_names[4], "确认/返回") == 0);
+  assert(strcmp(row_names[5], "--") == 0);
+  for (int i = 0; i < 6; i++) assert_renderable(row_names[i]);
   return 0;
 }}
 '''
@@ -279,9 +303,13 @@ int main(void) {{
 def test_input_config_generation_and_hold_end_guard():
     input_src = (FW_ROOT / "main/pet_p4_input.c").read_text(encoding="utf-8")
     chrome_src = (FW_ROOT / "main/pet_p4_panel_chrome.c").read_text(encoding="utf-8")
+    main_src = (FW_ROOT / "main/pet_p4_main.c").read_text(encoding="utf-8")
 
     assert "pet_p4_input_config_generation(void)" in input_src
     assert "pet_p4_input_config_generation()" in chrome_src
     assert "s_shown.input_gen == input_gen" in chrome_src
     assert 'event->gesture == PET_P4_INPUT_GESTURE_HOLD_END' in input_src
     assert 'strcmp(binding->action, "voice_ptt") != 0' in input_src
+    nes_render_block = main_src.split('!strcmp(g_render_state->screen_page, "nes")', 1)[1].split("} else {", 1)[0]
+    assert "pet_p4_panel_chrome_tick(" in nes_render_block
+    assert "pet_p4_panel_chrome_flush()" in nes_render_block

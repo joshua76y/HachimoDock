@@ -72,6 +72,7 @@
 #include "pet_p4_uart_control_staging.h"
 #include "pet_p4_sched_trace_rpc.h"
 #include "pet_p4_storage_io_trace_rpc.h"
+#include "pet_p4_panel_chrome.h"
 #include "pet_p4_renderer.h"
 #include "pet_p4_shared_font.h"
 #include "pet_p4_worker_locked.h"
@@ -2403,6 +2404,10 @@ void app_main(void) {
       xSemaphoreTake(g_render_mutex, portMAX_DELAY);
       if (!strcmp(g_render_state->screen_page, "nes")) {
         err = pet_p4_renderer_render_nes(now_ms);
+        if (err == ESP_OK) {
+          pet_p4_panel_chrome_tick(g_render_state, now_ms);
+          pet_p4_panel_chrome_flush();
+        }
       } else {
         err = pet_p4_renderer_render(g_render_state, &render_view, now_ms);
       }

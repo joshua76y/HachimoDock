@@ -18,6 +18,7 @@
 #include "pet_p4_battery_core.h"
 #include "pet_p4_input.h"
 #include "pet_p4_lcd.h"
+#include "pet_p4_nes.h"
 #include "pet_p4_protocol.h"
 #include "pet_p4_wifi_bsp.h"
 
@@ -333,7 +334,10 @@ static const char *state_word(const pet_p4_runtime_state_t *st, bool connected) 
 static const char *page_word(const pet_p4_runtime_state_t *st) {
   if (!strcmp(st->screen_page, "components")) return "组件";
   if (!strcmp(st->screen_page, "app")) return "应用";
-  if (!strcmp(st->screen_page, "nes")) return "NES";
+  if (!strcmp(st->screen_page, "nes")) {
+    if (pet_p4_nes_active() && pet_p4_nes_picker_active()) return "NES_PICK";
+    return "NES";
+  }
   return "主页";
 }
 
@@ -370,13 +374,16 @@ static void redraw(const char *clock, const char *date, const char *net,
 
   fill(14, 186, W - 28, 1, C_LINE);
 
-  text("按键", 14, 196, C_DIM, 1);
+  const bool nes_play = page && strcmp(page, "NES") == 0;
+  const bool nes_pick = page && strcmp(page, "NES_PICK") == 0;
+  text((nes_play || nes_pick) ? "NES按键" : "按键", 14, 196,
+       (nes_play || nes_pick) ? C_ACCENT : C_DIM, 1);
   /* 接线自检视图（物理命名）：方框填键色 —— 1红 2黄 3蓝 4绿，K=摇杆按下
    * （中性灰），B=BOOT（中性灰）。框内键名、右侧用途 + 实际 GPIO 号，
    * 按下时方框反白。 */
   static const char *const labels[] = {"1", "2", "3", "4", "K", "B"};
   /* 侧栏用途跟着设备当前绑定走，不再写死 —— 同步配置后这里立刻变化。
-   * 优先级：短按 → 长按 → 按住；三者皆显式 disabled 显示 "--"，完全无配置记录时用出厂默认。 */
+   * 进入 NES 模拟器后，按键由模拟器独立接管，侧栏切换为对应的 NES 手柄/选卡定义。 */
   static const char *const key_events[] = {
     "button.1.short_press", "button.2.short_press", "button.3.short_press",
     "button.4.short_press", "button.k.short_press", "button.b.short_press",
@@ -390,30 +397,38 @@ static void redraw(const char *clock, const char *date, const char *net,
     "button.4.hold", "button.k.hold", "button.b.hold",
   };
   static const char *const key_default_names[] = {"确认", "组件", "返回", "录音", "确认", "--"};
+  static const char *const nes_play_names[] = {"START", "SELECT", "B键", "A键", "长按返回", "--"};
+  static const char *const nes_pick_names[] = {"确认", "--", "确认", "确认", "确认/返回", "--"};
   const char *names[6];
-  for (int i = 0; i < 6; i += 1) {
-    char action[PET_P4_INPUT_ACTION_MAX] = {0};
-    bool configured = false;
-    bool found_active = false;
-    const char *const candidates[3] = {
-      key_events[i], key_long_events[i], key_hold_events[i]
-    };
-    for (int g = 0; g < 3; g += 1) {
-      memset(action, 0, sizeof(action));
-      if (pet_p4_input_action_for(candidates[g], action, sizeof(action))) {
-        configured = true;
-        if (action[0] && strcmp(action, "disabled") != 0) {
-          found_active = true;
-          break;
+  if (nes_play) {
+    for (int i = 0; i < 6; i += 1) names[i] = nes_play_names[i];
+  } else if (nes_pick) {
+    for (int i = 0; i < 6; i += 1) names[i] = nes_pick_names[i];
+  } else {
+    for (int i = 0; i < 6; i += 1) {
+      char action[PET_P4_INPUT_ACTION_MAX] = {0};
+      bool configured = false;
+      bool found_active = false;
+      const char *const candidates[3] = {
+        key_events[i], key_long_events[i], key_hold_events[i]
+      };
+      for (int g = 0; g < 3; g += 1) {
+        memset(action, 0, sizeof(action));
+        if (pet_p4_input_action_for(candidates[g], action, sizeof(action))) {
+          configured = true;
+          if (action[0] && strcmp(action, "disabled") != 0) {
+            found_active = true;
+            break;
+          }
         }
       }
-    }
-    if (found_active) {
-      names[i] = action_display_label(action);
-    } else if (configured) {
-      names[i] = "--";
-    } else {
-      names[i] = key_default_names[i];
+      if (found_active) {
+        names[i] = action_display_label(action);
+      } else if (configured) {
+        names[i] = "--";
+      } else {
+        names[i] = key_default_names[i];
+      }
     }
   }
   static const char *const gpios[] = {"29", "30", "25", "24", "28", "35"};
