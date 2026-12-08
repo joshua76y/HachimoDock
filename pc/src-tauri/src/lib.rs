@@ -8797,6 +8797,261 @@ async fn usb_apply_wifi(
 }
 
 #[tauri::command]
+async fn usb_list_nes_roms(
+    usb_manager: tauri::State<'_, usb_serial::UsbSerialManager>,
+    expected_board_device_id: String,
+) -> Result<serde_json::Value, String> {
+    let manager = usb_manager.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || manager.nes_rom_list(&expected_board_device_id))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn usb_upload_nes_rom(
+    usb_manager: tauri::State<'_, usb_serial::UsbSerialManager>,
+    expected_board_device_id: String,
+    file_name: String,
+    data_base64: String,
+) -> Result<serde_json::Value, String> {
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(data_base64.trim())
+        .map_err(|_| "NES ROM Base64 解码失败".to_string())?;
+    let manager = usb_manager.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        manager.nes_rom_upload(&expected_board_device_id, &file_name, &bytes)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn usb_delete_nes_rom(
+    usb_manager: tauri::State<'_, usb_serial::UsbSerialManager>,
+    expected_board_device_id: String,
+    file_name: String,
+) -> Result<serde_json::Value, String> {
+    let manager = usb_manager.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        manager.nes_rom_delete(&expected_board_device_id, &file_name)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+fn file_contains_any(path: &Path, needles: &[&str]) -> bool {
+    fs::read_to_string(path)
+        .map(|content| needles.iter().all(|needle| content.contains(needle)))
+        .unwrap_or(false)
+}
+
+fn inspect_agent_hooks_and_mcp_inner(app_handle: &tauri::AppHandle) -> Result<serde_json::Value, String> {
+    let home = get_home_dir().map_err(|e| format!("无法获取用户目录：{e}"))?;
+    let socket_path = home
+        .join(".claw-pet")
+        .join("workbuddy-permission")
+        .join("bridge.sock");
+    let socket_ready = socket_path.exists();
+
+    let bridge_root = resolve_bridge_assets(app_handle)
+        .map(|assets| assets.resource_root)
+        .ok();
+    let mcp_server_path = bridge_root
+        .as_ref()
+        .map(|root| root.join("mcp").join("hachimo-mcp-server.js"))
+        .unwrap_or_default();
+    let node_bin = resolve_node_path(app_handle)
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| "node".to_string());
+    let mcp_snippet = serde_json::to_string_pretty(&serde_json::json!({
+        "mcpServers": {
+            "hachimo-dock": {
+                "command": node_bin,
+                "args": [mcp_server_path.to_string_lossy()]
+            }
+        }
+    }))
+    .unwrap_or_default();
+
+    let claude_cfg = home.join(".claude").join("settings.json");
+    let claude_installed = file_contains_any(&claude_cfg, &["clawd-hook.js"]);
+
+    let codex_cfg = home.join(".codex").join("hooks.json");
+    let codex_perm = file_contains_any(&codex_cfg, &["codex-device-permission-hook.js"]);
+    let codex_q = file_contains_any(&codex_cfg, &["codex-device-question-hook.js"]);
+    let codex_installed = codex_perm && codex_q;
+
+    let ag_cfg = home.join(".gemini").join("config").join("hooks.json");
+    let ag_installed = file_contains_any(&ag_cfg, &["antigravity-hook.js"]);
+
+    let gemini_cfg = home.join(".gemini").join("settings.json");
+    let gemini_installed = file_contains_any(&gemini_cfg, &["hachimo-dock", "hachimo-mcp-server.js"]);
+
+    let wb_cfg = home.join(".workbuddy").join("settings.json");
+    let wb_installed = file_contains_any(&wb_cfg, &["workbuddy-pet-manager-hook.js"])
+        || file_contains_any(&wb_cfg, &["workbuddy-device-"]);
+
+    let mimo_cfg = home.join(".mimocode").join("plugins").join("hachimidock-pet-manager.js");
+    let mimo_installed = mimo_cfg.exists();
+
+    let detected = detect_local_agents_inner().ok();
+    let is_detected = |id: &str| {
+        detected
+            .as_ref()
+            .and_then(|d| d.agents.iter().find(|a| a.id == id))
+            .map(|a| a.detected)
+            .unwrap_or(false)
+    };
+
+    let items = vec![
+        serde_json::json!({
+            "id": "antigravity",
+            "name": "Antigravity",
+            "kind": "Hook（状态/提问/审批）",
+            "detected": is_detected("antigravity"),
+            "installed": ag_installed,
+            "configPath": ag_cfg.to_string_lossy(),
+            "detail": if ag_installed { "已注册状态推送、ask_question 与 BypassSandbox 审批 Hook" } else { "未注册 antigravity-hook.js" },
+            "canAutoInstall": true,
+        }),
+        serde_json::json!({
+            "id": "codex",
+            "name": "Codex",
+            "kind": "Hook（提问/审批）",
+            "detected": is_detected("codex"),
+            "installed": codex_installed,
+            "configPath": codex_cfg.to_string_lossy(),
+            "detail": if codex_installed { "已注册 Codex 设备提问与审批 Hook" } else if codex_perm || codex_q { "仅部分注册（缺少提问或审批 Hook），建议重新同步" } else { "未注册 codex-device-*-hook.js" },
+            "canAutoInstall": true,
+        }),
+        serde_json::json!({
+            "id": "gemini-app",
+            "name": "Gemini App / CLI",
+            "kind": "MCP（气泡/提问）",
+            "detected": is_detected("gemini-app"),
+            "installed": gemini_installed,
+            "configPath": gemini_cfg.to_string_lossy(),
+            "detail": if gemini_installed { "已写入 hachimo-dock MCP 服务配置" } else { "未配置 hachimo-dock MCP（点击一键写入或复制下方 JSON）" },
+            "canAutoInstall": true,
+        }),
+        serde_json::json!({
+            "id": "claude-code",
+            "name": "Claude Code",
+            "kind": "Hook（状态/气泡）",
+            "detected": is_detected("claude-code"),
+            "installed": claude_installed,
+            "configPath": claude_cfg.to_string_lossy(),
+            "detail": if claude_installed { "已注册 clawd-hook.js 状态钩子" } else { "未注册 Claude Code 状态钩子" },
+            "canAutoInstall": true,
+        }),
+        serde_json::json!({
+            "id": "workbuddy",
+            "name": "WorkBuddy",
+            "kind": "Hook（状态/提问/审批）",
+            "detected": is_detected("workbuddy"),
+            "installed": wb_installed,
+            "configPath": wb_cfg.to_string_lossy(),
+            "detail": if wb_installed { "已注册 WorkBuddy 状态与设备审批 Hook" } else { "未注册 WorkBuddy Hook" },
+            "canAutoInstall": true,
+        }),
+        serde_json::json!({
+            "id": "mimocode",
+            "name": "MiMoCode",
+            "kind": "Plugin（状态/气泡）",
+            "detected": is_detected("mimocode"),
+            "installed": mimo_installed,
+            "configPath": mimo_cfg.to_string_lossy(),
+            "detail": if mimo_installed { "已安装 MiMoCode 插件" } else { "未安装 MiMoCode 插件" },
+            "canAutoInstall": true,
+        }),
+    ];
+
+    Ok(serde_json::json!({
+        "socketReady": socket_ready,
+        "socketPath": socket_path.to_string_lossy(),
+        "mcpServerPath": mcp_server_path.to_string_lossy(),
+        "mcpSnippet": mcp_snippet,
+        "items": items,
+    }))
+}
+
+#[tauri::command]
+async fn inspect_agent_hooks_and_mcp(
+    app_handle: tauri::AppHandle,
+) -> Result<serde_json::Value, String> {
+    tauri::async_runtime::spawn_blocking(move || inspect_agent_hooks_and_mcp_inner(&app_handle))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+fn run_hook_installer(node: &Path, script: &Path, extra_args: &[&str]) -> Result<String, String> {
+    if !script.exists() {
+        return Err(format!("安装脚本不存在：{}", script.display()));
+    }
+    let mut cmd = Command::new(node);
+    cmd.arg(script).args(extra_args);
+    let output = cmd
+        .output()
+        .map_err(|e| format!("启动安装脚本失败（{}）：{e}", script.display()))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(if stderr.is_empty() {
+            format!("安装脚本退出码 {:?}", output.status.code())
+        } else {
+            stderr
+        });
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+#[tauri::command]
+async fn sync_agent_hook_or_mcp(
+    app_handle: tauri::AppHandle,
+    agent_id: String,
+) -> Result<serde_json::Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let assets = resolve_bridge_assets(&app_handle)?;
+        let node = resolve_node_path(&app_handle)?;
+        let hooks_dir = assets.resource_root.join("hooks");
+        let targets: Vec<&str> = match agent_id.trim() {
+            "all" => vec!["antigravity", "codex", "gemini-app", "claude-code", "workbuddy", "mimocode"],
+            "antigravity" => vec!["antigravity"],
+            "codex" => vec!["codex"],
+            "gemini-app" => vec!["gemini-app"],
+            "claude-code" => vec!["claude-code"],
+            "workbuddy" => vec!["workbuddy"],
+            "mimocode" => vec!["mimocode"],
+            other => return Err(format!("不支持的同步目标：{other}")),
+        };
+        let mut results = Vec::new();
+        for target in targets {
+            let res = match target {
+                "antigravity" => run_hook_installer(&node, &hooks_dir.join("antigravity-install.js"), &["--force"]),
+                "codex" => run_hook_installer(&node, &hooks_dir.join("codex-install.js"), &["--force"]),
+                "gemini-app" => run_hook_installer(&node, &hooks_dir.join("gemini-mcp-install.js"), &[]),
+                "claude-code" => run_hook_installer(&node, &hooks_dir.join("install.js"), &[]),
+                "workbuddy" => run_hook_installer(&node, &hooks_dir.join("workbuddy-install.js"), &["--force"]),
+                "mimocode" => run_hook_installer(&node, &hooks_dir.join("mimocode-install.js"), &[]),
+                _ => Err("unsupported".into()),
+            };
+            match res {
+                Ok(out) => results.push(serde_json::json!({ "id": target, "ok": true, "output": out })),
+                Err(err) => results.push(serde_json::json!({ "id": target, "ok": false, "error": err })),
+            }
+        }
+        let report = inspect_agent_hooks_and_mcp_inner(&app_handle)?;
+        let all_ok = results.iter().all(|r| r["ok"].as_bool() == Some(true));
+        Ok(serde_json::json!({
+            "ok": all_ok,
+            "results": results,
+            "report": report,
+        }))
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
 async fn usb_get_diagnostics(
     usb_manager: tauri::State<'_, usb_serial::UsbSerialManager>,
     expected_board_device_id: String,
@@ -13059,6 +13314,8 @@ pub fn run() {
             ensure_voice_runtime,
             stop_voice_runtime,
             detect_local_agents,
+            inspect_agent_hooks_and_mcp,
+            sync_agent_hook_or_mcp,
             voice_draft_status,
             voice_draft_submit,
             voice_draft_cancel,
@@ -13098,6 +13355,9 @@ pub fn run() {
             program_autostart::program_autostart_component_changed,
             program_autostart::program_autostart_device_changed,
             usb_apply_wifi,
+            usb_list_nes_roms,
+            usb_upload_nes_rom,
+            usb_delete_nes_rom,
             usb_get_diagnostics,
             frontend_startup_generation,
             frontend_startup_ready,

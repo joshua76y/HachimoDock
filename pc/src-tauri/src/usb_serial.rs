@@ -3723,6 +3723,123 @@ impl UsbSerialManager {
         )
     }
 
+    pub(crate) fn nes_rom_list(&self, board: &str) -> Result<serde_json::Value, String> {
+        let reply = self.send_device_payload_and_wait(
+            board,
+            "nes/rom-list",
+            "nes/rom-ack",
+            serde_json::json!({}),
+        )?;
+        if reply["ok"].as_bool() != Some(true) {
+            return Err(
+                reply["error"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("设备未能返回 NES 游戏列表（请确认已刷入 r224 及以上固件）")
+                    .to_string(),
+            );
+        }
+        Ok(reply)
+    }
+
+    pub(crate) fn nes_rom_upload(
+        &self,
+        board: &str,
+        file_name: &str,
+        bytes: &[u8],
+    ) -> Result<serde_json::Value, String> {
+        let trimmed = file_name.trim();
+        if trimmed.len() < 5
+            || trimmed.len() > 96
+            || trimmed.starts_with('.')
+            || trimmed.contains('/')
+            || trimmed.contains('\\')
+            || trimmed.contains("..")
+            || !trimmed.to_ascii_lowercase().ends_with(".nes")
+        {
+            return Err("文件名必须是合法的 .nes 文件".into());
+        }
+        if bytes.len() < 16 || bytes.len() > 1_048_576 {
+            return Err("NES ROM 大小必须在 16 字节到 1 MB 之间".into());
+        }
+        if &bytes[..4] != b"NES\x1a" {
+            return Err("文件不是有效的 iNES 格式（缺少 NES\\x1a 文件头）".into());
+        }
+        let _guard = self
+            .asset_transfer_guard
+            .try_lock()
+            .map_err(|_| "设备正在传输资源，请稍后重试")?;
+        let begin_ack = self.send_device_payload_and_wait(
+            board,
+            "nes/rom-upload-begin",
+            "nes/rom-ack",
+            serde_json::json!({ "name": trimmed, "size": bytes.len() }),
+        )?;
+        if begin_ack["ok"].as_bool() != Some(true) {
+            return Err(
+                begin_ack["error"]
+                    .as_str()
+                    .unwrap_or("设备拒绝开始上传 NES ROM")
+                    .to_string(),
+            );
+        }
+        const CHUNK_SIZE: usize = 1536;
+        for (seq, chunk) in bytes.chunks(CHUNK_SIZE).enumerate() {
+            let encoded = base64::engine::general_purpose::STANDARD.encode(chunk);
+            let chunk_ack = self.send_device_payload_and_wait(
+                board,
+                "nes/rom-upload-chunk",
+                "nes/rom-ack",
+                serde_json::json!({ "seq": seq, "data": encoded }),
+            )?;
+            if chunk_ack["ok"].as_bool() != Some(true) {
+                return Err(format!(
+                    "上传第 {} 分片失败：{}",
+                    seq,
+                    chunk_ack["error"].as_str().unwrap_or("设备写入失败")
+                ));
+            }
+        }
+        let commit_ack = self.send_device_payload_and_wait(
+            board,
+            "nes/rom-upload-commit",
+            "nes/rom-ack",
+            serde_json::json!({}),
+        )?;
+        if commit_ack["ok"].as_bool() != Some(true) {
+            return Err(
+                commit_ack["error"]
+                    .as_str()
+                    .unwrap_or("提交 NES ROM 失败")
+                    .to_string(),
+            );
+        }
+        drop(_guard);
+        self.nes_rom_list(board)
+    }
+
+    pub(crate) fn nes_rom_delete(&self, board: &str, file_name: &str) -> Result<serde_json::Value, String> {
+        let trimmed = file_name.trim();
+        if trimmed.is_empty() || trimmed.contains('/') || trimmed.contains('\\') || trimmed.contains("..") {
+            return Err("非法 ROM 文件名".into());
+        }
+        let _guard = self
+            .asset_transfer_guard
+            .try_lock()
+            .map_err(|_| "设备正在传输资源，请稍后重试")?;
+        let ack = self.send_device_payload_and_wait(
+            board,
+            "nes/rom-delete",
+            "nes/rom-ack",
+            serde_json::json!({ "name": trimmed }),
+        )?;
+        if ack["ok"].as_bool() != Some(true) {
+            return Err(ack["error"].as_str().unwrap_or("删除 NES ROM 失败").to_string());
+        }
+        drop(_guard);
+        self.nes_rom_list(board)
+    }
+
     pub fn query_button_config(
         &self,
         expected_board_device_id: &str,

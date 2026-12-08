@@ -17,7 +17,13 @@ const EVENTS = [
 
 export default function PromptSounds() {
   const [catalog, setCatalog] = useState({ entries: [], soundsDir: "" });
-  const [host, setHost] = useState("192.168.1.97");
+  const [host, setHost] = useState(() => {
+    try {
+      return window.localStorage.getItem("pet-manager:tcp-host") || "";
+    } catch {
+      return "";
+    }
+  });
   const [status, setStatus] = useState({ pending: false, message: "" });
 
   const refresh = () =>

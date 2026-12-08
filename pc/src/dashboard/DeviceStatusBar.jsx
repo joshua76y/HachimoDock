@@ -17,10 +17,10 @@ export default function DeviceStatusBar() {
   const savedTcpHost = (() => {
     try {
       return String(
-        binding?.tcpHost || window.localStorage.getItem("pet-manager:tcp-host") || "192.168.1.97",
+        binding?.tcpHost || window.localStorage.getItem("pet-manager:tcp-host") || "",
       ).trim();
     } catch {
-      return String(binding?.tcpHost || "192.168.1.97").trim();
+      return String(binding?.tcpHost || "").trim();
     }
   })();
   const [tcpHostDraft, setTcpHostDraft] = useState({

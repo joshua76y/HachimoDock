@@ -12,7 +12,7 @@
  */
 
 import React, { useEffect, useRef, useState } from "react";
-import { Activity, MoreHorizontal, Send, Copy, Unlink, ArrowUpLeft, RefreshCw, FileUp } from "lucide-react";
+import { Activity, MoreHorizontal, Send, Copy, Unlink, ArrowUpLeft, RefreshCw, FileUp, Wrench, Wifi, Gamepad2 } from "lucide-react";
 
 export default function DashboardActionsMenu({
   onSendTest,
@@ -24,6 +24,9 @@ export default function DashboardActionsMenu({
   canReconcileAppearance = false,
   onUpdateFirmware,
   onDiagnostics,
+  onManageHooks,
+  onWifiConfig,
+  onManageNesRoms,
 }) {
   const [open, setOpen] = useState(false);
   const wrapRef = useRef(null);
@@ -114,6 +117,39 @@ export default function DashboardActionsMenu({
             >
               <FileUp size={14} />
               升级 ESP32-P4 固件
+            </button>
+          )}
+          {onManageHooks && (
+            <button
+              type="button"
+              className="dashboard-actions-menu__item"
+              role="menuitem"
+              onClick={dispatch(onManageHooks)}
+            >
+              <Wrench size={14} />
+              Hook / MCP 自检与安装
+            </button>
+          )}
+          {onWifiConfig && (
+            <button
+              type="button"
+              className="dashboard-actions-menu__item"
+              role="menuitem"
+              onClick={dispatch(onWifiConfig)}
+            >
+              <Wifi size={14} />
+              配置设备 Wi-Fi
+            </button>
+          )}
+          {onManageNesRoms && (
+            <button
+              type="button"
+              className="dashboard-actions-menu__item"
+              role="menuitem"
+              onClick={dispatch(onManageNesRoms)}
+            >
+              <Gamepad2 size={14} />
+              管理 NES 游戏（TF 卡）
             </button>
           )}
           {onDiagnostics && (

@@ -36,7 +36,7 @@
 import React, { useCallback, useEffect, useMemo, useReducer, useRef, useState, useSyncExternalStore } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { RefreshCw } from "lucide-react";
+import { RefreshCw, Wrench } from "lucide-react";
 import DeviceGuideModal from "./DeviceGuideModal.jsx";
 import {
   ONBOARDING_PAGE_IDS,
@@ -68,6 +68,9 @@ import { subscribeAsrCredentialUpdates } from "./dashboard/voice-credential-even
 import { useP4SessionSync } from "./dashboard/useP4SessionSync.js";
 import DashboardActionsMenu from "./dashboard/DashboardActionsMenu.jsx";
 import FirmwareUpdateModal from "./dashboard/FirmwareUpdateModal.jsx";
+import AgentHooksModal from "./dashboard/AgentHooksModal.jsx";
+import WifiConfigModal from "./dashboard/WifiConfigModal.jsx";
+import NesRomManagerModal from "./dashboard/NesRomManagerModal.jsx";
 import DeviceDiagnosticsModal from "./dashboard/DeviceDiagnosticsModal.jsx";
 import { ACTIVE_APPEARANCE_KEY } from "./lib/desktop-pet-assignment.js";
 import { observeAppearanceFromMenu, appearanceObservationError } from "./lib/appearance-readonly-observation.js";
@@ -936,8 +939,12 @@ export default function DeviceDashboard({ active = true, binding, onUnbind, onOp
   const [guideOpen, setGuideOpen] = useState(false);
   const [firmwareModalOpen, setFirmwareModalOpen] = useState(false);
   const [diagnosticsModalOpen, setDiagnosticsModalOpen] = useState(false);
+  const [hooksModalOpen, setHooksModalOpen] = useState(false);
+  const [wifiModalOpen, setWifiModalOpen] = useState(false);
+  const [nesModalOpen, setNesModalOpen] = useState(false);
   const [firmwareTargetBoardDeviceId, setFirmwareTargetBoardDeviceId] = useState("");
   const [diagnosticsTargetBoardDeviceId, setDiagnosticsTargetBoardDeviceId] = useState("");
+  const [toolTargetBoardDeviceId, setToolTargetBoardDeviceId] = useState("");
   const [dismissedP4Sessions, setDismissedP4Sessions] = useState({});
   const buttonConfigRevisionRef = useRef(0);
   const buttonConfigQueryTokenRef = useRef(0);
@@ -1684,6 +1691,19 @@ export default function DeviceDashboard({ active = true, binding, onUnbind, onOp
               setDiagnosticsModalOpen(true);
             }
             : undefined}
+          onManageHooks={() => setHooksModalOpen(true)}
+          onWifiConfig={usb.connected && usb.runtime === P4_RUNTIME_ID
+            ? () => {
+              setToolTargetBoardDeviceId(usb.boardDeviceId || "");
+              setWifiModalOpen(true);
+            }
+            : undefined}
+          onManageNesRoms={usb.connected && usb.runtime === P4_RUNTIME_ID
+            ? () => {
+              setToolTargetBoardDeviceId(usb.boardDeviceId || "");
+              setNesModalOpen(true);
+            }
+            : undefined}
         />
       }
     >
@@ -1701,17 +1721,28 @@ export default function DeviceDashboard({ active = true, binding, onUnbind, onOp
         title="Agent与形象"
         subtitle={agentScanSummary}
         actions={(
-          <Button
-            variant="ghost"
-            size="small"
-            loading={agentScan?.pending === true}
-            loadingLabel="扫描中…"
-            onClick={handleRefreshAgents}
-            aria-label="重新扫描本机 CLI Agent"
-          >
-            <RefreshCw size={14} />
-            重新扫描
-          </Button>
+          <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+            <Button
+              variant="ghost"
+              size="small"
+              onClick={() => setHooksModalOpen(true)}
+              aria-label="打开 Hook 与 MCP 自检安装面板"
+            >
+              <Wrench size={14} />
+              Hook / MCP
+            </Button>
+            <Button
+              variant="ghost"
+              size="small"
+              loading={agentScan?.pending === true}
+              loadingLabel="扫描中…"
+              onClick={handleRefreshAgents}
+              aria-label="重新扫描本机 CLI Agent"
+            >
+              <RefreshCw size={14} />
+              重新扫描
+            </Button>
+          </div>
         )}
       >
         <ChannelMatrixCard />
@@ -1810,6 +1841,21 @@ export default function DeviceDashboard({ active = true, binding, onUnbind, onOp
         }}
         onInputConfigReset={onInputConfigReset}
         expectedBoardDeviceId={diagnosticsTargetBoardDeviceId}
+      />
+      <AgentHooksModal
+        open={hooksModalOpen}
+        onClose={() => setHooksModalOpen(false)}
+        onSynced={handleRefreshAgents}
+      />
+      <WifiConfigModal
+        open={wifiModalOpen}
+        onClose={() => setWifiModalOpen(false)}
+        expectedBoardDeviceId={toolTargetBoardDeviceId}
+      />
+      <NesRomManagerModal
+        open={nesModalOpen}
+        onClose={() => setNesModalOpen(false)}
+        expectedBoardDeviceId={toolTargetBoardDeviceId}
       />
     </PageShell>}
     {editingPersona && <div hidden={!active}><PersonaVoiceModal
