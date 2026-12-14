@@ -71,3 +71,34 @@ test("DeviceDashboard and DashboardActionsMenu expose all three tool modals", ()
   assert.match(menu, /onWifiConfig/);
   assert.match(menu, /onManageNesRoms/);
 });
+
+test("every Tauri command in generate_handler! is allowed in local-app-commands.json ACL", () => {
+  const rust = read("pc/src-tauri/src/lib.rs");
+  const handlerMatch = rust.match(/tauri::generate_handler!\[([\s\S]*?)\]/);
+  assert.ok(handlerMatch, "expected tauri::generate_handler! in lib.rs");
+  const handlerCmds = handlerMatch[1]
+    .replace(/\/\/[^\n]*/g, "")
+    .split(",")
+    .map((tok) => tok.trim().split("::").pop())
+    .filter(Boolean);
+  const perm = JSON.parse(read("pc/src-tauri/permissions/local-app-commands.json"));
+  const allowed = new Set(perm.permission[0].commands.allow);
+  const missing = handlerCmds.filter((cmd) => !allowed.has(cmd));
+  assert.deepEqual(missing, [], `Commands missing from Tauri ACL allowlist: ${missing.join(", ")}`);
+});
+
+test("App mounts dedicated 设备工具 sidebar page with hooks, NES, Wi-Fi, and diagnostics tabs", () => {
+  const app = read("pc/src/App.jsx");
+  const page = read("pc/src/DeviceToolsPage.jsx");
+  assert.match(app, /DeviceToolsPage/);
+  assert.match(app, /设备工具/);
+  assert.match(app, /view === "tools"/);
+  assert.match(page, /Hook \/ MCP 接入/);
+  assert.match(page, /NES 游戏库/);
+  assert.match(page, /Wi-Fi 配网/);
+  assert.match(page, /诊断与维护/);
+  assert.match(page, /invoke\("inspect_agent_hooks_and_mcp"\)/);
+  assert.match(page, /invoke\("usb_list_nes_roms"/);
+  assert.match(page, /invoke\("usb_apply_wifi"/);
+  assert.match(page, /invoke\("usb_get_diagnostics"/);
+});

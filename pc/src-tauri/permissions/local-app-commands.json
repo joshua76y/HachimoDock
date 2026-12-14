@@ -181,7 +181,12 @@
           "dsh_pair_session",
           "voice_draft_status",
           "voice_draft_submit",
-          "voice_draft_cancel"
+          "voice_draft_cancel",
+          "inspect_agent_hooks_and_mcp",
+          "sync_agent_hook_or_mcp",
+          "usb_list_nes_roms",
+          "usb_upload_nes_rom",
+          "usb_delete_nes_rom"
         ]
       }
     }

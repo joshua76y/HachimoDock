@@ -15,6 +15,7 @@ import {
   Blocks,
   KeyRound,
   Home,
+  Wrench,
 } from "lucide-react";
 import DeviceSetup from "./DeviceSetup";
 import DeviceDashboard from "./DeviceDashboard";
@@ -25,6 +26,7 @@ const ComponentCenter = lazy(() => import("./ComponentCenter"));
 import ComponentCenterBoundary from "./component-center/ComponentCenterBoundary.jsx";
 const ApiSettings = lazy(() => import("./ApiSettings"));
 const SmartHome = lazy(() => import("./SmartHome.jsx"));
+const DeviceToolsPage = lazy(() => import("./DeviceToolsPage.jsx"));
 import { DeviceContextProvider, useDeviceContext } from "./shell/DeviceContext.jsx";
 import ToastStack, { ToastProvider, useToast } from "./shell/ToastStack.jsx";
 import ContextRail from "./shell/ContextRail.jsx";
@@ -55,7 +57,8 @@ function hasTauriRuntime() {
 
 export default function App() {
   useEffect(installBrowserExitProtection, []);
-  const [view, setView] = useState("loading"); // loading | dashboard | setup | gallery | wizard | detail | components | home | api
+  const [view, setView] = useState("loading"); // loading | dashboard | setup | gallery | wizard | detail | components | home | tools | api
+  const [toolsTab, setToolsTab] = useState("hooks");
   const [binding, setBinding] = useState(null);
   const [detailAppearanceId, setDetailAppearanceId] = useState("");
   const [apiReturnView, setApiReturnView] = useState("");
@@ -142,6 +145,11 @@ export default function App() {
     setView("gallery");
   }, []);
 
+  const handleOpenTools = useCallback((tab = "hooks") => {
+    setToolsTab(typeof tab === "string" && tab ? tab : "hooks");
+    setView("tools");
+  }, []);
+
   const handleOpenApiSettings = useCallback(() => {
     setApiReturnView(view === "api" ? "" : view);
     setView("api");
@@ -162,11 +170,13 @@ export default function App() {
   const galleryViews = new Set(["gallery", "wizard", "detail"]);
   const activeTab = view === "api"
     ? "api"
-    : view === "home" ? "home" : view === "components"
-      ? "components"
-      : galleryViews.has(view)
-        ? "gallery"
-        : "device";
+    : view === "tools"
+      ? "tools"
+      : view === "home" ? "home" : view === "components"
+        ? "components"
+        : galleryViews.has(view)
+          ? "gallery"
+          : "device";
 
   if (view === "loading") {
     return (
@@ -205,6 +215,8 @@ export default function App() {
           handleUnbind={handleUnbind}
           handleOpenGallery={handleOpenGallery}
           handleOpenComponents={handleOpenComponents}
+          handleOpenTools={handleOpenTools}
+          toolsTab={toolsTab}
           handleOpenApiSettings={handleOpenApiSettings}
           handleApiSettingsBack={handleApiSettingsBack}
           handleEnterWizard={handleEnterWizard}
@@ -233,6 +245,8 @@ function AppInner({
   handleUnbind,
   handleOpenGallery,
   handleOpenComponents,
+  handleOpenTools,
+  toolsTab,
   handleOpenApiSettings,
   handleApiSettingsBack,
   handleEnterWizard,
@@ -343,6 +357,15 @@ function AppInner({
             </button>
             <button
               type="button"
+              className={`sidebar-nav__item ${activeTab === "tools" ? "is-active" : ""}`}
+              onClick={() => handleOpenTools(toolsTab)}
+              title="设备工具"
+            >
+              <Wrench size={16} />
+              <span className="sidebar-nav-label">设备工具</span>
+            </button>
+            <button
+              type="button"
               className={`sidebar-nav__item ${activeTab === "api" ? "is-active" : ""}`}
               onClick={handleOpenApiSettings}
               title="设置"
@@ -426,6 +449,14 @@ function AppInner({
               </div>
             )}
             {view === "home" && <SmartHome />}
+            {view === "tools" && (
+              <DeviceToolsPage
+                active={view === "tools"}
+                binding={binding}
+                initialTab={toolsTab}
+                onUnbind={handleUnbind}
+              />
+            )}
             </Suspense>
           </main>
         </section>

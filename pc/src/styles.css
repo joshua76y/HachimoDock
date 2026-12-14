@@ -14985,6 +14985,157 @@ select:focus-visible {
   display: inline-flex;
   align-items: center;
   gap: 8px;
+  flex-shrink: 0;
+}
+
+/* ---- Standalone Device Tools Page (设备工具) ---- */
+.device-tools__badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 12px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  border: 1px solid var(--line-soft);
+  background: var(--surface);
+  color: var(--text-secondary);
+}
+
+.device-tools__badge.is-online {
+  border-color: rgba(52, 211, 153, 0.35);
+  background: rgba(52, 211, 153, 0.12);
+  color: #10b981;
+}
+
+.device-tools__badge.is-offline {
+  border-color: rgba(251, 191, 36, 0.35);
+  background: rgba(251, 191, 36, 0.12);
+  color: #d97706;
+}
+
+.device-tools__tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 16px;
+}
+
+.device-tools__tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 8px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--line-soft);
+  background: var(--surface);
+  color: var(--text-secondary);
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+
+.device-tools__tab:hover {
+  border-color: var(--line);
+  color: var(--text-primary);
+}
+
+.device-tools__tab.is-active {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 12%, var(--surface));
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.device-tools__list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 12px;
+}
+
+.device-tools__storage-bar {
+  height: 7px;
+  border-radius: 999px;
+  background: var(--line-soft);
+  overflow: hidden;
+  margin: 10px 0 12px;
+}
+
+.device-tools__storage-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--accent);
+  transition: width 0.25s ease;
+}
+
+.device-tools__dropzone {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 20px 16px;
+  margin: 12px 0;
+  border-radius: 12px;
+  border: 1.5px dashed var(--line);
+  background: color-mix(in srgb, var(--surface-elevated, var(--surface)) 70%, transparent);
+  color: var(--text-secondary);
+  font-size: 13px;
+  cursor: pointer;
+  transition: border-color 0.15s ease, background 0.15s ease, color 0.15s ease;
+}
+
+.device-tools__dropzone:hover,
+.device-tools__dropzone.is-dragging {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 8%, var(--surface));
+  color: var(--text-primary);
+}
+
+.device-tools__wifi-form {
+  max-width: 480px;
+  margin-top: 12px;
+}
+
+.device-tools__pwd-wrap {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.device-tools__pwd-wrap input {
+  flex: 1;
+}
+
+.device-tools__form-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 4px;
+}
+
+.device-tools__diag-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.device-tools__action-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 4px;
+}
+
+.device-tools__danger-btn {
+  color: #dc2626;
+  border-color: rgba(220, 38, 38, 0.32);
+}
+
+.device-tools__danger-btn:hover {
+  background: rgba(220, 38, 38, 0.08);
+  border-color: rgba(220, 38, 38, 0.55);
 }
 
 .tool-modal__list {

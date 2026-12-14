@@ -829,11 +829,14 @@ fn resolve_dsh_managed_install_script(app: &tauri::AppHandle) -> Result<PathBuf,
             return Ok(bundled);
         }
     }
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    if let Some(repo_root) = manifest_dir.parent().and_then(Path::parent) {
-        let dev = repo_root.join("integrations/dsh-hachimodock/managed-install.js");
-        if dev.is_file() {
-            return Ok(dev);
+    #[cfg(debug_assertions)]
+    {
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        if let Some(repo_root) = manifest_dir.parent().and_then(Path::parent) {
+            let dev = repo_root.join("integrations/dsh-hachimodock/managed-install.js");
+            if dev.is_file() {
+                return Ok(dev);
+            }
         }
     }
     Err("DeepSeek 安装资源不可用".to_string())
