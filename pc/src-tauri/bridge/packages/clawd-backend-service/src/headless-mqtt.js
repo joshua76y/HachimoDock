@@ -35,7 +35,7 @@ const SPEECH_EXPIRES_MS = 30000;
 const ED25519_SPKI_PREFIX = Buffer.from("302a300506032b6570032100", "hex");
 const STATUS_VALUES = new Set(["idle", "working", "speaking", "done", "reply_complete", "error", "waiting_user"]);
 const LEGACY_WORKING_STATUS_VALUES = new Set(["thinking", "tool_running"]);
-const KNOWN_AGENT_SOURCES = ["codex", "claude-code", "openclaw", "mimocode", "workbuddy", "antigravity", "gemini-app"];
+const KNOWN_AGENT_SOURCES = ["codex", "claude-code", "openclaw", "mimocode", "workbuddy", "antigravity", "gemini-app", "deepseek-harness"];
 
 function requireOptional(name) {
   try {
@@ -120,7 +120,11 @@ function mapCodexStateToStatus(state, event, completedWork) {
 
 function normalizeAgentId(value) {
   if (typeof value !== "string" || !value.trim()) return "claude-code";
-  return normalizeTopicPart(value.trim().toLowerCase(), "claude-code");
+  const normalized = normalizeTopicPart(value.trim().toLowerCase(), "claude-code");
+  if (normalized === "deepseek" || normalized === "dsh" || normalized === "deepseekharness") {
+    return "deepseek-harness";
+  }
+  return normalized;
 }
 
 function mapClawdStateToStatus(state, event) {
@@ -1709,6 +1713,24 @@ function buildMiMoCodeHookDisplay(payload, status, event) {
   };
 }
 
+function buildDeepSeekHarnessHookDisplay(payload, status, event) {
+  const title = compactHookText(payload?.display_title || payload?.session_title, 120) || "DeepSeek Harness";
+  let content = compactHookText(payload?.display_content || payload?.message, 320);
+  if (!content && status === "working") content = "正在处理";
+  else if (!content && status === "speaking") content = compactHookText(payload?.last_assistant_message, 320) || "正在回复";
+  else if (!content && status === "waiting_user") content = "等待确认";
+  else if (!content && status === "done") content = compactHookText(payload?.last_assistant_message, 320) || "已完成";
+  else if (!content && status === "error") content = "执行失败";
+  if (!title && !content) return undefined;
+  return {
+    title,
+    content: compactHookText(content, 320),
+    status,
+    event,
+    updatedAtMs: Date.now(),
+  };
+}
+
 function publishClawdState(config, payload) {
   const clawdState = typeof payload.state === "string" ? payload.state : "";
   const event = typeof payload.event === "string" ? payload.event : "";
@@ -1725,7 +1747,9 @@ function publishClawdState(config, payload) {
           ? buildAntigravityHookDisplay(payload, status, event)
           : source === "gemini-app"
             ? buildGeminiAppHookDisplay(payload, status, event)
-            : undefined;
+            : source === "deepseek-harness"
+              ? buildDeepSeekHarnessHookDisplay(payload, status, event)
+              : undefined;
   const explicitSessionTitle = compactHookText(payload.session_title, 160);
   const sessionTitle = explicitSessionTitle
     || (display && display.title)
@@ -1753,7 +1777,7 @@ function publishClawdState(config, payload) {
       cwd: typeof payload.cwd === "string" ? payload.cwd : "",
       transcriptPath: typeof payload.transcript_path === "string" ? payload.transcript_path : "",
     } : undefined,
-    messages: source === "claude-code" || source === "mimocode" || source === "antigravity" || source === "gemini-app" ? {
+    messages: source === "claude-code" || source === "mimocode" || source === "antigravity" || source === "gemini-app" || source === "deepseek-harness" ? {
       lastUser: compactHookText(payload.prompt || payload.last_user_message, 1200),
       lastAgent: compactHookText(payload.last_assistant_message || payload.display_content, 2400),
     } : undefined,
@@ -2298,6 +2322,10 @@ function resolveConfig() {
       enabled: parseCsvEnv("CLAWD_ENABLED_AGENTS", []).includes("gemini-app")
         || getEnv("CLAWD_SELECTED_AGENT_ID", "") === "gemini-app",
     },
+    deepseekHarness: {
+      enabled: parseCsvEnv("CLAWD_ENABLED_AGENTS", []).includes("deepseek-harness")
+        || getEnv("CLAWD_SELECTED_AGENT_ID", "") === "deepseek-harness",
+    },
     openclawState: {
       idleTimeoutMs: Math.max(1000, getEnvInt("STATUS_IDLE_TIMEOUT_MS", 15000)),
       idleWatchTickMs: Math.max(500, getEnvInt("STATUS_IDLE_WATCH_TICK_MS", 1000)),
@@ -2430,7 +2458,7 @@ async function main() {
     port: config.http.port,
     strictPort: config.http.strictPort,
     publisher,
-    onState: config.http.syncHooks || config.mimocode.enabled || config.workbuddy.enabled || config.antigravity.enabled || config.geminiApp.enabled
+    onState: config.http.syncHooks || config.mimocode.enabled || config.workbuddy.enabled || config.antigravity.enabled || config.geminiApp.enabled || config.deepseekHarness.enabled
       ? (payload) => publishClawdState({
           publisher,
           metricsTracker,
@@ -2641,6 +2669,7 @@ async function main() {
     openclawEnabled: config.openclaw.enabled,
     mimocodeEnabled: config.mimocode.enabled,
     workbuddyEnabled: config.workbuddy.enabled,
+    deepseekHarnessEnabled: config.deepseekHarness.enabled,
     agentBusEnabled: Boolean(agentBus),
   });
 }

@@ -28,6 +28,8 @@ export const CONTROLS = {
   sw1: { emoji: "1", shortLabel: "1红", name: "1红（红色键·上）" },
   sw2: { emoji: "2", shortLabel: "2黄", name: "2黄（黄色键·左）" },
   sw3: { emoji: "3", shortLabel: "3蓝", name: "3蓝（蓝色键·下）" },
+  sw4: { emoji: "4", shortLabel: "4绿", name: "4绿（绿色键·右）" },
+  boot: { emoji: "B", shortLabel: "B键", name: "B键（BOOT）" },
 };
 
 // Canonical labels for the two device screen pages. Source-of-truth mapping
@@ -106,7 +108,7 @@ export const CARDS = [
 export const P4_CARDS = [
   {
     id: "screen-switch",
-    title: "用摇杆选择，用 2黄 切换页面",
+    title: "用摇杆导航，用 2黄 切换页面",
     shortTitle: "摇杆导航",
     headline: "左右选择当前内容，2黄 在宠物与组件页面间切换。",
     screenIds: ["main", "components"],
@@ -115,9 +117,9 @@ export const P4_CARDS = [
     otherWays: [
       { control: "p4Joystick", text: "向右默认：下一个" },
       { control: "p4Joystick", text: "向左默认：上一个" },
-      { control: "p4Joystick", text: "向上 / 向下默认：暂不绑定，可单独配置" },
-      { control: "p4Joystick", text: "K（摇杆按下）短按默认：确认" },
-      { control: "p4Joystick", text: "K（摇杆按下）长按默认：暂不绑定" },
+      { control: "p4Joystick", text: "向上 / 向下默认：翻页与弹窗选择" },
+      { control: "p4Joystick", text: "K（摇杆按下）短按默认：确认 / 进入" },
+      { control: "p4Joystick", text: "K（摇杆按下）长按默认：暂不绑定（NES 中长按退出）" },
     ],
     gestures: [
       { gesture: "向上", action: "可独立配置" },
@@ -127,19 +129,19 @@ export const P4_CARDS = [
       { gesture: "K 短按", action: "确认 / 进入" },
       { gesture: "K 长按", action: "暂不绑定" },
     ],
-    supportingText: "这些默认动作可以在 PC 端独立调整；3蓝 短按默认承担清晰的返回路径。",
+    supportingText: "6 个物理控件的默认动作均可在 PC 端独立调整；3蓝 短按默认承担清晰的返回路径。",
   },
   {
     id: "controls",
-    title: "三颗按键，各自承担一个角色",
-    shortTitle: "三颗按键",
-    headline: "短按与长按互不冲突；先使用安全默认值，再按习惯修改。",
+    title: "六颗控件，各自承担清晰角色",
+    shortTitle: "六颗控件",
+    headline: "短按、长按与按住互不冲突；先使用 v11 默认映射，再按习惯修改。",
     controls: [
       {
         control: "sw1",
         rows: [
           { gesture: "短按", action: "确认 / 进入" },
-          { gesture: "长按", action: "按住说话" },
+          { gesture: "长按", action: "暂不绑定" },
         ],
       },
       {
@@ -156,27 +158,41 @@ export const P4_CARDS = [
           { gesture: "长按", action: "暂不绑定" },
         ],
       },
+      {
+        control: "sw4",
+        rows: [
+          { gesture: "短按", action: "暂不绑定" },
+          { gesture: "按住", action: "按住说话（语音输入）" },
+        ],
+      },
+      {
+        control: "boot",
+        rows: [
+          { gesture: "短按", action: "可自定义（如 NES 模拟器）" },
+          { gesture: "长按", action: "可独立配置" },
+        ],
+      },
     ],
   },
   {
     id: "widget-takeover",
-    title: "把 12 个手势调成你的习惯",
+    title: "把 16 个手势调成你的习惯",
     shortTitle: "个性配置",
-    headline: "设备导航与组件动作分层保存，修改一个组件不会打乱全局操作。",
+    headline: "设备导航、组件动作与 NES 手柄分层独立，修改一个场景不会打乱全局操作。",
     example: {
       name: "推荐起点",
       rows: [
         { control: "sw1", gesture: "短按", action: "确认 / 进入" },
-        { control: "sw1", gesture: "长按", action: "语音输入" },
         { control: "sw2", gesture: "短按", action: "切换宠物/组件" },
         { control: "sw3", gesture: "短按", action: "返回 / 取消" },
+        { control: "sw4", gesture: "按住", action: "按住说话（语音输入）" },
         { control: "p4Joystick", gesture: "K 短按", action: "确认 / 进入" },
         { control: "p4Joystick", gesture: "向左 / 向右", action: "上一个 / 下一个" },
       ],
     },
     footnotes: [
-      "1红/2黄/3蓝/4绿 与 K、B 的短按和长按，加上摇杆六种手势，共 12 个独立入口。",
-      "组件按键只在该组件打开时生效，不覆盖设备页面的默认导航。",
+      "1红/2黄/3蓝/4绿、B 键的短按与长按/按住，加上摇杆六种手势，共 16 个独立入口。",
+      "组件按键与 NES 模拟器按键只在对应页面生效，退出后自动恢复全局配置。",
     ],
   },
 ];

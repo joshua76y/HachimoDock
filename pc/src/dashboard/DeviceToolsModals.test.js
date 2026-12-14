@@ -22,6 +22,8 @@ test("AgentHooksModal wires inspect_agent_hooks_and_mcp and sync_agent_hook_or_m
   assert.match(rust, /async fn sync_agent_hook_or_mcp\(/);
   assert.match(rust, /codex-install\.js/);
   assert.match(rust, /gemini-mcp-install\.js/);
+  assert.match(rust, /dsh-bridge\/managed-install\.js/);
+  assert.match(rust, /"id": "deepseek-harness"/);
 });
 
 test("WifiConfigModal uses usb_apply_wifi and removes hardcoded developer LAN IP", () => {

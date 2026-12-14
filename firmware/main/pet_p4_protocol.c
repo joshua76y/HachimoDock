@@ -545,6 +545,16 @@ static void sound_upload_task(void *arg) {
       }
     } else if (job.kind == 2) {
       if (s_sound_file) { fflush(s_sound_file); fclose(s_sound_file); s_sound_file = NULL; }
+    } else if (job.kind == 3) {
+      if (job.event[0]) {
+        bool played = pet_p4_audio_prompt_play(job.event);
+        if (!played) {
+          unsigned preset = 0;
+          if (pet_p4_sound_catalog_preset(job.event, &preset)) {
+            (void) pet_p4_audio_prompt_sfx_trigger(preset);
+          }
+        }
+      }
     }
     if (job.data) free(job.data);
   }
@@ -3857,6 +3867,12 @@ void pet_p4_send_hello_for_board(const char *board_id, pet_p4_send_line_fn send_
   cJSON_AddItemToArray(screen_pages, cJSON_CreateString("app"));
   cJSON_AddItemToObject(capabilities, "screenPages", screen_pages);
   cJSON_AddItemToObject(payload, "capabilities", capabilities);
+  if (pet_p4_wifi_is_connected()) {
+    char wifi_ip[32] = {0};
+    if (pet_p4_wifi_get_ip(wifi_ip, sizeof(wifi_ip)) == ESP_OK && wifi_ip[0]) {
+      cJSON_AddStringToObject(payload, "wifiIp", wifi_ip);
+    }
+  }
 
   send_topic_payload(send_line, ctx, "hello", payload);
 }
@@ -4883,18 +4899,14 @@ bool pet_p4_handle_line_with_reply(
                       ok ? "ok" : "sound_upload_failed", ok ? "queued" : "enqueue failed");
     if (!ok) { cJSON_Delete(root); return false; }
   } else if (strcmp(topic, "sound/play") == 0) {
-    /* {event} → 有自定义音就播，否则回落到内置 preset */
+    /* {event} → 入队到 sound-up worker 串行播放，不持 g_state_mutex 阻塞协议任务 */
     const char *event = json_string(payload, "event");
-    /* 上传是异步的：等 worker 把队列里剩下的帧落盘再播 */
-    vTaskDelay(pdMS_TO_TICKS(250));
-    bool ok = event && pet_p4_audio_prompt_play(event);
-    if (!ok && event) {
-      unsigned preset = 0;
-      if (pet_p4_sound_catalog_preset(event, &preset)) {
-        /* 显式点名播放：即使环境音效开关未开也要出声。 */
-        ok = pet_p4_audio_prompt_sfx_trigger(preset);
-      }
-    }
+    unsigned preset = 0;
+    char custom_path[96];
+    bool valid_event = event && *event
+      && (pet_p4_sound_catalog_preset(event, &preset)
+          || pet_p4_sound_catalog_custom_path(event, custom_path, sizeof(custom_path)));
+    bool ok = valid_event && sound_enqueue(3, event, NULL, 0);
     send_protocol_ack(send_line, ctx, topic, payload, ok,
                       ok ? "ok" : "sound_play_failed",
                       ok ? "prompt sound queued" : "no such sound");

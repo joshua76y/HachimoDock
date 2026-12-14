@@ -7147,9 +7147,22 @@ fn usb_connection_status(connection: &UsbConnection) -> UsbConnectionStatus {
 
 // Call while holding the connection lock, before releasing it or doing I/O.
 // Every lifecycle transition must replace the snapshot, not just status polls.
+fn parse_tcp_port_ip(port_name: &str) -> Option<std::net::IpAddr> {
+    let rest = port_name.strip_prefix(TCP_TRANSPORT_PREFIX)?;
+    let host = if let Some(stripped) = rest.strip_prefix('[') {
+        stripped.split(']').next()?
+    } else {
+        rest.rsplit_once(':').map(|(h, _)| h).unwrap_or(rest)
+    };
+    host.trim().parse::<std::net::IpAddr>().ok()
+}
+
 fn cache_usb_status(cache: &Mutex<UsbConnectionStatus>, connection: Option<&UsbConnection>) {
+    let next = connection.map(usb_connection_status).unwrap_or_else(disconnected_usb_status);
+    let peer_ip = if next.connected { parse_tcp_port_ip(&next.port_name) } else { None };
+    crate::device_voice_bridge::set_connected_board_peer(next.connected, peer_ip);
     if let Ok(mut cached) = cache.lock() {
-        *cached = connection.map(usb_connection_status).unwrap_or_else(disconnected_usb_status);
+        *cached = next;
     }
 }
 

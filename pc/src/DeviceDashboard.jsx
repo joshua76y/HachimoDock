@@ -954,6 +954,15 @@ export default function DeviceDashboard({ active = true, binding, onUnbind, onOp
   const voiceTargetKeyRef = useRef(voiceTarget.key);
   // Update during render: an old Promise may settle before effect cleanup.
   voiceTargetKeyRef.current = voiceTarget.key;
+  const deviceScopeKey = JSON.stringify([
+    usb.connected === true,
+    String(usb.runtime || "").trim().toLowerCase(),
+    usb.boardDeviceId || "",
+    usb.bootId || "",
+    usb.connectionId || "",
+  ]);
+  const deviceScopeKeyRef = useRef(deviceScopeKey);
+  deviceScopeKeyRef.current = deviceScopeKey;
   const p4VoiceRow = isP4Runtime
     ? preferredVoiceRow(P4_BUTTON_CONTROL_ROWS, voiceConfig.buttonActions, voiceConfig.trigger)
     : null;
@@ -1023,10 +1032,10 @@ export default function DeviceDashboard({ active = true, binding, onUnbind, onOp
     if (!usb.connected || !hasKnownRuntime || !buttonConfigTargetBoardDeviceId) return null;
     const queryToken = ++buttonConfigQueryTokenRef.current;
     const startingRevision = buttonConfigRevisionRef.current;
-    const startingScope = voiceTarget.key;
+    const startingScope = deviceScopeKey;
     const queryIsCurrent = () => queryToken === buttonConfigQueryTokenRef.current
       && startingRevision === buttonConfigRevisionRef.current
-      && startingScope === voiceTargetKeyRef.current;
+      && startingScope === deviceScopeKeyRef.current;
     setVoiceConfigOtaState({
       pending: true,
       tone: "",
@@ -1103,10 +1112,10 @@ export default function DeviceDashboard({ active = true, binding, onUnbind, onOp
     }
   }, [
     buttonConfigTargetBoardDeviceId,
+    deviceScopeKey,
     hasKnownRuntime,
     usb.connected,
     usb.runtime,
-    voiceTarget.key,
     usb.connectionId,
     usb.bootId,
   ]);
@@ -1255,9 +1264,9 @@ export default function DeviceDashboard({ active = true, binding, onUnbind, onOp
 
   const applyVoiceConfigOverUsb = useCallback(async (configOverride = null) => {
     const requestedRevision = buttonConfigRevisionRef.current;
-    const requestedScope = voiceTarget.key;
+    const requestedScope = deviceScopeKey;
     const isCurrent = () => requestedRevision === buttonConfigRevisionRef.current
-      && requestedScope === voiceTargetKeyRef.current;
+      && requestedScope === deviceScopeKeyRef.current;
     const requestedConfigInput = configOverride?.buttonActions
       ? normalizeVoiceConfig(configOverride)
       : voiceConfig;
@@ -1344,7 +1353,7 @@ export default function DeviceDashboard({ active = true, binding, onUnbind, onOp
       if (!isCurrent()) return;
       setVoiceConfigOtaState({ pending: false, tone: "error", message: `按钮配置下发失败: ${err}` });
     }
-  }, [voiceTarget.key, binding.boardDeviceId, isP4Runtime, onlineBoardDeviceId, sendAudioBridgeSignal, usb.boardDeviceId, usb.connected, usb.connectionId, usb.runtime, voiceConfig, voiceState.audioBridgeEnabled]);
+  }, [deviceScopeKey, binding.boardDeviceId, isP4Runtime, onlineBoardDeviceId, sendAudioBridgeSignal, usb.boardDeviceId, usb.connected, usb.connectionId, usb.runtime, voiceConfig, voiceState.audioBridgeEnabled]);
 
   const updateVoiceTrigger = useCallback(async (trigger) => {
     buttonConfigRevisionRef.current += 1;

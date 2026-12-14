@@ -10,13 +10,41 @@
 
 import React, { useCallback, useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { AlertTriangle, LoaderCircle, Power, RefreshCw, RotateCcw, X } from "lucide-react";
+import { AlertTriangle, Check, Copy, LoaderCircle, Power, RefreshCw, RotateCcw, X } from "lucide-react";
 
 function formatBytes(value) {
   const bytes = Number(value) || 0;
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function formatUsMs(value) {
+  const us = Number(value);
+  if (!Number.isFinite(us) || us <= 0) return "未知";
+  return `${(us / 1000).toFixed(1)} ms`;
+}
+
+function formatPanicSummary(panic) {
+  if (!panic || typeof panic !== "object") return "固件未提供";
+  if (!panic.available) return "无";
+  const sites = Array.isArray(panic.sites) ? panic.sites : [];
+  if (sites.length > 0) {
+    const s = sites[0];
+    const pc = Number.isFinite(Number(s?.pc)) ? `0x${Number(s.pc).toString(16)}` : "?";
+    return `Core ${s?.core ?? "?"} PC=${pc} cause=${s?.cause ?? "?"}`;
+  }
+  return "检测到异常现场";
+}
+
+function formatBleSummary(report) {
+  if (!report || report.bleHostState === undefined || report.bleHostState === null) {
+    return "未启用或固件未提供";
+  }
+  const stateLabel = Number(report.bleHostState) > 0 ? "就绪" : "未就绪";
+  const conns = Number(report.bleConnections) || 0;
+  const adv = report.bleAdvertising ? " · 广播中" : "";
+  return `${stateLabel} · 已连接 ${conns}${adv}`;
 }
 
 function formatDuration(value) {
@@ -65,6 +93,7 @@ export default function DeviceDiagnosticsModal({
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [confirmAction, setConfirmAction] = useState("");
+  const [copied, setCopied] = useState(false);
 
   const loadDiagnostics = useCallback(async () => {
     setPending(true);
@@ -85,8 +114,21 @@ export default function DeviceDiagnosticsModal({
     setError("");
     setNotice("");
     setConfirmAction("");
+    setCopied(false);
     loadDiagnostics();
   }, [loadDiagnostics, open]);
+
+  const copyReportJson = async () => {
+    if (!report) return;
+    try {
+      await navigator.clipboard.writeText(JSON.stringify(report, null, 2));
+      setCopied(true);
+      setNotice("已复制完整设备诊断 JSON 到剪贴板。");
+      setTimeout(() => setCopied(false), 2000);
+    } catch {
+      setError("复制诊断 JSON 失败，请检查系统剪贴板权限。");
+    }
+  };
 
   const resetInputs = async () => {
     if (confirmAction !== "reset-inputs") {
@@ -164,9 +206,21 @@ export default function DeviceDiagnosticsModal({
               {report?.lastResetWasFault && <AlertTriangle size={14} />}
               最近复位：{resetReason}
             </span>
-            <button type="button" className="icon-btn" onClick={loadDiagnostics} disabled={pending} title="刷新诊断">
-              {pending ? <LoaderCircle className="spin" size={15} /> : <RefreshCw size={15} />}
-            </button>
+            <div className="tool-modal__toolbar-btns">
+              <button
+                type="button"
+                className="btn-secondary btn-sm"
+                onClick={copyReportJson}
+                disabled={!report || pending}
+                title="复制完整设备诊断 JSON"
+              >
+                {copied ? <Check size={14} /> : <Copy size={14} />}
+                {copied ? "已复制" : "复制 JSON"}
+              </button>
+              <button type="button" className="icon-btn" onClick={loadDiagnostics} disabled={pending} title="刷新诊断">
+                {pending ? <LoaderCircle className="spin" size={15} /> : <RefreshCw size={15} />}
+              </button>
+            </div>
           </div>
 
           {report && (
@@ -186,7 +240,26 @@ export default function DeviceDiagnosticsModal({
               <Metric label="触控控制器 / 初始化" value={`${touchHealth.controller || "未识别"} / ${touchHealth.stage || "未知"}`} />
               <Metric label="触屏读取错误（连续 / 累计）" value={`${touchHealth.consecutiveErrors ?? "?"} / ${touchHealth.pollErrors ?? "?"}`} />
               <Metric label="堆内存（当前 / 最低）" value={`${formatBytes(memory.freeHeapBytes)} / ${formatBytes(memory.minimumFreeHeapBytes)}`} />
+              <Metric
+                label="内部 RAM（空闲 / 最大连续块）"
+                value={memory.freeInternalBytes !== undefined
+                  ? `${formatBytes(memory.freeInternalBytes)} / ${formatBytes(memory.largestInternalBlockBytes)}`
+                  : "旧固件未提供"}
+              />
+              <Metric
+                label="DMA 内存（空闲 / 最大连续块）"
+                value={memory.freeDmaBytes !== undefined
+                  ? `${formatBytes(memory.freeDmaBytes)} / ${formatBytes(memory.largestDmaBlockBytes)}`
+                  : "旧固件未提供"}
+              />
               <Metric label="PSRAM（当前 / 最低）" value={`${formatBytes(memory.freePsramBytes)} / ${formatBytes(memory.minimumFreePsramBytes)}`} />
+              <Metric label="渲染耗时（P95 / 峰值）" value={`${formatUsMs(runtime.renderP95Us)} / ${formatUsMs(runtime.renderMaxUs)}`} />
+              <Metric
+                label="上次原生崩溃"
+                value={formatPanicSummary(report.previousNativePanic)}
+                tone={report.previousNativePanic?.available ? "warning" : ""}
+              />
+              <Metric label="BLE 键盘状态" value={formatBleSummary(report)} />
               <Metric label="形象存储 / 槽位" value={`${storageUsage} / ${storage.activeAppearanceSlot ?? "?"}`} />
               <Metric label="任务 / 输入丢包" value={`${runtime.taskCount || 0} / ${runtime.inputDroppedEvents || 0}`} tone={runtime.inputDroppedEvents ? "warning" : ""} />
             </dl>

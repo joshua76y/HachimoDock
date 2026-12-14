@@ -1,7 +1,12 @@
 /** User-facing instructions derived from the same normalized bindings as the device editor. */
 export function friendlyControlLabel(label = "") {
-  return label.replace(/SW([123])\s*(短按|长按)/g, "$2 $1 键").replace(/SW([123])/g, "$1 键")
-    .replace("摇杆中按短按", "按下摇杆").replace("摇杆中按长按", "长按摇杆中键");
+  return label
+    .replace(/SW([1234])\s*(短按|长按|按住)/g, "$2 $1 键")
+    .replace(/SW([1234])/g, "$1 键")
+    .replace(/([1234][红黄蓝绿])\s*(短按|长按|按住)/g, "$2 $1")
+    .replace(/BOOT\s*(短按|长按)/gi, "$1 B 键")
+    .replace("摇杆中按短按", "按下摇杆")
+    .replace("摇杆中按长按", "长按摇杆中键");
 }
 
 export function buildUsageHelp(rows = [], actions = {}, enabled = true, pending = false) {

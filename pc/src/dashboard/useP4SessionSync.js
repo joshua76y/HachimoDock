@@ -456,6 +456,20 @@ export function useP4SessionSync({
     unreadOtherAgents,
   ]);
 
+  const listenerStateRef = useRef(null);
+  listenerStateRef.current = {
+    agentId,
+    formatSessionOption,
+    onAgentChange,
+    onDismissSessions,
+    onSessionChange,
+    push,
+    sessionId,
+    sessions,
+    sessionsLoaded,
+    switchCandidates,
+  };
+
   useEffect(() => {
     if (!enabled || !boardDeviceId || !bindingAgentId) return undefined;
     let disposed = false;
@@ -464,6 +478,20 @@ export function useP4SessionSync({
 
     const setup = async () => {
       unlistenSessionSwitch = await listen("usb-message", (event) => {
+        const latest = listenerStateRef.current;
+        if (!latest) return;
+        const {
+          agentId,
+          formatSessionOption,
+          onAgentChange,
+          onDismissSessions,
+          onSessionChange,
+          push,
+          sessionId,
+          sessions,
+          sessionsLoaded,
+          switchCandidates,
+        } = latest;
         const envelope = event?.payload && typeof event.payload === "object"
           ? event.payload
           : {};
@@ -551,6 +579,8 @@ export function useP4SessionSync({
         requestBindingSync();
       });
       unlistenCurrentVoice = await listen("voice-transcript", (event) => {
+        const latest = listenerStateRef.current;
+        if (!latest) return;
         const payload = event?.payload && typeof event.payload === "object"
           ? event.payload
           : {};
@@ -563,7 +593,7 @@ export function useP4SessionSync({
         // Release a stale manual device-card lease so the refreshed newest
         // session becomes the selected bubble instead of jumping back later.
         pendingNoticeRef.current = null;
-        onSessionChange("auto");
+        latest.onSessionChange("auto");
         requestBindingSync();
       });
       if (disposed) {
@@ -581,19 +611,9 @@ export function useP4SessionSync({
       unlistenCurrentVoice?.();
     };
   }, [
-    agentId,
     bindingAgentId,
     boardDeviceId,
     enabled,
-    formatSessionOption,
-    onAgentChange,
-    onDismissSessions,
-    onSessionChange,
-    push,
-    sessionId,
-    sessions,
-    sessionsLoaded,
-    switchCandidates,
   ]);
 
   return {

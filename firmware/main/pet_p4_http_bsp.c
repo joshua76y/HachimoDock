@@ -74,6 +74,29 @@ static esp_err_t tf_list_get(httpd_req_t *req) {
   return json_reply(req, NULL, body);
 }
 
+static void json_escape_copy(const char *src, char *dst, size_t dst_size) {
+  if (!dst || dst_size == 0) return;
+  if (!src) { dst[0] = '\0'; return; }
+  size_t w = 0;
+  for (const unsigned char *p = (const unsigned char *) src; *p && w + 1 < dst_size; p += 1) {
+    unsigned char ch = *p;
+    if (ch == '"' || ch == '\\') {
+      if (w + 2 >= dst_size) break;
+      dst[w++] = '\\';
+      dst[w++] = (char) ch;
+    } else if (ch == '\n' || ch == '\r' || ch == '\t') {
+      if (w + 2 >= dst_size) break;
+      dst[w++] = '\\';
+      dst[w++] = (ch == '\n') ? 'n' : (ch == '\r') ? 'r' : 't';
+    } else if (ch < 0x20) {
+      continue;
+    } else {
+      dst[w++] = (char) ch;
+    }
+  }
+  dst[w] = '\0';
+}
+
 static esp_err_t status_get(httpd_req_t *req) {
   char ip[32] = {0};
   bool connected = pet_p4_wifi_is_connected();
@@ -84,9 +107,17 @@ static esp_err_t status_get(httpd_req_t *req) {
   esp_chip_info(&chip);
 
   static char body[1792];
+  static char sd_point_esc[96];
+  static char sd_err_esc[160];
+  static char tf_pack_esc[128];
+  static char tf_err_esc[160];
   char tf_pack[65];
   tf_pack[0] = '\0';
   pet_p4_raw_assets_tf_pack_id(tf_pack, sizeof(tf_pack));
+  json_escape_copy(pet_p4_sd_mount_point(), sd_point_esc, sizeof(sd_point_esc));
+  json_escape_copy(pet_p4_sd_error(), sd_err_esc, sizeof(sd_err_esc));
+  json_escape_copy(tf_pack, tf_pack_esc, sizeof(tf_pack_esc));
+  json_escape_copy(pet_p4_raw_assets_tf_last_error(), tf_err_esc, sizeof(tf_err_esc));
   int key_levels[6] = {0};
   pet_p4_input_gpio_levels(key_levels);
   pet_p4_input_joystick_snapshot_t joy;
@@ -132,12 +163,12 @@ static esp_err_t status_get(httpd_req_t *req) {
     pet_p4_sd_bus_width(),
     (unsigned) pet_p4_sd_real_freq_khz(),
     (unsigned) pet_p4_sd_raw_read_kbps(),
-    pet_p4_sd_mount_point(),
-    pet_p4_sd_error(),
+    sd_point_esc,
+    sd_err_esc,
     pet_p4_raw_assets_tf_active() ? "true" : "false",
-    tf_pack,
+    tf_pack_esc,
     pet_p4_raw_assets_tf_last_ok() ? "true" : "false",
-    pet_p4_raw_assets_tf_last_error());
+    tf_err_esc);
   if (n >= sizeof(body)) n = sizeof(body) - 1;
   return json_reply(req, NULL, body);
 }

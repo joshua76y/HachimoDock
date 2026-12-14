@@ -19,7 +19,7 @@ function readSource(fileName) {
   return readFileSync(join(srcDir, fileName), "utf8");
 }
 
-test("device guide documents P4 navigation and all twelve configurable gestures", () => {
+test("device guide documents P4 navigation and all sixteen configurable gestures", () => {
   const content = readSource("lib/device-guide-content.js");
   const modal = readSource("DeviceGuideModal.jsx");
 
@@ -32,12 +32,13 @@ test("device guide documents P4 navigation and all twelve configurable gestures"
   assert.match(content, /\{ gesture: "K 短按", action: "确认 \/ 进入" \}/);
   assert.match(content, /\{ gesture: "K 长按", action: "暂不绑定" \}/);
   assert.match(content, /export const P4_CARDS/);
-  assert.match(content, /共 12 个独立入口/);
-  assert.match(content, /组件按键只在该组件打开时生效/);
+  assert.match(content, /共 16 个独立入口/);
+  assert.match(content, /组件按键与 NES 模拟器按键只在对应页面生效/);
   assert.match(content, /control: "sw1"[\s\S]{0,160}短按", action: "确认 \/ 进入/);
   assert.match(content, /control: "sw2"[\s\S]{0,180}短按", action: "切换宠物\/组件/);
   assert.match(content, /control: "sw3"[\s\S]{0,160}短按", action: "返回（取消）/);
-  assert.match(content, /control: "sw1"[\s\S]{0,200}gesture: "长按"[\s\S]{0,100}按住说话/);
+  assert.match(content, /control: "sw4"[\s\S]{0,200}gesture: "按住"[\s\S]{0,100}按住说话/);
+  assert.match(content, /control: "boot"/);
   assert.match(modal, /runtime\)\.toLowerCase\(\) === "esp-p4" \? P4_CARDS : CARDS/);
 });
 

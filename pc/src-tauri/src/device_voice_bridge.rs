@@ -74,6 +74,52 @@ const VOICE_BEGIN_MAX_PENDING: usize = 16;
 const VOICE_BEGIN_WAIT: Duration = Duration::from_secs(3);
 
 #[derive(Default)]
+struct VoicePeerAccess {
+    connected: bool,
+    allowed_ip: Option<IpAddr>,
+}
+
+fn voice_peer_access() -> &'static Mutex<VoicePeerAccess> {
+    static ACCESS: OnceLock<Mutex<VoicePeerAccess>> = OnceLock::new();
+    ACCESS.get_or_init(|| Mutex::new(VoicePeerAccess::default()))
+}
+
+pub fn set_connected_board_peer(connected: bool, peer_ip: Option<IpAddr>) {
+    if let Ok(mut guard) = voice_peer_access().lock() {
+        guard.connected = connected;
+        guard.allowed_ip = if connected { peer_ip.or(guard.allowed_ip) } else { None };
+    }
+}
+
+pub fn note_board_wifi_ip(ip_str: &str) {
+    let trimmed = ip_str.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    if let Ok(ip) = trimmed.parse::<IpAddr>() {
+        if let Ok(mut guard) = voice_peer_access().lock() {
+            guard.allowed_ip = Some(ip);
+        }
+    }
+}
+
+pub fn is_allowed_voice_peer(ip: IpAddr) -> bool {
+    if ip.is_loopback() {
+        return true;
+    }
+    let Ok(guard) = voice_peer_access().lock() else {
+        return false;
+    };
+    if !guard.connected {
+        return false;
+    }
+    match guard.allowed_ip {
+        Some(allowed) => ip == allowed,
+        None => true,
+    }
+}
+
+#[derive(Default)]
 struct VoiceSnapshotStore {
     pending: HashMap<(IpAddr, String), VoiceBeginSnapshot>,
 }
@@ -509,6 +555,15 @@ fn handle_connection(app: tauri::AppHandle, mut stream: TcpStream) {
     let peer = peer_addr.map(|addr| addr.to_string()).unwrap_or_else(|| "unknown".into());
     let _ = stream.set_read_timeout(Some(READ_TIMEOUT));
     let _ = stream.set_write_timeout(Some(READ_TIMEOUT));
+    if !peer_addr.is_some_and(|addr| is_allowed_voice_peer(addr.ip())) {
+        bridge_log(&format!("rejected unauthorized voice request from {peer}"));
+        respond(
+            &mut stream,
+            403,
+            &serde_json::json!({"ok": false, "error": "未授权的局域网语音请求"}),
+        );
+        return;
+    }
     let (status, body) = match read_request(&mut stream) {
         Ok(Some((path, _body))) if path.split('?').next() == Some("/voice/begin") => {
             let id = path.split_once('?').and_then(|(_, query)| voice_request_id(query));
@@ -936,5 +991,25 @@ mod tests {
             }
         }
         assert_eq!(content_length, 35868);
+    }
+
+    #[test]
+    fn voice_peer_access_enforces_connected_board_ip() {
+        let loopback: IpAddr = "127.0.0.1".parse().unwrap();
+        let board_ip: IpAddr = "192.168.1.88".parse().unwrap();
+        let rogue_ip: IpAddr = "192.168.1.99".parse().unwrap();
+
+        set_connected_board_peer(false, None);
+        assert!(is_allowed_voice_peer(loopback));
+        assert!(!is_allowed_voice_peer(board_ip));
+        assert!(!is_allowed_voice_peer(rogue_ip));
+
+        set_connected_board_peer(true, Some(board_ip));
+        assert!(is_allowed_voice_peer(loopback));
+        assert!(is_allowed_voice_peer(board_ip));
+        assert!(!is_allowed_voice_peer(rogue_ip));
+
+        set_connected_board_peer(false, None);
+        assert!(!is_allowed_voice_peer(board_ip));
     }
 }

@@ -10,7 +10,7 @@ use std::io::{self, Read};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// 设备推流的固定端口（与固件 `VOICE_WIFI_PORT` 一致）。
 pub const VOICE_WIFI_PORT: u16 = 8898;
@@ -20,8 +20,10 @@ pub const VOICE_WIFI_RATE: u32 = 16_000;
 pub const MIN_PCM_BYTES: usize = (VOICE_WIFI_RATE as usize / 1000) * 2 * 200;
 const MAX_PCM_BYTES: usize = 16 * 1024 * 1024;
 const MAX_FRAME_BYTES: usize = 4096;
+const MAX_SESSION_DURATION: Duration = Duration::from_secs(60);
 
 fn read_framed_pcm<R: Read>(reader: &mut R) -> io::Result<Vec<u8>> {
+    let deadline = Instant::now() + MAX_SESSION_DURATION;
     let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid Wi-Fi PCM frame");
     let mut magic = [0u8; 4];
     reader.read_exact(&mut magic)?;
@@ -29,6 +31,9 @@ fn read_framed_pcm<R: Read>(reader: &mut R) -> io::Result<Vec<u8>> {
     let mut buffer = Vec::new();
     let mut checksum = 0x811c9dc5u32;
     loop {
+        if Instant::now() > deadline {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "Wi-Fi PCM session deadline exceeded"));
+        }
         let mut len = [0u8; 2];
         reader.read_exact(&mut len)?;
         let len = u16::from_le_bytes(len) as usize;
@@ -107,7 +112,12 @@ impl VoiceWifiReceiver {
             const MAX_CONCURRENT_WIFI_AUDIO_CONNS: usize = 4;
             while run_flag.load(Ordering::SeqCst) {
                 match listener.accept() {
-                    Ok((stream, _addr)) => {
+                    Ok((stream, addr)) => {
+                        if !crate::device_voice_bridge::is_allowed_voice_peer(addr.ip()) {
+                            drop_counter.fetch_add(1, Ordering::SeqCst);
+                            drop(stream);
+                            continue;
+                        }
                         let prev = active_counter.fetch_add(1, Ordering::SeqCst);
                         if prev >= MAX_CONCURRENT_WIFI_AUDIO_CONNS {
                             active_counter.fetch_sub(1, Ordering::SeqCst);

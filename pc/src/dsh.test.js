@@ -16,6 +16,7 @@ test("managed bridge sidecar registers the DeepSeek Harness adapter", () => {
   const busPackage = JSON.parse(read("../src-tauri/bridge/packages/agent-session-bus/package.json"));
 
   assert.match(busIndex, /DshAdapter/);
+  assert.match(bridge, /KNOWN_AGENT_SOURCES[\s\S]*"deepseek-harness"/);
   assert.match(bridge, /^\s+DshAdapter,\s*$/m);
   assert.match(bridge, /new DshAdapter\(\{ log: busLog \}\)/);
   assert.equal(busPackage.exports["./adapters/dsh"], "./src/adapters/dsh.js");

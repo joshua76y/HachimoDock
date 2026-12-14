@@ -472,6 +472,50 @@ fn reconnect_usb_serial_to_expected_board(
     })
 }
 
+fn parse_tcp_endpoint(port_name: &str) -> Option<(String, Option<u16>)> {
+    let rest = port_name.trim().strip_prefix("tcp://")?;
+    if rest.is_empty() {
+        return None;
+    }
+    if let Some(stripped) = rest.strip_prefix('[') {
+        let (host, after) = stripped.split_once(']')?;
+        let port = after.strip_prefix(':').and_then(|p| p.parse::<u16>().ok());
+        return (!host.is_empty()).then(|| (host.to_string(), port));
+    }
+    if let Some((host, port_str)) = rest.rsplit_once(':') {
+        if let Ok(port) = port_str.parse::<u16>() {
+            if !host.is_empty() {
+                return Some((host.to_string(), Some(port)));
+            }
+        }
+    }
+    Some((rest.to_string(), None))
+}
+
+fn reconnect_tcp_to_expected_board(
+    app_handle: &tauri::AppHandle,
+    usb_manager: &usb_serial::UsbSerialManager,
+    host: &str,
+    port: Option<u16>,
+    expected_board_device_id: &str,
+) -> Result<(), String> {
+    let expected_board_device_id = expected_board_device_id.trim();
+    if expected_board_device_id.is_empty() {
+        return Err("expectedBoardDeviceId is required".to_string());
+    }
+    usb_manager.disconnect();
+    thread::sleep(Duration::from_millis(300));
+    let emitter = app_handle.clone();
+    usb_manager.connect_tcp_expected(
+        host,
+        port,
+        Some(expected_board_device_id),
+        move |topic, payload| {
+            handle_incoming_usb_message(&emitter, topic, payload);
+        },
+    )
+}
+
 /// Build a reqwest blocking client that is *immune* to system / shell HTTP
 /// proxy env vars (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, …).
 ///
@@ -778,23 +822,43 @@ async fn dsh_connection_status(session_id: String) -> Result<serde_json::Value, 
         .await.map_err(|_| "DeepSeek 状态检查未完成".to_string())?
 }
 
+fn resolve_dsh_managed_install_script(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+    if let Ok(res_dir) = app.path().resource_dir() {
+        let bundled = res_dir.join("dsh-bridge/managed-install.js");
+        if bundled.is_file() {
+            return Ok(bundled);
+        }
+    }
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    if let Some(repo_root) = manifest_dir.parent().and_then(Path::parent) {
+        let dev = repo_root.join("integrations/dsh-hachimodock/managed-install.js");
+        if dev.is_file() {
+            return Ok(dev);
+        }
+    }
+    Err("DeepSeek 安装资源不可用".to_string())
+}
+
+fn run_dsh_managed_install(app: &tauri::AppHandle) -> Result<serde_json::Value, String> {
+    let resource = resolve_dsh_managed_install_script(app)?;
+    let node = resolve_node_path(app)?;
+    let output = command_for_host(&node).arg(resource).arg("--install")
+        .env_remove("NODE_OPTIONS").env_remove("NODE_PATH")
+        .stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null())
+        .output().map_err(|_| "DeepSeek 本地安装未完成")?;
+    if output.stdout.len() > 4096 { return Err("DeepSeek 安装回执无效".to_string()); }
+    let receipt: serde_json::Value = serde_json::from_slice(&output.stdout).map_err(|_| "DeepSeek 安装回执无效")?;
+    if output.status.success() && receipt["ok"] == true { Ok(receipt) }
+    else {
+        let code = receipt["code"].as_str().filter(|s| s.len() <= 80 && s.bytes().all(|b| b.is_ascii_lowercase() || b == b'-')).unwrap_or("local-install-unavailable");
+        Err(format!("DeepSeek 本地连接未启用：{code}"))
+    }
+}
+
 #[tauri::command]
 async fn connect_dsh_desktop(app: tauri::AppHandle) -> Result<serde_json::Value, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let resource = app.path().resource_dir().map_err(|_| "DeepSeek 安装资源不可用")?.join("dsh-bridge/managed-install.js");
-        let node = resolve_node_path(&app)?;
-        let output = command_for_host(&node).arg(resource).arg("--install")
-            .env_remove("NODE_OPTIONS").env_remove("NODE_PATH")
-            .stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null())
-            .output().map_err(|_| "DeepSeek 本地安装未完成")?;
-        if output.stdout.len() > 4096 { return Err("DeepSeek 安装回执无效".to_string()); }
-        let receipt: serde_json::Value = serde_json::from_slice(&output.stdout).map_err(|_| "DeepSeek 安装回执无效")?;
-        if output.status.success() && receipt["ok"] == true { Ok(receipt) }
-        else {
-            let code = receipt["code"].as_str().filter(|s| s.len() <= 80 && s.bytes().all(|b| b.is_ascii_lowercase() || b == b'-')).unwrap_or("local-install-unavailable");
-            Err(format!("DeepSeek 本地连接未启用：{code}"))
-        }
-    }).await.map_err(|_| "DeepSeek 本地连接未完成".to_string())?
+    tauri::async_runtime::spawn_blocking(move || run_dsh_managed_install(&app))
+        .await.map_err(|_| "DeepSeek 本地连接未完成".to_string())?
 }
 
 #[tauri::command]
@@ -3488,6 +3552,15 @@ fn handle_incoming_usb_message(
     topic: String,
     payload: serde_json::Value,
 ) {
+    if topic == "hello" || topic == "diagnostics/status" {
+        if let Some(ip) = payload
+            .get("wifiIp")
+            .and_then(|v| v.as_str())
+            .or_else(|| payload.pointer("/wifi/ip").and_then(|v| v.as_str()))
+        {
+            device_voice_bridge::note_board_wifi_ip(ip);
+        }
+    }
     resolve_button_config_ack(&topic, &payload);
     if topic == "approval/decision" {
         dsh_approval::handle_device_decision(&payload);
@@ -8243,7 +8316,7 @@ fn detect_dsh_with_home(home: Option<&Path>) -> DetectedAgent {
             .as_deref()
             .map(|path| path.to_string_lossy().into_owned())
             .unwrap_or_default(),
-        can_sync_hook: false,
+        can_sync_hook: profile_path.is_some(),
     }
 }
 
@@ -8894,6 +8967,17 @@ fn inspect_agent_hooks_and_mcp_inner(app_handle: &tauri::AppHandle) -> Result<se
     let mimo_cfg = home.join(".mimocode").join("plugins").join("hachimidock-pet-manager.js");
     let mimo_installed = mimo_cfg.exists();
 
+    let dsh_profile = find_dsh_profile_dir(Some(&home))
+        .unwrap_or_else(|| home.join(".dsh").join("profiles").join("desktop"));
+    let dsh_patch_cfg = dsh_profile.join("cordis.patch.yml");
+    let dsh_cap_cfg = home.join(".claw-pet").join("dsh-bridge").join("capability.json");
+    let dsh_patched = file_contains_any(&dsh_patch_cfg, &["BEGIN HACHIMODOCK MANAGED BRIDGE v1"]);
+    let dsh_host_ready = dsh_desktop::status("")
+        .ok()
+        .and_then(|v| v.get("hostReady").and_then(|b| b.as_bool()))
+        .unwrap_or(false);
+    let dsh_installed = dsh_patched || dsh_host_ready || dsh_cap_cfg.exists();
+
     let detected = detect_local_agents_inner().ok();
     let is_detected = |id: &str| {
         detected
@@ -8952,6 +9036,24 @@ fn inspect_agent_hooks_and_mcp_inner(app_handle: &tauri::AppHandle) -> Result<se
             "installed": wb_installed,
             "configPath": wb_cfg.to_string_lossy(),
             "detail": if wb_installed { "已注册 WorkBuddy 状态与设备审批 Hook" } else { "未注册 WorkBuddy Hook" },
+            "canAutoInstall": true,
+        }),
+        serde_json::json!({
+            "id": "deepseek-harness",
+            "name": "DeepSeek Harness",
+            "kind": "Plugin（状态/审批/提问）",
+            "detected": is_detected("deepseek-harness"),
+            "installed": dsh_installed,
+            "configPath": dsh_patch_cfg.to_string_lossy(),
+            "detail": if dsh_host_ready {
+                "DeepSeek Harness 桥接插件在线，支持状态气泡、审批与提问弹窗"
+            } else if dsh_patched {
+                "已写入 DeepSeek Harness 桥接插件，重启或打开 DeepSeek Harness 后自动连接"
+            } else if dsh_cap_cfg.exists() {
+                "检测到桥接凭据，等待 DeepSeek Harness 运行"
+            } else {
+                "未安装 DeepSeek Harness 桥接插件（需先打开过 DeepSeek Harness 初始化桌面配置）"
+            },
             "canAutoInstall": true,
         }),
         serde_json::json!({
@@ -9014,12 +9116,19 @@ async fn sync_agent_hook_or_mcp(
         let node = resolve_node_path(&app_handle)?;
         let hooks_dir = assets.resource_root.join("hooks");
         let targets: Vec<&str> = match agent_id.trim() {
-            "all" => vec!["antigravity", "codex", "gemini-app", "claude-code", "workbuddy", "mimocode"],
+            "all" => {
+                let mut list = vec!["antigravity", "codex", "gemini-app", "claude-code", "workbuddy", "mimocode"];
+                if detect_dsh_with_home(get_home_dir().ok().as_deref()).detected {
+                    list.push("deepseek-harness");
+                }
+                list
+            }
             "antigravity" => vec!["antigravity"],
             "codex" => vec!["codex"],
             "gemini-app" => vec!["gemini-app"],
             "claude-code" => vec!["claude-code"],
             "workbuddy" => vec!["workbuddy"],
+            "deepseek-harness" => vec!["deepseek-harness"],
             "mimocode" => vec!["mimocode"],
             other => return Err(format!("不支持的同步目标：{other}")),
         };
@@ -9031,6 +9140,8 @@ async fn sync_agent_hook_or_mcp(
                 "gemini-app" => run_hook_installer(&node, &hooks_dir.join("gemini-mcp-install.js"), &[]),
                 "claude-code" => run_hook_installer(&node, &hooks_dir.join("install.js"), &[]),
                 "workbuddy" => run_hook_installer(&node, &hooks_dir.join("workbuddy-install.js"), &["--force"]),
+                "deepseek-harness" => run_dsh_managed_install(&app_handle)
+                    .map(|receipt| receipt.to_string()),
                 "mimocode" => run_hook_installer(&node, &hooks_dir.join("mimocode-install.js"), &[]),
                 _ => Err("unsupported".into()),
             };
@@ -9287,6 +9398,7 @@ async fn run_usb_firmware_update(
     let reconnect_manager = manager.clone();
     let reconnect_app = app_handle.clone();
     let reconnect_board_device_id = expected_board_device_id.clone();
+    let reconnect_tcp_endpoint = parse_tcp_endpoint(&manager.status().port_name);
     tauri::async_runtime::spawn_blocking(move || {
         manager.update_firmware(
             &firmware_path,
@@ -9308,11 +9420,21 @@ async fn run_usb_firmware_update(
                 );
             },
             || {
-                reconnect_usb_serial_to_expected_board(
-                    &reconnect_app,
-                    &reconnect_manager,
-                    &reconnect_board_device_id,
-                )
+                if let Some((ref host, port)) = reconnect_tcp_endpoint {
+                    reconnect_tcp_to_expected_board(
+                        &reconnect_app,
+                        &reconnect_manager,
+                        host,
+                        port,
+                        &reconnect_board_device_id,
+                    )
+                } else {
+                    reconnect_usb_serial_to_expected_board(
+                        &reconnect_app,
+                        &reconnect_manager,
+                        &reconnect_board_device_id,
+                    )
+                }
             },
         )
     })
