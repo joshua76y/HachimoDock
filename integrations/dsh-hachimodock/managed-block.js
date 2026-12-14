@@ -33,4 +33,28 @@ function recoverOwnedBlock(raw, managed, receipts) {
   if (matches.length !== 1 || (raw.match(/hachimodock-bridge-/g) || []).length !== 1) throw Error('foreign-bridge-entry')
   return matches[0]
 }
-module.exports = { recoverOwnedBlock }
+
+// DSH's settings editor may also reformat YAML inside preserved BEGIN/END
+// markers (e.g. line-wrapping long strings or spacing flow arrays). Recover
+// only when the entire marker body is a single exact receipt-backed entry.
+function recoverManagedMarkerBlock(block, beginMarker, endMarker, managed, receipts) {
+  const lines = block.split(/\r?\n/)
+  let endIdx = lines.length - 1
+  while (endIdx > 0 && lines[endIdx] === '') endIdx--
+  if (lines[0] !== beginMarker || lines[endIdx] !== endMarker) {
+    throw Error('unowned-managed-entry')
+  }
+  const innerLines = lines.slice(1, endIdx)
+  if (!innerLines.length || innerLines.some(line => line.trimStart().startsWith('#'))) {
+    throw Error('unowned-managed-entry')
+  }
+  const inner = innerLines.join('\n')
+  if (!inner.trim()) throw Error('unowned-managed-entry')
+  const recovered = recoverOwnedBlock(inner, managed, receipts)
+  if (inner.slice(0, recovered.start).trim() !== '' || inner.slice(recovered.blockEnd).trim() !== '') {
+    throw Error('unowned-managed-entry')
+  }
+  return { receipt: recovered.receipt }
+}
+
+module.exports = { recoverOwnedBlock, recoverManagedMarkerBlock }

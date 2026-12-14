@@ -21,7 +21,8 @@ function fixture({ matches = false } = {}) {
   const bindings = {
     usb: { connected: true, runtime: "esp-p4" }, hasKnownRuntime: true,
     buttonConfigTargetBoardDeviceId: "board", buttonConfigQueryTokenRef: queryToken,
-    buttonConfigRevisionRef: revision, voiceTarget: { key: target.current }, voiceTargetKeyRef: target,
+    buttonConfigRevisionRef: revision, deviceScopeKey: target.current, deviceScopeKeyRef: target,
+    voiceTarget: { key: target.current }, voiceTargetKeyRef: target,
     voiceConfigRef: { current: { enabled: true } }, normalizeVoiceConfig: x => x,
     resolveButtonConfigForRuntime: config => ({ config, voiceButton: "sw2", voiceEnabled: true }),
     dispatchBoardButtonConfig: async input => { writes.push(input); started(); return ack; },

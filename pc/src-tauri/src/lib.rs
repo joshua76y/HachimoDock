@@ -8134,9 +8134,17 @@ fn detect_workbuddy() -> DetectedAgent {
 // ── DeepSeek Harness (DSH) ──
 
 #[cfg(target_os = "macos")]
-const DSH_APP_BUNDLE_NAME: &str = "DeepSeek Harness.app";
+const DSH_APP_BUNDLE_NAMES: &[&str] = &[
+    "DeepSeek Harness.app",
+    "DSH NEXT.app",
+    "DSH Desktop.app",
+];
 #[cfg(target_os = "macos")]
-const DSH_BUNDLE_IDENTIFIER: &str = "com.deepseek.dsh";
+const DSH_BUNDLE_IDENTIFIERS: &[&str] = &[
+    "com.deepseek.dsh",
+    "ai.deepseek.dsh.desktop.next",
+    "ai.deepseek.dsh.desktop",
+];
 const DSH_BUNDLED_CLI_RELATIVE_PATH: &str = "Contents/Resources/runtime/cli/bin/dsh";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -8224,8 +8232,8 @@ fn find_dsh_app_bundle(home: Option<&Path>) -> Option<PathBuf> {
     {
         for candidate in macos_app_bundle_candidates(
             home,
-            &[DSH_APP_BUNDLE_NAME],
-            &[DSH_BUNDLE_IDENTIFIER],
+            DSH_APP_BUNDLE_NAMES,
+            DSH_BUNDLE_IDENTIFIERS,
         ) {
             if candidate.is_dir() {
                 return Some(candidate);
@@ -8974,7 +8982,8 @@ fn inspect_agent_hooks_and_mcp_inner(app_handle: &tauri::AppHandle) -> Result<se
         .unwrap_or_else(|| home.join(".dsh").join("profiles").join("desktop"));
     let dsh_patch_cfg = dsh_profile.join("cordis.patch.yml");
     let dsh_cap_cfg = home.join(".claw-pet").join("dsh-bridge").join("capability.json");
-    let dsh_patched = file_contains_any(&dsh_patch_cfg, &["BEGIN HACHIMODOCK MANAGED BRIDGE v1"]);
+    let dsh_patched = file_contains_any(&dsh_patch_cfg, &["BEGIN HACHIMODOCK MANAGED BRIDGE v1"])
+        || file_contains_any(&dsh_patch_cfg, &["hachimodock-bridge-"]);
     let dsh_host_ready = dsh_desktop::status("")
         .ok()
         .and_then(|v| v.get("hostReady").and_then(|b| b.as_bool()))

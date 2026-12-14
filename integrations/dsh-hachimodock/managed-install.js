@@ -11,7 +11,7 @@ const { pathToFileURL } = require('node:url')
 const yaml = require('./vendor/js-yaml.cjs')
 const { windowsAcl } = require('./windows-acl')
 const { profileMetadataAcl } = require('./profile-metadata-windows-acl')
-const { recoverOwnedBlock } = require('./managed-block')
+const { recoverOwnedBlock, recoverManagedMarkerBlock } = require('./managed-block')
 const FILES = ['package.json', 'index.js', 'dsh-bridge.js', 'server.js', 'client.js', 'capability.js', 'windows-acl.js', 'windows-acl.ps1', 'host-contract.js', 'dsh-state-contract.js', 'question-broker.js', 'question-contract.js', 'profile-metadata-windows-acl.js', 'profile-metadata-windows-acl.ps1']
 const BEGIN = '# BEGIN HACHIMODOCK MANAGED BRIDGE v1'
 const END = '# END HACHIMODOCK MANAGED BRIDGE v1'
@@ -115,12 +115,20 @@ async function install() {
     const blockEnd = end + END.length + (raw.slice(end + END.length).startsWith('\r\n') ? 2 : raw[end + END.length] === '\n' ? 1 : 0)
     const block = raw.slice(start, blockEnd)
     if (/hachimodock-bridge|HACHIMODOCK MANAGED BRIDGE/.test(raw.slice(0, start) + raw.slice(blockEnd))) fail('foreign-bridge-entry')
-    const receipts = fs.readdirSync(managed).filter(n => /^install-[0-9]+-[a-f0-9]{12}\.json$/.test(n)).sort().reverse()
-    for (const name of receipts) {
-      const r = JSON.parse(read(path.join(managed, name), 16384, true))
+    const receiptNames = fs.readdirSync(managed).filter(n => /^install-[0-9]+-[a-f0-9]{12}\.json$/.test(n)).sort().reverse()
+    const parsedReceipts = receiptNames.map(name => JSON.parse(read(path.join(managed, name), 16384, true)))
+    for (const r of parsedReceipts) {
       if (r.version === 1 && r.blockHash === hash(Buffer.from(block)) && /^[a-f0-9]{64}$/.test(r.package)) {
         verifyOwnedReceipt(r, managed)
         existing = { receipt: r, start, blockEnd, block }; break
+      }
+    }
+    if (!existing) {
+      let recovered = null
+      try { recovered = recoverManagedMarkerBlock(block, BEGIN, END, managed, parsedReceipts) } catch { recovered = null }
+      if (recovered) {
+        verifyOwnedReceipt(recovered.receipt, managed)
+        existing = { receipt: recovered.receipt, start, blockEnd, block }
       }
     }
     if (!existing) fail('unowned-managed-entry')

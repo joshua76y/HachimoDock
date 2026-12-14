@@ -155,7 +155,11 @@ fn agent_bundle_identifiers(agent: MacosAgent) -> &'static [&'static str] {
         MacosAgent::Codex => &["com.openai.codex", "com.openai.chat", "com.openai.chatgpt"],
         MacosAgent::Claude => &["com.anthropic.claudefordesktop", "com.anthropic.claude"],
         MacosAgent::WorkBuddy => &["com.tencent.workbuddy.mac"],
-        MacosAgent::DeepSeekHarness => &["com.deepseek.dsh"],
+        MacosAgent::DeepSeekHarness => &[
+            "com.deepseek.dsh",
+            "ai.deepseek.dsh.desktop.next",
+            "ai.deepseek.dsh.desktop",
+        ],
     }
 }
 
@@ -164,7 +168,7 @@ fn agent_application_names(agent: MacosAgent) -> &'static [&'static str] {
         MacosAgent::Codex => &["Codex", "ChatGPT"],
         MacosAgent::Claude => &["Claude"],
         MacosAgent::WorkBuddy => &["WorkBuddy"],
-        MacosAgent::DeepSeekHarness => &["DeepSeek Harness"],
+        MacosAgent::DeepSeekHarness => &["DeepSeek Harness", "DSH NEXT", "DSH Desktop"],
     }
 }
 
@@ -1249,7 +1253,10 @@ fn is_agent_primary_window_title(agent: MacosAgent, title: &str) -> bool {
         MacosAgent::Codex => matches!(title.as_str(), "codex" | "chatgpt"),
         MacosAgent::Claude => title == "claude",
         MacosAgent::WorkBuddy => title == "workbuddy",
-        MacosAgent::DeepSeekHarness => title == "deepseek harness",
+        MacosAgent::DeepSeekHarness => matches!(
+            title.as_str(),
+            "deepseek harness" | "dsh next" | "dsh desktop"
+        ),
     }
 }
 
