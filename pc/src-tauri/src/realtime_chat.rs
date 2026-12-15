@@ -1152,7 +1152,7 @@ impl Player {
 
 /// Dedicated thread: packs PCM into 100 ms `audio/play_chunk` frames and paces them so the board
 /// never holds more than ~1.2 s of audio ahead of real time.
-fn spawn_player(usb: UsbSerialManager, board: String, session: Arc<Session>) -> Player {
+fn spawn_player(usb: UsbSerialManager, _board: String, session: Arc<Session>) -> Player {
     let subtitles = usb.status().capabilities.pointer("/features/conversationSubtitles").and_then(Value::as_bool) == Some(true);
     let await_device = subtitles && active_session().map(|s| s.id == session.id).unwrap_or(false);
     let (tx, rx) = std_mpsc::channel::<(u64, PlayerCmd)>();

@@ -25,7 +25,7 @@ published in the MIT period:
 | `pc/src-tauri/bridge/hooks/codebuddy-install.js` | `50a4e75a0044d67425f64a06fb7457bb7f994ad1` | `hooks/codebuddy-install.js`, present at `1b87fc80` |
 | `pc/src-tauri/bridge/hooks/cursor-install.js` | `63a25e971aed989392eb16231875f72ac569598e` | `hooks/cursor-install.js`, present at `0ed767a6` |
 | `pc/src-tauri/bridge/hooks/gemini-install.js` | `952b537d22db7c860341db44c7c61aa8c9b22a90` | `hooks/gemini-install.js`, present at `0ed767a6` |
-| `pc/src-tauri/bridge/hooks/server-config.js` | `aa3c722880e237a1b2b6afe10c841fc206ff0259` | `hooks/server-config.js`, present at `0ed767a6` |
+| `pc/src-tauri/bridge/hooks/server-config.js` | `3c74dc8` (derived from `aa3c722880e237a1b2b6afe10c841fc206ff0259`) | `hooks/server-config.js`, present at `0ed767a6`; local MIT-derived `settled` double-callback guard added in `cb31ffd` |
 
 The full upstream MIT notice is preserved in
 [`THIRD_PARTY_NOTICES.md`](../../THIRD_PARTY_NOTICES.md).

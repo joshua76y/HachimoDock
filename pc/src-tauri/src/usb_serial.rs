@@ -153,7 +153,7 @@ use widget_transaction::{
     build_widget_chunk_payload, ensure_widget_delete_supported, ensure_widget_inventory_supported,
     format_widget_ack_timeout, prepare_p4_widget_file, prepare_p4_widget_sprite_files,
     widget_ota_relative_path, widget_ota_should_skip_path, WIDGET_BEGIN_ACK_TIMEOUT,
-    WIDGET_CHUNK_ACK_TIMEOUT, WIDGET_CHUNK_MAX_ATTEMPTS, WIDGET_COMMIT_ACK_TIMEOUT,
+    WIDGET_CHUNK_ACK_TIMEOUT, WIDGET_COMMIT_ACK_TIMEOUT,
     WIDGET_DELETE_ACK_TIMEOUT,
 };
 
@@ -5528,7 +5528,7 @@ impl UsbSerialManager {
                 ) {
                     Ok(_) => break,
                     Err(error) if attempt == 4 => return Err(error),
-                    Err(error) => {
+                    Err(_error) => {
                         transfer_log::record("appearance", "tf_chunk_retry", serde_json::json!({
                             "index": index,
                             "attempt": attempt,

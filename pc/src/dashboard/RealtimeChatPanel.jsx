@@ -46,20 +46,32 @@ export default function RealtimeChatPanel({ keyBound = false, onOpenApiSettings,
   useEffect(() => {
     let cancelled = false;
     let sequence = 0;
-    const load = async () => {
+    const load = async ({ silent = false } = {}) => {
       const request = ++sequence;
-      setCheck(current => (current.settings ? current : { ...current, loading: true }));
+      if (!silent) {
+        setCheck(current => (current.settings ? current : { ...current, loading: true }));
+      }
       try {
         const [settings, speech] = await Promise.all([invoke("load_voice_chat_settings"), invoke("load_device_asr_settings")]);
         if (!cancelled && request === sequence) setCheck({ loading: false, settings: { ...settings, asrConfigured: speech?.configured === true } });
       } catch {
-        if (!cancelled && request === sequence) setCheck({ loading: false, failed: true });
+        if (!cancelled && request === sequence) {
+          setCheck(current => (silent && current.settings ? current : { loading: false, failed: true }));
+        }
       }
     };
-    load();
-    window.addEventListener(API_CONFIGURATION_UPDATED_EVENT, load);
-    window.addEventListener("focus", load);
-    return () => { cancelled = true; window.removeEventListener(API_CONFIGURATION_UPDATED_EVENT, load); window.removeEventListener("focus", load); };
+    const handleBackgroundRefresh = () => {
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+      load({ silent: true });
+    };
+    load({ silent: false });
+    window.addEventListener(API_CONFIGURATION_UPDATED_EVENT, handleBackgroundRefresh);
+    window.addEventListener("focus", handleBackgroundRefresh);
+    return () => {
+      cancelled = true;
+      window.removeEventListener(API_CONFIGURATION_UPDATED_EVENT, handleBackgroundRefresh);
+      window.removeEventListener("focus", handleBackgroundRefresh);
+    };
   }, [checkRevision]);
   const readiness = realtimeReadiness({ deviceOnline, appearance, personaReady, ...check });
   const nextAction = readiness?.action === "api" ? onOpenApiSettings

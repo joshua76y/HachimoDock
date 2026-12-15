@@ -937,7 +937,6 @@ async fn write_workbuddy_voice_test_draft(text: String, app: tauri::AppHandle) -
         composer_visible: AtomicBool::new(false),
         recognizer: Mutex::new(DeviceVoiceInput::default()),
         composer: Mutex::new(None),
-        dsh_voice_binding: Mutex::new(None),
         composer_startup_complete: Mutex::new(false),
         composer_startup_ready: Condvar::new(),
         started_at: Instant::now(),
@@ -1043,7 +1042,6 @@ struct DeviceVoiceContext {
     composer_visible: AtomicBool,
     recognizer: Mutex<DeviceVoiceInput>,
     composer: Mutex<Option<codex_composer::CodexComposerBridge>>,
-    dsh_voice_binding: Mutex<Option<serde_json::Value>>,
     composer_startup_complete: Mutex<bool>,
     composer_startup_ready: Condvar,
     started_at: Instant,
@@ -1591,10 +1589,6 @@ fn release_completed_voice_for_desktop_task(board: &str) -> Result<(), &'static 
     ensure_pending_voice_writer_released().map_err(|_| "voice_release_failed")
 }
 
-static DSH_VOICE_BEGIN_BUSY: AtomicBool = AtomicBool::new(false);
-struct DshVoiceBeginPermit;
-impl Drop for DshVoiceBeginPermit { fn drop(&mut self) { DSH_VOICE_BEGIN_BUSY.store(false, Ordering::Release); } }
-
 fn dsh_voice_post(path: &str, body: &serde_json::Value) -> Result<serde_json::Value, String> {
     let cap = dsh_auth::load("voice")?;
     let receipt = dsh_auth::post(&cap, path, body)?;
@@ -1602,24 +1596,6 @@ fn dsh_voice_post(path: &str, body: &serde_json::Value) -> Result<serde_json::Va
         return Err("DSH voice receipt binding mismatch".into());
     }
     Ok(receipt)
-}
-fn insert_dsh_voice_draft(context: &DeviceVoiceContext, revision: u64, text: &str) -> Result<(), String> {
-    let mut body = context.dsh_voice_binding.lock().map_err(|_| "DSH binding unavailable")?
-        .as_ref().cloned().ok_or("DSH voice begin was not acknowledged")?;
-    body["revision"] = serde_json::json!(revision); body["text"] = serde_json::json!(text);
-    let result = dsh_voice_post("/voice/draft", &body)?;
-    if result["status"] != "inserted" || result["utteranceId"] != context.utterance_id { return Err("DSH insertion not acknowledged".into()); }
-    body.as_object_mut().map(|o| o.remove("text"));
-    if !device_voice_target_is_current(context) { return Err("DSH target changed during insertion".into()); }
-    *context.dsh_voice_binding.lock().map_err(|_| "DSH binding unavailable")? = Some(body);
-    Ok(())
-}
-fn submit_dsh_voice_composer(context: &DeviceVoiceContext) -> Result<(), String> {
-    let body = context.dsh_voice_binding.lock().map_err(|_| "DSH binding unavailable")?
-        .as_ref().cloned().ok_or("DSH insertion unavailable")?;
-    let result = dsh_voice_post("/voice/submit", &body)?;
-    if result["status"] != "submit-requested" || result["utteranceId"] != context.utterance_id { return Err("DSH submit receipt mismatch".into()); }
-    Ok(())
 }
 fn interrupt_dsh_session(session_id: &str) -> Result<(), String> {
     let receipt = dsh_voice_post("/interrupt", &serde_json::json!({ "sessionId": session_id }))?;
@@ -1946,24 +1922,8 @@ fn finalize_device_voice_final(
                 "VISIBLE_COMPOSER_UNAVAILABLE",
             );
         } else {
-            if context.target.agent_id == "deepseek-harness" {
-                if let Err(error) = insert_dsh_voice_draft(&context, revision, &text) {
-                    report_device_voice_delivery_failure(
-                        &context,
-                        revision,
-                        &text,
-                        &error,
-                        "DSH 输入框草稿插入失败",
-                        "DSH_COMPOSER_DRAFT_FAILED",
-                    );
-                    return;
-                }
-            }
             context.draft_ready.store(true, Ordering::SeqCst);
             emit_device_voice_transcript(&context, "draft_ready", revision, &text, true, true, "");
-            if context.target.agent_id == "deepseek-harness" && context.confirm_on_ready.swap(false, Ordering::SeqCst) {
-                confirm_pending_device_voice_draft("input/event", &serde_json::json!({"action":"page_enter","handledLocally":false,"boardDeviceId":context.board_device_id,"voiceUtteranceId":context.utterance_id}));
-            }
         }
         return;
     };
@@ -2228,47 +2188,6 @@ fn confirm_pending_device_voice_draft(topic: &str, payload: &serde_json::Value) 
     }
 
     if !agent_uses_visible_composer(&context.target.agent_id) {
-        if context.target.agent_id == "deepseek-harness" {
-            if !device_voice_target_is_current(&context) {
-                cancel_device_voice_context(&context, "DSH voice target changed before submit");
-                return true;
-            }
-            let submit_context = context.clone();
-            if thread::Builder::new().name("pet-dsh-voice-submit".into()).spawn(move || {
-                let context = submit_context;
-                if !device_voice_target_is_current(&context) { return; }
-                if let Err(error) = submit_dsh_voice_composer(&context) {
-                    report_device_voice_delivery_failure(
-                        &context,
-                        revision,
-                        &text,
-                        &error,
-                        "DSH 输入框提交失败，语音文字未发送",
-                        "DSH_COMPOSER_SUBMIT_FAILED",
-                    );
-                    return;
-                }
-                emit_device_voice_transcript(&context, "submitted", revision, &text, true, true, "");
-                let _ = context.emitter.emit(
-                    "usb-input-action-result",
-                    serde_json::json!({
-                        "ok": true,
-                        "pending": false,
-                        "view": "voice_input",
-                        "utteranceId": context.utterance_id,
-                        "text": text,
-                        "agentId": context.target.agent_id,
-                        "sessionId": device_voice_session_id(&context),
-                        "message": "已请求提交 DSH 语音草稿（非送达回执）",
-                        "composerMode": "dsh-composer",
-                        "composerError": "",
-                    }),
-                );
-                complete_device_voice_context(&context);
-
-            }).is_err() { fail_device_voice_context(&context, "无法启动 DSH 草稿提交；未自动重发"); }
-            return true;
-        }
         submit_device_voice_via_agent_bus(context, text);
         return true;
     }
@@ -2512,7 +2431,6 @@ fn start_device_voice_context(
         composer_visible: AtomicBool::new(false),
         recognizer: Mutex::new(DeviceVoiceInput::default()),
         composer: Mutex::new(None),
-        dsh_voice_binding: Mutex::new(None),
         composer_startup_complete: Mutex::new(false),
         composer_startup_ready: Condvar::new(),
         started_at: Instant::now(),
@@ -4818,7 +4736,7 @@ async fn usb_sync_appearance_to_tf(
             usb_serial::record_tf_log("appearance", event, details);
         };
         logged("tf_started", serde_json::json!({ "appearanceId": appearance_id }));
-        let prepared = usb_serial::prepare_p4_appearance(&dir, &app_local_data_dir)
+        let _prepared = usb_serial::prepare_p4_appearance(&dir, &app_local_data_dir)
             .map_err(|error| { logged("tf_prepare_failed", serde_json::json!({"error": error.clone() })); error })?;
         let image = usb_serial::p4_raw_image_for_appearance(&dir)
             .map_err(|error| { logged("tf_image_failed", serde_json::json!({"error": error.clone() })); error })?;
@@ -4884,7 +4802,7 @@ async fn usb_sync_appearance_to_tf(
                         }));
                         return Err(error);
                     }
-                    Err(error) => {
+                    Err(_error) => {
                         logged("tf_chunk_retry", serde_json::json!({
                             "index": index,
                             "attempt": attempt,
@@ -9867,9 +9785,6 @@ async fn usb_sync_appearance(
     let appearance_dir = if protected_builtin {
         clips_dir.clone()
     } else if appearance_id == "builtin-terrier" {
-        let local_dir = app_local_data_dir
-            .join("custom-appearances")
-            .join("builtin-terrier");
         match sync_runtime {
             UsbAppearanceSyncRuntime::EspP4 => clips_dir.clone(),
             UsbAppearanceSyncRuntime::Linux => {
@@ -14162,6 +14077,7 @@ fn write_launch_script(
     write_private_executable(script_path, script.as_bytes())
 }
 
+#[cfg_attr(not(target_os = "windows"), allow(unused_variables))]
 fn install_bridge_autostart(
     runtime_paths: &BridgeRuntimePaths,
     profile: &BridgeProfileFile,

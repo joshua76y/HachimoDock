@@ -2,7 +2,6 @@
 //! personal context. A cancelled/obsolete job can never publish its result.
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use futures_util::StreamExt;
 use std::{collections::{HashMap, HashSet}, io::Read, sync::{Mutex, OnceLock}, time::Duration};
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

@@ -32,7 +32,7 @@ const auditedFiles = new Map([
   ],
   [
     "pc/src-tauri/bridge/hooks/server-config.js",
-    "21f2546c3e9e367b30de66b668fdcde7bf7db5cc08f52d68765e5d51e237761b",
+    "66f96ea7e4e87c0709cd721770dfd7bd5f206a4d5a5b4ad3d1a3b1f583df8e0e",
   ],
 ]);
 
